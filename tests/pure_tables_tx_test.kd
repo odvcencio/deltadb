@@ -117,14 +117,14 @@ func verify_tx() -> i32 {
 
 func verify_capacity() -> i32 {
     storage.TxReset()
-    for i in 0..16 {
+    for i in 0..storage.TX_MAX_SLOTS {
         if storage.TxBegin() != (i as i32) { return 60 }
     }
     if storage.TxBegin() != -2 { return 61 }
     for i in 0..64 {
-        if storage.TxReadTrack(15, 1, 0, i as u64) != 0 { return 62 }
+        if storage.TxReadTrack(39, 1, 0, i as u64) != 0 { return 62 }
     }
-    if storage.TxReadTrack(15, 1, 0, 65) != -2 { return 63 }
+    if storage.TxReadTrack(39, 1, 0, 65) != -2 { return 63 }
     storage.TxReset()
     // Keep one snapshot active so version reclamation cannot reset the table.
     let reader = storage.TxBegin()

@@ -5,7 +5,7 @@ import (
 )
 
 const (
-    TX_MAX_SLOTS: usize = 16
+    TX_MAX_SLOTS: usize = 40
     TX_MAX_READS: usize = 64
     TX_MAX_WRITES: usize = 32
     TX_VER_BUCKETS: usize = 4096
@@ -21,18 +21,18 @@ const (
 // The connection loop serializes calls. Each slot owns 64 reads followed
 // by 32 writes in the key arrays. Only writes need payload storage.
 struct TxStorage {
-    active: [16]bool,
-    aborted: [16]bool,
-    snap_seq: [16]u64,
-    read_count: [16]usize,
-    write_count: [16]usize,
-    kind: [1536]u8,
-    tid: [1536]u32,
-    hash: [1536]u64,
-    deleted: [512]bool,
-    val_u64: [512]u64,
-    val_len: [512]usize,
-    val_bytes: [32768]u8,
+    active: [40]bool,
+    aborted: [40]bool,
+    snap_seq: [40]u64,
+    read_count: [40]usize,
+    write_count: [40]usize,
+    kind: [3840]u8,
+    tid: [3840]u32,
+    hash: [3840]u64,
+    deleted: [1280]bool,
+    val_u64: [1280]u64,
+    val_len: [1280]usize,
+    val_bytes: [81920]u8,
     ver_used: [16384]bool,
     ver_kind: [16384]u8,
     ver_tid: [16384]u32,
@@ -48,10 +48,10 @@ struct TxStorage {
 var g_tx: TxStorage
 
 func TxReset() {
-    for i in 0..16 {
+    for i in 0..TX_MAX_SLOTS {
         g_tx.active[i] = false
         g_tx.aborted[i] = false
-        g_tx.table_ver[i] = 0
+        if i < 16 { g_tx.table_ver[i] = 0; }
         g_tx.read_count[i] = 0
         g_tx.write_count[i] = 0
     }
@@ -71,7 +71,7 @@ func TxBegin() -> i32 {
     // with an older version. Reclaim the probe table before it fills.
     if g_tx.ver_count >= 8192 {
         var idle = true
-        for j in 0..16 {
+        for j in 0..TX_MAX_SLOTS {
             if g_tx.active[j] { idle = false; }
         }
         if idle {
@@ -79,7 +79,7 @@ func TxBegin() -> i32 {
             g_tx.ver_count = 0
         }
     }
-    for i in 0..16 {
+    for i in 0..TX_MAX_SLOTS {
         if !g_tx.active[i] {
             g_tx.active[i] = true
             g_tx.aborted[i] = false
@@ -91,7 +91,7 @@ func TxBegin() -> i32 {
 }
 
 func TxActive(slot: i32) -> bool {
-    return slot >= 0 && slot < 16 && g_tx.active[slot]
+    return slot >= 0 && (slot as usize) < TX_MAX_SLOTS && g_tx.active[slot]
 }
 
 func TxReadCount(slot: i32) -> u32 {

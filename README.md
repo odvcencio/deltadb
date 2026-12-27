@@ -2,9 +2,11 @@
 
 A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, and Raft-replicated database written **100% in pure Kuda (`δ&` v0.10.2)** — **zero Go code, zero `go.mod`, zero external dependencies**.
 
-`cmd/deltadbd` compiles directly to a **`227,328 B` (`222.0 KiB`)** statically linked x86-64 ELF (`--runtime=pthread`) or **`267,648 B` (`261.4 KiB`)** on default M:N work-stealing fibers with Linux `epoll` + `eventfd` (`ZERO DT_NEEDED`, `allocates: null` across all functions in the compiler receipt).
+`cmd/deltadbd` compiles directly to a **`269,568 B` (`263.2 KiB`)** statically linked x86-64 ELF (`--runtime=pthread`, `588/588` `allocates: null`) or **`319,424 B` (`311.9 KiB`)** on default M:N work-stealing fibers with Linux `epoll` + `eventfd` (`614/614` `allocates: null`, `ZERO DT_NEEDED`).
 
 ## Highlights (`v0.3.0`)
+
+- **Concurrency & Protocol Surface**: `36` simultaneous client workers (`16` RESP3 + `20` PGWire v3) backed by `40` SSI transaction slots; SQL `UPDATE`/`DELETE` with targeted undo and primary-key rekeying (`23505`), `LEFT JOIN` with SQL `NULL`, numeric/text `ORDER BY [ASC|DESC]`, and `LIMIT`; PGWire v3 extended-query prepared statements (`Parse`, `Bind`, `Describe`, `Execute` with `PortalSuspended`, `Close`, `Sync`) with `$1`..`$16` parameter substitution and bounded per-connection slots; persistent Redis key expiry (`SET ... EX|PX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`) and `MGET` (up to `16` keys).
 
 - **Consensus & Durability**: majority-quorum write confirmation (`>= N/2 + 1`), strict `(index, term)` conflict matching and uncommitted suffix truncation, atomic CRC-32C `raft_meta.dat` (`currentTerm`, `votedFor`), mid-log WAL corruption resync (`wal_corrupt_skipped` in standalone; fail-closed refusal in cluster mode), and fail-closed rejection of incompatible `v0.1.0` `checkpoint.snap` data directories.
 - **Capacity & O(1) Writes**: open-addressing KV tombstone slot reclamation (`8,192` keys), `8,192` indexed SQL rows with free-list allocation and hashed primary-key lookup, and targeted undo replacing per-statement full-database snapshot copies.
@@ -19,7 +21,7 @@ A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, an
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd` | Concurrent dual-protocol PGWire v3 + RESP3/RESP2 + Raft leader election/replication TCP server with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--password`, `--raft-secret`, `--self-check`) |
+| `cmd/deltadbd/` | `main.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 

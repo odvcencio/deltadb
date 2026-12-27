@@ -14,7 +14,7 @@ enum TxState : u8 {
 }
 
 @fsm(initial = Startup, terminal = "Closed")
-@transition("Startup -> Ready | Closed", "Ready -> Parsed | Executing | Closed", "Parsed -> Bound | FailedTx | Ready | Closed", "Bound -> Executing | FailedTx | Ready | Closed", "Executing -> Ready | FailedTx | Closed", "FailedTx -> Ready | Closed")
+@transition("Startup -> Ready | Closed", "Ready -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "Parsed -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "Bound -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "Executing -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "FailedTx -> Ready | Closed")
 enum PgWireState : u8 {
     Startup = 0,
     Ready = 1,

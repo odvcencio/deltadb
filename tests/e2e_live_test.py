@@ -84,6 +84,11 @@ class RespClient:
             crlf = self._readexact(2)
             assert crlf == b"\r\n", f"bad bulk terminator: {crlf!r}"
             return data.decode("utf-8", "replace")
+        if tag == b"*":
+            n = int(rest)
+            if n < 0:
+                return None
+            return [self._read_reply() for _ in range(n)]
         raise RuntimeError(f"unexpected RESP reply: {line!r}")
 
     def cmd(self, *parts):
@@ -154,6 +159,41 @@ class PgClient:
         length = struct.unpack("!I", hdr[1:])[0]
         body = self._recv_exact(length - 4) if length > 4 else b""
         return kind, body
+
+    def send_msg(self, kind, body=b""):
+        self.sock.sendall(kind + struct.pack("!I", 4 + len(body)) + body)
+
+    def send_parse(self, stmt, sql, param_oids=()):
+        body = stmt.encode() + b"\x00" + sql.encode() + b"\x00" + struct.pack("!H", len(param_oids))
+        for oid in param_oids:
+            body += struct.pack("!I", oid)
+        self.send_msg(b"P", body)
+
+    def send_bind(self, portal, stmt, params=()):
+        body = portal.encode() + b"\x00" + stmt.encode() + b"\x00" + struct.pack("!HH", 0, len(params))
+        for val in params:
+            raw = val.encode() if isinstance(val, str) else val
+            body += struct.pack("!I", len(raw)) + raw
+        body += struct.pack("!H", 0)
+        self.send_msg(b"B", body)
+
+    def send_describe(self, target_kind, name):
+        self.send_msg(b"D", target_kind + name.encode() + b"\x00")
+
+    def send_execute(self, portal, max_rows=0):
+        self.send_msg(b"E", portal.encode() + b"\x00" + struct.pack("!I", max_rows))
+
+    def send_close(self, target_kind, name):
+        self.send_msg(b"C", target_kind + name.encode() + b"\x00")
+
+    def sync(self):
+        self.send_msg(b"S")
+        msgs = []
+        while True:
+            kind, body = self._read_msg()
+            msgs.append((kind, body))
+            if kind == b"Z":
+                return msgs
 
     def query(self, sql):
         payload = sql.encode() + b"\x00"
@@ -516,8 +556,43 @@ def test_raft_cluster(binary, work_dir):
                 break
             time.sleep(0.05)
         assert fpg.query("SELECT label FROM items WHERE id = '1'")["rows"] == [["alpha"]]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            vr = fpg.query(f"VEC_SEARCH(1, 5, {w})")
+            if vr["rows"] == [["7", "80.000000"]]:
+                break
+            time.sleep(0.05)
         assert fpg.query(f"VEC_SEARCH(1, 5, {w})")["rows"] == [["7", "80.000000"]]
         fpg.close()
+
+        # Phase 3B: replicate SQL UPDATE/DELETE, LEFT JOIN, ORDER BY/LIMIT, and Redis expiry
+        lpg = PgClient(leader.pg_port)
+        assert lpg.query("INSERT INTO items VALUES (2, 'beta')")["tag"] == "INSERT 0 1"
+        assert lpg.query("INSERT INTO items VALUES (10, 'gamma')")["tag"] == "INSERT 0 1"
+        assert lpg.query("UPDATE items SET label = 'beta2' WHERE id = 2")["tag"] == "UPDATE 1"
+        assert lpg.query("DELETE FROM items WHERE id = 10")["tag"] == "DELETE 1"
+        lpg.close()
+        lrc = RespClient(leader.resp_port)
+        assert lrc.cmd("SET", "ttl_repl", "alive", "EX", "120") == "OK"
+        assert lrc.cmd("PEXPIRE", "ttl_repl", "180000") == 1
+        lrc.close()
+        for f in followers:
+            wait_replica_kv(f, "ttl_repl", "alive")
+            frc = RespClient(f.resp_port)
+            assert frc.cmd("PTTL", "ttl_repl") > 60000
+            frc.close()
+            fpg = PgClient(f.pg_port)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                r = fpg.query("SELECT id, label FROM items ORDER BY id DESC LIMIT 2")
+                if r["rows"] == [["2", "beta2"], ["1", "alpha"]]:
+                    break
+                time.sleep(0.05)
+            assert fpg.query("SELECT id, label FROM items ORDER BY id DESC LIMIT 2")["rows"] == [
+                ["2", "beta2"],
+                ["1", "alpha"],
+            ]
+            fpg.close()
 
         # Kill follower #2, write offline entries, CHECKPOINT on leader, write 1 more entry
         victim = followers[1]
@@ -647,6 +722,259 @@ def send_raft_frame(port, kind, term, sender, index, log_term, commit, payload):
                 raise EOFError("Raft reply EOF")
             buf.extend(chunk)
         return buf[56]
+
+
+def test_phase3b_features(binary, work_dir):
+    data = os.path.join(work_dir, "phase3b")
+    pg_p, resp_p = free_port(), free_port()
+    srv = NodeProc(binary, data, pg_p, resp_p, log_path=os.path.join(work_dir, "phase3b.log"))
+    try:
+        # 1. SQL UPDATE, DELETE, LEFT JOIN, ORDER BY (INT & TEXT), LIMIT, undo
+        pg = PgClient(pg_p)
+        assert pg.query("CREATE TABLE items3b (id INT PRIMARY KEY, grp INT, name TEXT)")["tag"] == "CREATE TABLE"
+        assert pg.query("CREATE INDEX idx_items3b_name ON items3b (name)")["tag"] == "CREATE INDEX"
+        assert pg.query("CREATE TABLE notes3b (nid INT PRIMARY KEY, iid INT, body TEXT)")["tag"] == "CREATE TABLE"
+        assert pg.query("INSERT INTO items3b VALUES (1, 1, 'charlie')")["tag"] == "INSERT 0 1"
+        assert pg.query("INSERT INTO items3b VALUES (2, 2, 'alpha')")["tag"] == "INSERT 0 1"
+        assert pg.query("INSERT INTO items3b VALUES (10, 1, 'bravo')")["tag"] == "INSERT 0 1"
+        assert pg.query("INSERT INTO notes3b VALUES (100, 1, 'first')")["tag"] == "INSERT 0 1"
+        assert pg.query("INSERT INTO notes3b VALUES (101, 10, 'tenth')")["tag"] == "INSERT 0 1"
+
+        assert pg.query("UPDATE items3b SET name = 'O''Brien' WHERE id = 2")["tag"] == "UPDATE 1"
+        assert pg.query("SELECT name FROM items3b WHERE name = 'alpha'")["rows"] == []
+        assert pg.query("SELECT id FROM items3b WHERE name = 'O''Brien'")["rows"] == [["2"]]
+        assert pg.query("UPDATE items3b SET name = 'noop' WHERE id = 999")["tag"] == "UPDATE 0"
+
+        # Duplicate PK rejected cleanly; valid PK rekey updates lookup
+        dup = pg.query("UPDATE items3b SET id = 1 WHERE id = 2")
+        assert dup["err"] and dup["err"].get("C") == "23505", dup
+        assert pg.query("UPDATE items3b SET id = 20 WHERE id = 2")["tag"] == "UPDATE 1"
+
+        # LEFT JOIN keeps unmatched rows with SQL NULL (None) and sorts numerically
+        lj = pg.query("SELECT * FROM items3b LEFT JOIN notes3b ON items3b.id = notes3b.iid ORDER BY items3b.id ASC")
+        assert lj["rows"] == [
+            ["1", "1", "charlie", "100", "1", "first"],
+            ["10", "1", "bravo", "101", "10", "tenth"],
+            ["20", "2", "O'Brien", None, None, None],
+        ], f"bad left join: {lj}"
+        assert pg.query("SELECT id, name FROM items3b ORDER BY id DESC LIMIT 2")["rows"] == [
+            ["20", "O'Brien"],
+            ["10", "bravo"],
+        ]
+        assert pg.query("SELECT name FROM items3b ORDER BY name ASC LIMIT 2")["rows"] == [
+            ["O'Brien"],
+            ["bravo"],
+        ]
+
+        # Transactional ROLLBACK restores UPDATE + DELETE + indexes
+        assert pg.query("BEGIN")["tag"] == "BEGIN"
+        assert pg.query("UPDATE items3b SET grp = 9 WHERE grp = 1")["tag"] == "UPDATE 2"
+        assert pg.query("DELETE FROM items3b WHERE id = 20")["tag"] == "DELETE 1"
+        assert pg.query("SELECT id FROM items3b WHERE id = 20")["rows"] == []
+        assert pg.query("ROLLBACK")["tag"] == "ROLLBACK"
+        assert pg.query("SELECT id, grp, name FROM items3b ORDER BY id ASC")["rows"] == [
+            ["1", "1", "charlie"],
+            ["10", "1", "bravo"],
+            ["20", "2", "O'Brien"],
+        ]
+        assert pg.query("DELETE FROM items3b WHERE id = 999")["tag"] == "DELETE 0"
+        assert pg.query("DELETE FROM items3b WHERE id = 20")["tag"] == "DELETE 1"
+        assert pg.query("SELECT id FROM items3b WHERE name = 'O''Brien'")["rows"] == []
+
+        # 2. PGWire v3 extended query (Parse, Bind, Describe, Execute, Close, Sync)
+        pg.send_parse("u1", "UPDATE items3b SET name = $1 WHERE id = $2", (25, 23))
+        pg.send_describe(b"S", "u1")
+        pg.send_bind("p1", "u1", ("x'y; DROP TABLE items3b; --", "1"))
+        pg.send_execute("p1", 0)
+        msgs = pg.sync()
+        kinds = [k for k, _ in msgs]
+        assert kinds == [b"1", b"t", b"n", b"2", b"C", b"Z"], msgs
+        assert msgs[1][1][:2] == struct.pack("!H", 2)
+        assert msgs[4][1] == b"UPDATE 1\x00"
+        assert msgs[5][1] == b"I"
+        assert pg.query("SELECT name FROM items3b WHERE id = 1")["rows"] == [["x'y; DROP TABLE items3b; --"]]
+
+        # Invalid INT4 parameter returns 22P02 and skips following msgs until Sync
+        pg.send_bind("pbad", "u1", ("safe", "notanint"))
+        pg.send_execute("pbad", 0)
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"E", b"Z"] and b"C22P02\x00" in msgs[0][1], msgs
+
+        # Error inside BEGIN yields ReadyForQuery 'E', cleared by ROLLBACK
+        assert pg.query("BEGIN")["tag"] == "BEGIN"
+        pg.send_bind("pbad2", "u1", ("safe", "notanint"))
+        pg.send_execute("pbad2", 0)
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"E", b"Z"] and msgs[-1][1] == b"E", msgs
+        assert pg.query("ROLLBACK")["tag"] == "ROLLBACK"
+
+        # Suspended portal pagination (max_rows=1 -> 's', resume -> remaining + 'C')
+        pg.send_parse("", "SELECT id, name FROM items3b ORDER BY id ASC")
+        pg.send_bind("", "")
+        pg.send_describe(b"P", "")
+        pg.send_execute("", 1)
+        msgs1 = pg.sync()
+        assert [k for k, _ in msgs1] == [b"1", b"2", b"T", b"D", b"s", b"Z"], msgs1
+        pg.send_execute("", 0)
+        msgs2 = pg.sync()
+        assert [k for k, _ in msgs2] == [b"D", b"C", b"Z"], msgs2
+        assert msgs2[1][1] == b"SELECT 2\x00"
+
+        # Close + closed stmt rejected + bounded 4-slot named statement limit
+        pg.send_close(b"P", "p1")
+        pg.send_close(b"S", "u1")
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"3", b"3", b"Z"], msgs
+        pg.send_bind("p1", "u1", ("z", "1"))
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"E", b"Z"], msgs
+        pg.send_close(b"S", "")
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"3", b"Z"], msgs
+        for i in range(4):
+            pg.send_parse(f"n{i}", "SELECT id FROM items3b WHERE id = $1")
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"1", b"1", b"1", b"1", b"Z"], msgs
+        pg.send_parse("n4", "SELECT id FROM items3b WHERE id = $1")
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"E", b"Z"] and b"C53100\x00" in msgs[0][1], msgs
+        pg.send_close(b"S", "n0")
+        pg.send_parse("n4", "SELECT id FROM items3b WHERE id = $1")
+        msgs = pg.sync()
+        assert [k for k, _ in msgs] == [b"3", b"1", b"Z"], msgs
+        pg.close()
+
+        # 3. Redis expiry (EX/PX, EXPIRE/PEXPIRE, TTL/PTTL, live expiration, INCR, MGET)
+        rc = RespClient(resp_p)
+        assert rc.cmd("SET", "persist_k", "keep") == "OK"
+        assert rc.cmd("TTL", "persist_k") == -1 and rc.cmd("PTTL", "persist_k") == -1
+        assert rc.cmd("SET", "ttl_k", "timed", "EX", "60") == "OK"
+        assert 1 <= rc.cmd("TTL", "ttl_k") <= 60
+        assert rc.cmd("EXPIRE", "ttl_k", "120") == 1
+        assert 61 <= rc.cmd("TTL", "ttl_k") <= 120
+        assert rc.cmd("EXPIRE", "missing_k", "10") == 0
+        assert rc.cmd("PEXPIRE", "missing_k", "100") == 0
+        assert isinstance(rc.cmd("SET", "bad", "v", "EX", "0"), tuple)
+        assert rc.cmd("SET", "exp_px", "10", "px", "250") == "OK"
+        assert rc.cmd("INCR", "exp_px") == 11
+        assert 0 < rc.cmd("PTTL", "exp_px") <= 250
+        assert rc.cmd("SET", "clr_k", "v1", "EX", "60") == "OK"
+        assert rc.cmd("SET", "clr_k", "v2") == "OK"
+        assert rc.cmd("TTL", "clr_k") == -1
+        # Max 16-key MGET (17 RESP args total)
+        args16 = [f"mk{i}" for i in range(16)]
+        assert rc.cmd("SET", "mk0", "a") == "OK"
+        assert rc.cmd("SET", "mk15", "z") == "OK"
+        got16 = rc.cmd("MGET", *args16)
+        assert got16 == ["a"] + [None] * 14 + ["z"], got16
+        time.sleep(0.40)
+        assert rc.cmd("GET", "exp_px") is None
+        assert rc.cmd("TTL", "exp_px") == -2 and rc.cmd("PTTL", "exp_px") == -2
+        assert rc.cmd("DEL", "exp_px") == 0
+        assert rc.cmd("MGET", "persist_k", "ttl_k", "missing_k", "exp_px") == ["keep", "timed", None, None]
+        pg = PgClient(pg_p)
+        assert pg.query("SELECT v FROM kv WHERE k = 'exp_px'")["rows"] == []
+        pg.close()
+        assert rc.cmd("SAVE") == "OK"
+        rc.close()
+
+        # 4. 36 simultaneous live clients (16 RESP3 + 20 PGWire; >= 32 hammering R/W)
+        barrier = threading.Barrier(36)
+        errors = []
+        err_lock = threading.Lock()
+
+        def record_err(tag, exc):
+            with err_lock:
+                errors.append((tag, repr(exc)))
+
+        def resp_hammer(idx):
+            c = None
+            try:
+                c = RespClient(resp_p, timeout=15.0)
+                barrier.wait(timeout=10.0)
+                for j in range(10):
+                    assert c.cmd("SET", f"c_r_{idx}", f"v_{j}") == "OK"
+                    assert c.cmd("GET", f"c_r_{idx}") == f"v_{j}"
+                    assert c.cmd("INCR", "conc_counter") >= 1
+                assert c.cmd("MGET", f"c_r_{idx}", "persist_k") == [f"v_9", "keep"]
+            except Exception as exc:
+                record_err(f"resp-{idx}", exc)
+            finally:
+                if c:
+                    c.close()
+
+        def pg_hammer(idx):
+            c = None
+            try:
+                c = PgClient(pg_p, timeout=15.0)
+                barrier.wait(timeout=10.0)
+                row_id = 100 + idx
+                assert c.query(f"INSERT INTO items3b VALUES ({row_id}, 5, 'p{idx}')")["tag"] == "INSERT 0 1"
+                assert c.query(f"UPDATE items3b SET name = 'u{idx}' WHERE id = {row_id}")["tag"] == "UPDATE 1"
+                assert c.query(f"SELECT name FROM items3b WHERE id = {row_id}")["rows"] == [[f"u{idx}"]]
+                assert c.query(f"SELECT id FROM items3b WHERE id = {row_id} ORDER BY id ASC LIMIT 1")["rows"] == [[str(row_id)]]
+            except Exception as exc:
+                record_err(f"pg-{idx}", exc)
+            finally:
+                if c:
+                    c.close()
+
+        threads = [threading.Thread(target=resp_hammer, args=(i,)) for i in range(16)]
+        threads += [threading.Thread(target=pg_hammer, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60.0)
+        assert not errors, f"concurrent client failures: {errors}"
+    finally:
+        srv.kill()
+
+    # Verify persistence across SIGKILL restart
+    pg_p2, resp_p2 = free_port(), free_port()
+    srv2 = NodeProc(binary, data, pg_p2, resp_p2, log_path=os.path.join(work_dir, "phase3b_r.log"))
+    try:
+        rc = RespClient(resp_p2)
+        assert rc.cmd("GET", "persist_k") == "keep" and rc.cmd("TTL", "persist_k") == -1
+        assert rc.cmd("GET", "ttl_k") == "timed" and rc.cmd("PTTL", "ttl_k") > 1000
+        assert rc.cmd("GET", "exp_px") is None
+        assert rc.cmd("GET", "conc_counter") == "160"
+        for i in range(16):
+            assert rc.cmd("GET", f"c_r_{i}") == "v_9"
+        rc.close()
+        pg = PgClient(pg_p2)
+        assert pg.query("SELECT id, name FROM items3b WHERE id = 1")["rows"] == [["1", "x'y; DROP TABLE items3b; --"]]
+        assert len(pg.query("SELECT id FROM items3b ORDER BY id ASC")["rows"]) == 22
+        pg.close()
+    finally:
+        srv2.kill()
+    return {"simultaneous_clients": 36, "resp_clients": 16, "pg_clients": 20, "conc_counter": 160}
+
+
+def test_restart_double_vote_prevention(binary, work_dir):
+    data = os.path.join(work_dir, "double_vote")
+    pg_p, resp_p, raft_p = free_port(), free_port(), free_port()
+    srv = NodeProc(binary, data, pg_p, resp_p, raft_p, 1, [], os.path.join(work_dir, "dv1.log"))
+    try:
+        rc = RespClient(resp_p)
+        target_term = rc.info()["term"] + 5
+        rc.close()
+        assert send_raft_frame(raft_p, 1, target_term, 2, 0, 0, 0, b"") == 1
+        assert send_raft_frame(raft_p, 1, target_term, 3, 0, 0, 0, b"") == 0
+    finally:
+        srv.kill()
+
+    pg_p2, resp_p2, raft_p2 = free_port(), free_port(), free_port()
+    srv2 = NodeProc(binary, data, pg_p2, resp_p2, raft_p2, 1, [], os.path.join(work_dir, "dv2.log"))
+    try:
+        rc = RespClient(resp_p2)
+        assert rc.info()["term"] == target_term
+        rc.close()
+        # Same term, different candidate MUST be denied after SIGKILL restart
+        assert send_raft_frame(raft_p2, 1, target_term, 3, 0, 0, 0, b"") == 0
+        # Same term, same candidate remains granted
+        assert send_raft_frame(raft_p2, 1, target_term, 2, 0, 0, 0, b"") == 1
+    finally:
+        srv2.kill()
 
 
 def test_corrupt_snapshot_preserves_state(binary, work_dir):
@@ -784,7 +1112,13 @@ def test_auth(binary, work_dir):
                 assert rc.info() == before and meta.read_bytes() == original
             with socket.create_connection(("127.0.0.1", srv.raft_port), timeout=3) as sock:
                 sock.sendall(frame + tag)
-                reply = sock.recv(89, socket.MSG_WAITALL)
+                reply = bytearray()
+                while len(reply) < 89:
+                    chunk = sock.recv(89 - len(reply))
+                    if not chunk:
+                        break
+                    reply.extend(chunk)
+                reply = bytes(reply)
                 assert len(reply) == 89 and reply[4:6] == b"\x02\x04" and reply[56] == 1
                 assert hmac.compare_digest(reply[57:], hmac.digest(secret, reply[:57], "sha256"))
             assert rc.info()["term"] == args[1]
@@ -809,10 +1143,13 @@ def main():
         test_auth(binary, work_dir)
         rss_kib = measure_rss_kib(binary, work_dir)
         solo = test_standalone_and_crash_recovery(binary, work_dir)
+        p3b = test_phase3b_features(binary, work_dir)
+        test_restart_double_vote_prevention(binary, work_dir)
         test_corrupt_snapshot_preserves_state(binary, work_dir)
         raft = test_raft_cluster(binary, work_dir)
         print(f"E2E_LIVE_OK label={args.label} elf_bytes={elf_bytes} peak_rss_kib={rss_kib}")
         print(f"STANDALONE {solo}")
+        print(f"PHASE3B {p3b}")
         print(f"RAFT_CLUSTER {raft}")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

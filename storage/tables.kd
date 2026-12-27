@@ -26,7 +26,7 @@ const (
 )
 
 struct TableStorage {
-    // The free stack also records inserts since the current SQL savepoint.
+    // Free slots form a stack. Save its popped prefix during SQL previews.
     free_rows: [8192]u16,
     free_count: usize,
     pk_head: [16384]u16,
@@ -61,7 +61,25 @@ struct TableStorage {
 
 var g_tbl: TableStorage
 
+// One before-image per touched row, even across delete and slot reuse.
+struct RowUndo {
+    active: bool,
+    count: usize,
+    seen: [8192]bool,
+    rows: [8192]u16,
+    live: [8192]bool,
+    table: [8192]u8,
+    key: [8192]i64,
+    lengths: [65536]u8,
+    values: [4194304]u8,
+    popped: [8192]u16,
+    low: usize,
+}
+
+var undo: RowUndo
+
 func TblReset() {
+    TblRelease()
     g_tbl.tables = 0
     g_tbl.indexes = 0
     g_tbl.last_used_index = false
@@ -279,8 +297,7 @@ func pk_link(r: usize) {
     g_tbl.pk_head[b] = (r+1) as u16
 }
 
-func tbl_remove(r: usize) {
-    tbl_reindex(r,-1,true)
+func pk_unlink(r: usize) {
     let t = g_tbl.row_tbl[r]
     let b = pk_bucket(t,g_tbl.row_pk[r])
     var link = g_tbl.pk_head[b]
@@ -295,39 +312,117 @@ func tbl_remove(r: usize) {
         prev = link
         link = g_tbl.pk_next[row]
     }
+}
+
+func detach(r: usize) {
+    tbl_reindex(r,-1,true)
+    pk_unlink(r)
+    let t = g_tbl.row_tbl[r]
     g_tbl.row_used[r] = false
     g_tbl.counts[t] = g_tbl.counts[t]-1
+}
+
+func TblDeleteRow(r: usize) {
+    if r >= TBL_MAX_ROWS || !g_tbl.row_used[r] { return; }
+    rememberRow(r)
+    detach(r)
     g_tbl.free_rows[g_tbl.free_count] = r as u16
     g_tbl.free_count = g_tbl.free_count+1
 }
 
-// SQL currently only appends schemas, indexes and rows. Undo in reverse
-// insertion order while the server lock still excludes other writers.
+func rememberRow(r: usize) {
+    if !undo.active || undo.seen[r] { return; }
+    undo.seen[r] = true
+    undo.rows[undo.count] = r as u16
+    undo.count = undo.count+1
+    undo.live[r] = g_tbl.row_used[r]
+    if !undo.live[r] { return; }
+    undo.table[r] = g_tbl.row_tbl[r]
+    undo.key[r] = g_tbl.row_pk[r]
+    for c in 0..8 {
+        let p = r*8+c
+        undo.lengths[p] = tbl_copy(undo.values,p*64,tbl_cell(r,c)) as u8
+    }
+}
+
 func TblSavepoint() {
+    undo.active = true
+    undo.low = g_tbl.free_count
     g_tbl.saved_tables = g_tbl.tables
     g_tbl.saved_indexes = g_tbl.indexes
     g_tbl.saved_free = g_tbl.free_count
 }
 
-func TblUndoInserts() {
+func TblRelease() {
+    for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
+    undo.count = 0
+    undo.active = false
+}
+
+func TblUndo() {
     g_tbl.indexes = g_tbl.saved_indexes
-    while g_tbl.free_count < g_tbl.saved_free {
-        tbl_remove(g_tbl.free_rows[g_tbl.free_count] as usize)
+    for i in 0..undo.count {
+        let r = undo.rows[i] as usize
+        if g_tbl.row_used[r] { detach(r); }
+        if undo.live[r] {
+            let t = undo.table[r]
+            g_tbl.row_used[r] = true
+            g_tbl.row_tbl[r] = t
+            g_tbl.row_pk[r] = undo.key[r]
+            g_tbl.counts[t] = g_tbl.counts[t]+1
+            for c in 0..8 {
+                let p = r*8+c
+                g_tbl.row_val_len[p] = undo.lengths[p]
+                tbl_copy(g_tbl.row_vals,p*64,tbl_slice(undo.values,p*64,undo.lengths[p] as usize))
+            }
+            pk_link(r)
+            tbl_reindex(r,-1,false)
+        }
     }
+    for j in undo.low..g_tbl.saved_free { g_tbl.free_rows[j] = undo.popped[j]; }
+    g_tbl.free_count = g_tbl.saved_free
     g_tbl.tables = g_tbl.saved_tables
+    TblRelease()
+}
+
+func pk_exists(tid: i32, pk: i64) -> bool {
+    var link = g_tbl.pk_head[pk_bucket(tid as u8,pk)]
+    while link != 0 {
+        let r = (link as usize)-1
+        if tbl_live(r,tid) && g_tbl.row_pk[r] == pk { return true; }
+        link = g_tbl.pk_next[r]
+    }
+    return false
+}
+
+func TblRekey(r: usize, pk: i64) -> i32 {
+    if r >= TBL_MAX_ROWS || !g_tbl.row_used[r] { return -TBL_ERR_NOT_FOUND; }
+    if g_tbl.row_pk[r] == pk { return 0; }
+    if pk_exists(g_tbl.row_tbl[r] as i32,pk) { return -TBL_ERR_DUP_PK; }
+    rememberRow(r)
+    pk_unlink(r)
+    g_tbl.row_pk[r] = pk
+    pk_link(r)
+    return 0
+}
+
+func TblInsertAuto(tid: i32) -> i32 {
+    var key = TblRowCount(tid) as i64
+    while pk_exists(tid,key) { key = key+1; }
+    return TblInsert(tid,key)
 }
 
 func TblInsert(tid: i32, pk: i64) -> i32 {
     if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
-    var link = g_tbl.pk_head[pk_bucket(tid as u8,pk)]
-    while link != 0 {
-        let r = (link as usize)-1
-        if tbl_live(r, tid) && g_tbl.row_pk[r] == pk { return -TBL_ERR_DUP_PK }
-        link = g_tbl.pk_next[r]
-    }
+    if pk_exists(tid,pk) { return -TBL_ERR_DUP_PK; }
     if g_tbl.free_count == 0 { return -TBL_ERR_FULL }
     g_tbl.free_count = g_tbl.free_count-1
     let free = g_tbl.free_rows[g_tbl.free_count] as usize
+    if undo.active && g_tbl.free_count < undo.low {
+        undo.low = g_tbl.free_count
+        undo.popped[undo.low] = free as u16
+    }
+    rememberRow(free)
     g_tbl.row_used[free] = true
     g_tbl.row_tbl[free] = tid as u8
     g_tbl.row_pk[free] = pk
@@ -343,6 +438,7 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return -TBL_ERR_COL }
     if val.len > TBL_VAL_CAP { return -TBL_ERR_FULL }
     let p: usize = (row * 8 + cid) as usize
+    rememberRow(row as usize)
     tbl_reindex(row as usize, cid, true)
     g_tbl.row_val_len[p] = tbl_copy(g_tbl.row_vals, p * 64, val) as u8
     tbl_reindex(row as usize, cid, false)
@@ -387,7 +483,7 @@ func TblDeleteWhere(tid: i32, where_cid: i32, where_val: []u8) -> i32 {
     if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
     if !tbl_column(tid, where_cid) { return -TBL_ERR_COL }
     let n: u32 = TblSelectEq(tid, where_cid, where_val, g_tbl.scratch_rows)
-    for i in 0..n { tbl_remove(g_tbl.scratch_rows[i] as usize) }
+    for i in 0..n { TblDeleteRow(g_tbl.scratch_rows[i] as usize) }
     return n as i32
 }
 
