@@ -2,6 +2,20 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## [0.2.0] - 2026-12-26
+
+### Changed
+
+- Replaced the Go-hosted server, WAL, Raft, and generated engine layers with a **100% pure-Kuda (`δ&` v0.10.0)** codebase (zero `.go` files, zero `go.mod`, zero `go.sum`, zero `pub` keywords, pure Go capitalization visibility).
+- Adopted Kuda's flat package layout: `wire/`, `storage/`, `sql/`, `vector/`, `raft/`, and `cmd/deltadbd/main.kd` (removed `src/`).
+
+### Added
+
+- Native durable disk WAL (`storage/diskwal.kd`) built directly on Kuda `fs.*` primitives with CRC-32C framing, crash tail trimming, and atomic `checkpoint.ref` snapshot compaction.
+- Native RESP3/RESP2 parser and encoder (`wire/resp3.kd`) sharing live KV state with PGWire v3.
+- Native Raft TCP binary RPC codec and handler (`raft/net.kd`) over Kuda `net.*` primitives.
+- Standalone static `cmd/deltadbd/main.kd` (`176,896 B` `--runtime=pthread` / `192,832 B` default fibers, `ZERO DT_NEEDED`, `allocates: null`) verified live over TCP with restart durability across KV, SQL tables/indexes, vector search, rollback, and `CHECKPOINT`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

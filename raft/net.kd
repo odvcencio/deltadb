@@ -1,0 +1,216 @@
+pkg raft
+
+import deltadb.wire
+
+const (
+    RaftMagic: u32 = 0x52414654
+    RequestVote: u8 = 1
+    AppendEntries: u8 = 2
+    InstallSnapshot: u8 = 3
+    Reply: u8 = 4
+)
+
+// Header (32 bytes): RAFT, version, kind, extension size, payload length,
+// CRC-32C, term, sender. Three full-width counters follow in the fixed
+// extension. Integers after the ASCII magic are little endian. CRC covers
+// both parts and the payload, with the checksum field zeroed.
+struct RpcInput {
+    term: u64,
+    sender: u64,
+    index: u64,
+    logTerm: u64,
+    commit: u64,
+    length: u32,
+    kind: u8,
+}
+var lastRPC: RpcInput
+
+func RaftNetKind() -> u8 { return lastRPC.kind; }
+func RaftNetTerm() -> u64 { return lastRPC.term; }
+func RaftNetFrom() -> u64 { return lastRPC.sender; }
+func RaftNetIndex() -> u64 { return lastRPC.index; }
+func RaftNetLogTerm() -> u64 { return lastRPC.logTerm; }
+func RaftNetCommit() -> u64 { return lastRPC.commit; }
+func RaftNetPayloadLen() -> u32 { return lastRPC.length; }
+
+func RaftNetListen(addr: str) -> !i32 uses /net/tcp:rw { return net.listen(addr)?; }
+func RaftNetDial(addr: str) -> !i32 uses /net/tcp:rw { return net.dial(addr)?; }
+
+func sendAll(fd: i32, data: []u8) -> !void uses /net/tcp:rw {
+    var p: usize = 0
+    while p < data.len {
+        let n = net.write(fd, data[p..data.len])?
+        if n == 0 { fail 5; }
+        p = p + n
+    }
+}
+
+func recvAll(fd: i32, deadline: u64, mut dst: []mut u8) -> !void uses /net/tcp:rw, /clock:ro {
+    var p: usize = 0
+    while p < dst.len {
+        let now = clock.mono_ns() as u64
+        if now >= deadline { fail 110; }
+        let ms = ((deadline - now + 999999) / 1000000) as u32
+        let n = net.read_timeout(fd, dst[p..dst.len], ms)?
+        if n == 0 { fail 5; }
+        p = p + n
+    }
+}
+
+func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> bool {
+    if h.len != 56 || kind < 1 || kind > 4 || payload.len > 0x7fffffff { return false; }
+    h[0] = (RaftMagic >> 24) as u8
+    h[1] = (RaftMagic >> 16) as u8
+    h[2] = (RaftMagic >> 8) as u8
+    h[3] = RaftMagic as u8
+    h[4] = 1
+    h[5] = kind
+    wire.WirePutU16LE(h, 6, 24)
+    wire.WirePutU32LE(h, 8, payload.len as u32)
+    wire.WirePutU32LE(h, 12, 0)
+    wire.WirePutU64LE(h, 16, term)
+    wire.WirePutU64LE(h, 24, from)
+    wire.WirePutU64LE(h, 32, index)
+    wire.WirePutU64LE(h, 40, log_term)
+    wire.WirePutU64LE(h, 48, commit)
+    wire.WirePutU32LE(h, 12, wire.WireCrcExtend(wire.WireCrc(h), payload))
+    return true
+}
+
+func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> !void uses /net/tcp:rw {
+    var h: [56]u8
+    if !RaftEncodeHeader(h, kind, term, from, index, log_term, commit, payload) { fail 22; }
+    sendAll(fd, h)?
+    sendAll(fd, payload)?
+}
+
+// Close the stream after a framing error. Only successful receives publish
+// metadata. Consume the getters before yielding to another receiver.
+func RaftNetRecvFrame(fd: i32, timeout_ms: u32, mut out_payload: []mut u8) -> !i32 uses /net/tcp:rw, /clock:ro {
+    var h: [56]u8
+    let deadline = (clock.mono_ns() as u64) + (timeout_ms as u64) * 1000000
+    recvAll(fd, deadline, h)?
+    let size = frameSize(h)?
+    if size > out_payload.len { fail 22; }
+    recvAll(fd, deadline, out_payload[0..size])?
+    return RaftDecodeFrame(h, out_payload[0..size])?
+}
+
+func frameSize(h: []u8) -> !usize {
+    if h.len != 56 { fail 22; }
+    if wire.WireGetU32LE(h, 0) != 0x54464152 || h[4] != 1 || h[5] < 1 || h[5] > 4 || wire.WireGetU16LE(h, 6) != 24 { fail 22; }
+    let size = wire.WireGetU32LE(h, 8) as usize
+    if size > 0x7fffffff { fail 22; }
+    return size
+}
+
+func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> !i32 {
+    let size = frameSize(h)?
+    if payload.len != size { fail 22; }
+    let expected = wire.WireGetU32LE(h, 12)
+    wire.WirePutU32LE(h, 12, 0)
+    let crc = wire.WireCrcExtend(wire.WireCrc(h), payload)
+    wire.WirePutU32LE(h, 12, expected)
+    if crc != expected { fail 74; }
+    lastRPC.kind = h[5]
+    lastRPC.term = wire.WireGetU64LE(h, 16)
+    lastRPC.sender = wire.WireGetU64LE(h, 24)
+    lastRPC.index = wire.WireGetU64LE(h, 32)
+    lastRPC.logTerm = wire.WireGetU64LE(h, 40)
+    lastRPC.commit = wire.WireGetU64LE(h, 48)
+    lastRPC.length = size as u32
+    return size as i32
+}
+
+struct ReplicaSnapshot {
+    data: [65536]u8,
+    size: usize,
+    index: u64,
+    term: u64,
+}
+var (
+    snapshot: ReplicaSnapshot
+    voted: bool = false
+    candidate: u64 = 0
+    followerCommit: u64 = 0
+    leaderKnown: bool = false
+)
+
+func resetRPC() {
+    voted = false
+    leaderKnown = false
+    followerCommit = 0
+    snapshot.size = 0
+    snapshot.index = 0
+    snapshot.term = 0
+}
+
+func RaftSnapshotCopy(mut dst: []mut u8) -> i32 {
+    if dst.len < snapshot.size { return -1; }
+    for i in 0..snapshot.size { dst[i] = snapshot.data[i]; }
+    return snapshot.size as i32
+}
+
+func lastTerm() -> u64 {
+    if g_repl_end == snapshot.index { return snapshot.term; }
+    return g_repl.terms[(g_repl_end-1) & 255]
+}
+
+// A follower learns the quorum position from its leader. Never invent
+// individual peer acknowledgements or publish beyond the matched prefix.
+func commitPrefix(index: u64) {
+    if index > g_repl_disk || index <= g_repl_visible { return; }
+    followerCommit = index
+    g_repl_majority = index
+    g_repl_visible = index
+}
+
+// Pass 1 uses ReplLog's in-memory flush model. AppendEntries carries one
+// little-endian u64 at index (empty for a heartbeat). A reply identifies
+// a peer slot. RequestVote compares the candidate's last term and index.
+// Return 0 on acceptance, negative on rejection.
+func RaftHandleRPC(kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> i32 {
+    if term < g_repl_term { g_repl_stale = g_repl_stale + 1; return -1; }
+    if kind < 1 || kind > 4 || log_term > term { return -3; }
+    if term > g_repl_term { ReplStepTerm(term); }
+    if kind == RequestVote {
+        if (voted && candidate != from) || (leaderKnown && g_repl_leader != from) { return -2; }
+        let local = lastTerm()
+        if log_term < local || (log_term == local && index < g_repl_end) { return -2; }
+        candidate = from
+        voted = true
+        return 0
+    }
+    if kind == Reply {
+        if from == 0 || from >= 5 || index > g_repl_disk || leaderKnown { return -3; }
+        return ReplAckPeer(from as u32, term, index)
+    }
+    if leaderKnown && from != g_repl_leader { return -2; }
+    if kind == InstallSnapshot {
+        if index <= g_repl_end || index > commit || payload.len > 65536 { return -3; }
+        for i in 0..payload.len { snapshot.data[i] = payload[i]; }
+        snapshot.size = payload.len
+        snapshot.index = index
+        snapshot.term = log_term
+        for j in 0..256 { g_repl.lsns[j] = 0; }
+        g_repl_end = index
+    } else if payload.len == 0 {
+        if index != g_repl_end || log_term != lastTerm() { return -3; }
+    } else {
+        if payload.len != 8 || index == 0 || log_term < lastTerm() { return -3; }
+        let value = wire.WireGetU64LE(payload, 0)
+        if index == g_repl_end {
+            if index <= snapshot.index || log_term != lastTerm() || value != g_repl.payloads[(index-1) & 255] { return -3; }
+        } else {
+            if index != g_repl_end + 1 { return -3; }
+            g_repl_leader = from
+            appendTerm(log_term, 0, value)
+        }
+    }
+    g_repl_leader = from
+    leaderKnown = true
+    ReplFlushDurable(index)
+    if commit > index { commitPrefix(index); }
+    else { commitPrefix(commit); }
+    return 0
+}

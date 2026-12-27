@@ -2,11 +2,11 @@
 // Executed via:
 //   kuda verify --emit-lean <dir> --emit-tla <dir> --mermaid-out <dir> tests/deltadb_verify.kd
 //   kuda test --sim --runs 1024 --seed 1 --faults crash,drop,reorder,latency,skew tests/deltadb_verify.kd
-pkg deltadb_verify
+pkg tests
 
 @fsm(initial = Open, terminal = "Committed | Aborted")
 @transition("Open -> Prepared | Aborted", "Prepared -> Committed | Aborted")
-pub enum TxState : u8 {
+enum TxState : u8 {
     Open = 0,
     Prepared = 1,
     Committed = 2,
@@ -15,7 +15,7 @@ pub enum TxState : u8 {
 
 @fsm(initial = Startup, terminal = "Closed")
 @transition("Startup -> Ready | Closed", "Ready -> Parsed | Executing | Closed", "Parsed -> Bound | FailedTx | Ready | Closed", "Bound -> Executing | FailedTx | Ready | Closed", "Executing -> Ready | FailedTx | Closed", "FailedTx -> Ready | Closed")
-pub enum PgWireState : u8 {
+enum PgWireState : u8 {
     Startup = 0,
     Ready = 1,
     Parsed = 2,
@@ -26,54 +26,53 @@ pub enum PgWireState : u8 {
 }
 
 @wire(size = 64, align = 8)
-pub struct PageHeader {
-    pub magic: u32le,
-    pub wire_schema_v: u16le,
-    pub page_kind: u8,
-    pub flags: u8,
-    pub page_id: u64le,
-    pub page_lsn: u64le,
-    pub generation: u64le,
-    pub segment_id: u64le,
-    pub right_sibling: u64le,
-    pub lower: u16le,
-    pub upper: u16le,
-    pub slot_count: u16le,
-    pub reserved: u16le,
-    pub payload_crc32c: u32le,
-    pub header_crc32c: u32le,
+struct PageHeader {
+    magic: u32le,
+    wire_schema_v: u16le,
+    page_kind: u8,
+    flags: u8,
+    page_id: u64le,
+    page_lsn: u64le,
+    generation: u64le,
+    segment_id: u64le,
+    right_sibling: u64le,
+    lower: u16le,
+    upper: u16le,
+    slot_count: u16le,
+    reserved: u16le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
 }
 
 @wire(size = 80, align = 8)
-pub struct WalHeader {
-    pub magic: u16le,
-    pub wire_schema_v: u8,
-    pub record_kind: u8,
-    pub flags: u16le,
-    pub header_bytes: u16le,
-    pub record_bytes: u32le,
-    pub payload_bytes: u32le,
-    pub lsn: u64le,
-    pub prev_lsn: u64le,
-    pub tx_id: u64le,
-    pub page_id: u64le,
-    pub epoch: u64le,
-    pub hlc: u64le,
-    pub actor_id: u64le,
-    pub payload_crc32c: u32le,
-    pub header_crc32c: u32le,
+struct WalHeader {
+    magic: u16le,
+    wire_schema_v: u8,
+    record_kind: u8,
+    flags: u16le,
+    header_bytes: u16le,
+    record_bytes: u32le,
+    payload_bytes: u32le,
+    lsn: u64le,
+    prev_lsn: u64le,
+    tx_id: u64le,
+    page_id: u64le,
+    epoch: u64le,
+    hlc: u64le,
+    actor_id: u64le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
 }
 
 @wire(size = 32, align = 8)
-pub struct RpcFrame {
-    pub magic: u32le,
-    pub version: u8,
-    pub opcode: u8,
-    pub flags: u16le,
-    pub request_id: u64le,
-    pub tx_id: u64le,
-    pub payload_len: u32le,
-    pub crc32c: u32le,
+struct RpcFrame {
+    wire_schema_v: u16le = 1,
+    opcode: u16le,
+    payload_bytes: u32le,
+    request_id: u64le,
+    hlc: u64le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
 }
 
 verify "deltadb_wal_durable_commit_and_power_cut" {

@@ -1,48 +1,54 @@
-pkg deltadb
+pkg raft
+
+import (
+    deltadb.wire
+)
 
 @wire(size = 80, align = 8)
-pub struct ReplFrame {
-    pub magic: u32le = 0x4c504452,
-    pub version: u32le = 1,
-    pub kind: u64le = 1,
-    pub term: u64le,
-    pub index: u64le,
-    pub lsn: u64le,
-    pub prev_lsn: u64le,
-    pub hlc: u64le,
-    pub leader_id: u64le,
-    pub payload_u64: u64le,
-    pub payload_crc32c: u32le,
-    pub header_crc32c: u32le,
+struct ReplFrame {
+    magic: u32le = 0x4c504452,
+    version: u32le = 1,
+    kind: u64le = 1,
+    term: u64le,
+    index: u64le,
+    lsn: u64le,
+    prev_lsn: u64le,
+    hlc: u64le,
+    leader_id: u64le,
+    payload_u64: u64le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
 }
 
-// Kuda 0.6 wasm null aggregates share base zero. Reserve page 11.
 struct ReplLog {
-    pub db_gap: [720896]u8,
-    pub matches: [5]u64,
-    pub partitioned: [5]u8,
-    pub terms: [256]u64,
-    pub indices: [256]u64,
-    pub lsns: [256]u64,
-    pub prev: [256]u64,
-    pub clocks: [256]u64,
-    pub payloads: [256]u64,
-    pub crc: [256]u32,
-    pub headers: [256]u32,
-    pub frame: [80]u8,
+    matches: [5]u64,
+    partitioned: [5]u8,
+    leaders: [256]u64,
+    terms: [256]u64,
+    indices: [256]u64,
+    lsns: [256]u64,
+    prev: [256]u64,
+    clocks: [256]u64,
+    payloads: [256]u64,
+    crc: [256]u32,
+    headers: [256]u32,
+    frame: [80]u8,
 }
-var g_repl: ReplLog
-var g_repl_leader: u64 = 0
-var g_repl_term: u64 = 0
-var g_repl_end: u64 = 0
-var g_repl_disk: u64 = 0
-var g_repl_majority: u64 = 0
-var g_repl_visible: u64 = 0
-var g_repl_stale: u64 = 0
+var (
+    g_repl: ReplLog
+    g_repl_leader: u64 = 0
+    g_repl_term: u64 = 0
+    g_repl_end: u64 = 0
+    g_repl_disk: u64 = 0
+    g_repl_majority: u64 = 0
+    g_repl_visible: u64 = 0
+    g_repl_stale: u64 = 0
+)
 
-pub func repl_reset(leader_id: u64, term: u64) {
+func ReplReset(leader_id: u64, term: u64) {
     g_repl_leader = leader_id
     g_repl_term = term
+    resetRPC()
     g_repl_end = 0
     g_repl_disk = 0
     g_repl_majority = 0
@@ -56,19 +62,21 @@ pub func repl_reset(leader_id: u64, term: u64) {
 }
 
 // Slot zero is the local leader. External node IDs are opaque.
-pub func repl_set_partition(peer_idx: u32, partitioned: bool) {
+func ReplSetPartition(peer_idx: u32, partitioned: bool) {
     if peer_idx > 0 && peer_idx < 5 {
         g_repl.partitioned[peer_idx] = 0
         if partitioned { g_repl.partitioned[peer_idx] = 1; }
     }
 }
 
-pub func repl_step_term(new_term: u64) -> bool {
+func ReplStepTerm(new_term: u64) -> bool {
     if new_term <= g_repl_term {
         g_repl_stale = g_repl_stale + 1
         return false
     }
     g_repl_term = new_term
+    voted = false
+    leaderKnown = false
     // Discard speculative ACKs without advancing lagging peers.
     for i in 1..5 {
         if g_repl.matches[i] > g_repl_visible { g_repl.matches[i] = g_repl_visible; }
@@ -77,43 +85,49 @@ pub func repl_step_term(new_term: u64) -> bool {
 }
 
 func repl_encode(i: usize, mut f: []mut u8) -> u32 {
-    wire_put_u32le(f, 0, 0x4c504452)
-    wire_put_u32le(f, 4, 1)
-    wire_put_u64le(f, 8, 1)
-    wire_put_u64le(f, 16, g_repl.terms[i])
-    wire_put_u64le(f, 24, g_repl.indices[i])
-    wire_put_u64le(f, 32, g_repl.lsns[i])
-    wire_put_u64le(f, 40, g_repl.prev[i])
-    wire_put_u64le(f, 48, g_repl.clocks[i])
-    wire_put_u64le(f, 56, g_repl_leader)
-    wire_put_u64le(f, 64, g_repl.payloads[i])
-    let crc: u32 = wire_crc(f[64..72])
-    wire_put_u32le(f, 72, crc)
-    wire_put_u32le(f, 76, wire_crc(f[0..76]))
+    wire.WirePutU32LE(f, 0, 0x4c504452)
+    wire.WirePutU32LE(f, 4, 1)
+    wire.WirePutU64LE(f, 8, 1)
+    wire.WirePutU64LE(f, 16, g_repl.terms[i])
+    wire.WirePutU64LE(f, 24, g_repl.indices[i])
+    wire.WirePutU64LE(f, 32, g_repl.lsns[i])
+    wire.WirePutU64LE(f, 40, g_repl.prev[i])
+    wire.WirePutU64LE(f, 48, g_repl.clocks[i])
+    wire.WirePutU64LE(f, 56, g_repl.leaders[i])
+    wire.WirePutU64LE(f, 64, g_repl.payloads[i])
+    let crc: u32 = wire.WireCrc(f[64..72])
+    wire.WirePutU32LE(f, 72, crc)
+    wire.WirePutU32LE(f, 76, wire.WireCrc(f[0..76]))
     return crc
 }
 
-pub func repl_frame_crc_ok(idx: u32) -> bool {
+func ReplFrameCrcOk(idx: u32) -> bool {
     if idx >= 256 || g_repl.lsns[idx] == 0 { return false; }
     let crc: u32 = repl_encode(idx as usize, g_repl.frame)
-    return crc == g_repl.crc[idx] && wire_get_u32le(g_repl.frame, 76) == g_repl.headers[idx]
+    return crc == g_repl.crc[idx] && wire.WireGetU32LE(g_repl.frame, 76) == g_repl.headers[idx]
 }
 
-pub func repl_append(hlc: u64, payload_u64: u64) -> u64 {
+func ReplAppend(hlc: u64, payload_u64: u64) -> u64 {
+    return appendTerm(g_repl_term, hlc, payload_u64)
+}
+
+func appendTerm(term: u64, hlc: u64, payload_u64: u64) -> u64 {
+    if g_repl_end == 0xffffffffffffffffu64 { return 0; }
     let i: usize = (g_repl_end & 255) as usize
     g_repl.prev[i] = g_repl_end
     g_repl_end = g_repl_end + 1
-    g_repl.terms[i] = g_repl_term
+    g_repl.terms[i] = term
+    g_repl.leaders[i] = g_repl_leader
     g_repl.indices[i] = g_repl_end
     g_repl.lsns[i] = g_repl_end
     g_repl.clocks[i] = hlc
     g_repl.payloads[i] = payload_u64
     g_repl.crc[i] = repl_encode(i, g_repl.frame)
-    g_repl.headers[i] = wire_get_u32le(g_repl.frame, 76)
+    g_repl.headers[i] = wire.WireGetU32LE(g_repl.frame, 76)
     return g_repl_end
 }
 
-pub func repl_flush_durable(up_to_lsn: u64) -> u64 {
+func ReplFlushDurable(up_to_lsn: u64) -> u64 {
     if up_to_lsn > g_repl_disk { g_repl_disk = up_to_lsn; }
     if g_repl_disk > g_repl_end { g_repl_disk = g_repl_end; }
     g_repl.matches[0] = g_repl_disk
@@ -130,7 +144,7 @@ func repl_validate(p: u32, term: u64) -> i32 {
     return 0
 }
 
-pub func repl_ack_peer(peer_idx: u32, term: u64, match_lsn: u64) -> i32 {
+func ReplAckPeer(peer_idx: u32, term: u64, match_lsn: u64) -> i32 {
     let rc: i32 = repl_validate(peer_idx, term)
     if rc != 0 { return rc; }
     var pos: u64 = match_lsn
@@ -148,29 +162,29 @@ pub func repl_ack_peer(peer_idx: u32, term: u64, match_lsn: u64) -> i32 {
     return 0
 }
 
-pub func repl_catchup_peer(peer_idx: u32, term: u64) -> u32 {
+func ReplCatchupPeer(peer_idx: u32, term: u64) -> u32 {
     if repl_validate(peer_idx, term) != 0 { return 0; }
     let start: u64 = g_repl.matches[peer_idx]
     var pos: u64 = start
     while pos < g_repl_disk {
         let i: u32 = (pos & 255) as u32
-        if g_repl.prev[i] != pos || g_repl.lsns[i] != pos + 1 || !repl_frame_crc_ok(i) { break; }
+        if g_repl.prev[i] != pos || g_repl.lsns[i] != pos + 1 || !ReplFrameCrcOk(i) { break; }
         pos = pos + 1
     }
-    if pos > start { repl_ack_peer(peer_idx, term, pos); }
+    if pos > start { ReplAckPeer(peer_idx, term, pos); }
     return (pos - start) as u32
 }
 
-pub func repl_append_lsn() -> u64 { return g_repl_end; }
-pub func repl_durable_lsn() -> u64 { return g_repl_disk; }
-pub func repl_replicated_lsn() -> u64 { return g_repl_majority; }
-pub func repl_published_lsn() -> u64 { return g_repl_visible; }
-pub func repl_stale_rejects() -> u64 { return g_repl_stale; }
-pub func repl_invariants_ok() -> bool {
+func ReplAppendLSN() -> u64 { return g_repl_end; }
+func ReplDurableLSN() -> u64 { return g_repl_disk; }
+func ReplReplicatedLSN() -> u64 { return g_repl_majority; }
+func ReplPublishedLSN() -> u64 { return g_repl_visible; }
+func ReplStaleRejects() -> u64 { return g_repl_stale; }
+func ReplInvariantsOk() -> bool {
     var votes: u32 = 0
     for i in 0..5 {
         if g_repl.matches[i] > g_repl_disk { return false; }
         if g_repl.matches[i] >= g_repl_visible { votes = votes + 1; }
     }
-    return votes >= 3 && g_repl_visible <= g_repl_majority && g_repl_majority <= g_repl_disk && g_repl_disk <= g_repl_end
+    return (votes >= 3 || followerCommit >= g_repl_visible) && g_repl_visible <= g_repl_majority && g_repl_majority <= g_repl_disk && g_repl_disk <= g_repl_end
 }

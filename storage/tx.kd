@@ -1,47 +1,53 @@
-pkg deltadb
+pkg storage
 
-pub const TX_MAX_SLOTS: usize = 16
-pub const TX_MAX_READS: usize = 64
-pub const TX_MAX_WRITES: usize = 32
-pub const TX_VER_BUCKETS: usize = 256
-pub const TX_KEY_KV: u8 = 1
-pub const TX_KEY_ROW: u8 = 2
-pub const TX_KEY_VEC: u8 = 3
-pub const TX_KEY_TBL: u8 = 4
-pub const TX_ERR_SSI: i32 = 40001
-pub const TX_ERR_CLOSED: i32 = -1
-pub const TX_ERR_FULL: i32 = -2
+import (
+    deltadb.wire
+)
+
+const (
+    TX_MAX_SLOTS: usize = 16
+    TX_MAX_READS: usize = 64
+    TX_MAX_WRITES: usize = 32
+    TX_VER_BUCKETS: usize = 256
+    TX_KEY_KV: u8 = 1
+    TX_KEY_ROW: u8 = 2
+    TX_KEY_VEC: u8 = 3
+    TX_KEY_TBL: u8 = 4
+    TX_ERR_SSI: i32 = 40001
+    TX_ERR_CLOSED: i32 = -1
+    TX_ERR_FULL: i32 = -2
+)
 
 // The connection loop serializes calls. Each slot owns 64 reads followed
 // by 32 writes in the key arrays. Only writes need payload storage.
 struct TxStorage {
-    pub active: [16]bool,
-    pub aborted: [16]bool,
-    pub snap_seq: [16]u64,
-    pub read_count: [16]usize,
-    pub write_count: [16]usize,
-    pub kind: [1536]u8,
-    pub tid: [1536]u32,
-    pub hash: [1536]u64,
-    pub deleted: [512]bool,
-    pub val_u64: [512]u64,
-    pub val_len: [512]usize,
-    pub val_bytes: [32768]u8,
-    pub ver_used: [1024]bool,
-    pub ver_kind: [1024]u8,
-    pub ver_tid: [1024]u32,
-    pub ver_hash: [1024]u64,
-    pub ver_seq: [1024]u64,
-    pub ver_count: usize,
-    pub table_ver: [16]u64,
-    pub vec_ver: u64,
-    pub commit_seq: u64,
-    pub aborts: u64,
+    active: [16]bool,
+    aborted: [16]bool,
+    snap_seq: [16]u64,
+    read_count: [16]usize,
+    write_count: [16]usize,
+    kind: [1536]u8,
+    tid: [1536]u32,
+    hash: [1536]u64,
+    deleted: [512]bool,
+    val_u64: [512]u64,
+    val_len: [512]usize,
+    val_bytes: [32768]u8,
+    ver_used: [1024]bool,
+    ver_kind: [1024]u8,
+    ver_tid: [1024]u32,
+    ver_hash: [1024]u64,
+    ver_seq: [1024]u64,
+    ver_count: usize,
+    table_ver: [16]u64,
+    vec_ver: u64,
+    commit_seq: u64,
+    aborts: u64,
 }
 
 var g_tx: TxStorage
 
-pub func tx_reset() {
+func TxReset() {
     for i in 0..16 {
         g_tx.active[i] = false
         g_tx.aborted[i] = false
@@ -56,11 +62,11 @@ pub func tx_reset() {
     g_tx.aborts = 0
 }
 
-pub func tx_commit_seq() -> u64 { return g_tx.commit_seq }
-pub func tx_commits() -> u64 { return g_tx.commit_seq }
-pub func tx_aborts() -> u64 { return g_tx.aborts }
+func TxCommitSeq() -> u64 { return g_tx.commit_seq }
+func TxCommits() -> u64 { return g_tx.commit_seq }
+func TxAborts() -> u64 { return g_tx.aborts }
 
-pub func tx_begin() -> i32 {
+func TxBegin() -> i32 {
     for i in 0..16 {
         if !g_tx.active[i] {
             g_tx.active[i] = true
@@ -72,29 +78,29 @@ pub func tx_begin() -> i32 {
     return TX_ERR_FULL
 }
 
-pub func tx_active(slot: i32) -> bool {
+func TxActive(slot: i32) -> bool {
     return slot >= 0 && slot < 16 && g_tx.active[slot]
 }
 
-pub func tx_read_count(slot: i32) -> u32 {
-    if !tx_active(slot) { return 0 }
+func TxReadCount(slot: i32) -> u32 {
+    if !TxActive(slot) { return 0 }
     return g_tx.read_count[slot] as u32
 }
 
-pub func tx_write_count(slot: i32) -> u32 {
-    if !tx_active(slot) { return 0 }
+func TxWriteCount(slot: i32) -> u32 {
+    if !TxActive(slot) { return 0 }
     return g_tx.write_count[slot] as u32
 }
 
-pub func tx_rollback(slot: i32) {
-    if tx_active(slot) {
+func TxRollback(slot: i32) {
+    if TxActive(slot) {
         g_tx.active[slot] = false
         g_tx.read_count[slot] = 0
         g_tx.write_count[slot] = 0
     }
 }
 
-pub func tx_hash_bytes(data: []u8) -> u64 {
+func TxHashBytes(data: []u8) -> u64 {
     var h: u64 = 0xcbf29ce484222325
     for i in 0..data.len {
         h = (h ^ (data[i] as u64)) * 1099511628211
@@ -116,8 +122,8 @@ func tx_record(p: usize, kind: u8, tid: u32, key: u64) {
     g_tx.hash[p] = key
 }
 
-pub func tx_read_track(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32 {
-    if !tx_active(slot) || kind < 1 || kind > 4 || table_id >= 16 { return TX_ERR_CLOSED }
+func TxReadTrack(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32 {
+    if !TxActive(slot) || kind < 1 || kind > 4 || table_id >= 16 { return TX_ERR_CLOSED }
     let base: usize = (slot as usize) * 96
     let n: usize = g_tx.read_count[slot]
     if tx_find(base, n, kind, table_id, key_hash) < n { return 0 }
@@ -128,7 +134,7 @@ pub func tx_read_track(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32
 }
 
 func tx_stage(slot: i32, kind: u8, tid: u32, key: u64, val: []u8, deleted: bool, meta: u64) -> i32 {
-    if !tx_active(slot) || kind < 1 || kind > 4 || tid >= 16 { return TX_ERR_CLOSED }
+    if !TxActive(slot) || kind < 1 || kind > 4 || tid >= 16 { return TX_ERR_CLOSED }
     let base: usize = (slot as usize) * 96 + 64
     let n: usize = g_tx.write_count[slot]
     let i: usize = tx_find(base, n, kind, tid, key)
@@ -143,22 +149,22 @@ func tx_stage(slot: i32, kind: u8, tid: u32, key: u64, val: []u8, deleted: bool,
     return 0
 }
 
-pub func tx_stage_put(slot: i32, kind: u8, table_id: u32, key_hash: u64, val: []u8) -> i32 {
+func TxStagePut(slot: i32, kind: u8, table_id: u32, key_hash: u64, val: []u8) -> i32 {
     return tx_stage(slot, kind, table_id, key_hash, val, false, 0)
 }
 
-pub func tx_stage_del(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32 {
+func TxStageDel(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32 {
     return tx_stage(slot, kind, table_id, key_hash, b"", true, 0)
 }
 
-pub func tx_stage_vec(slot: i32, vec_id: u32, meta_u64: u64) -> i32 {
+func TxStageVec(slot: i32, vec_id: u32, meta_u64: u64) -> i32 {
     var buf: [8]u8
-    wire_put_u64le(buf, 0, meta_u64)
+    wire.WirePutU64LE(buf, 0, meta_u64)
     return tx_stage(slot, TX_KEY_VEC, 0, vec_id as u64, buf, false, meta_u64)
 }
 
-pub func tx_lookup_staged(slot: i32, kind: u8, table_id: u32, key_hash: u64, mut dst: []mut u8) -> i32 {
-    if !tx_active(slot) { return -1 }
+func TxLookupStaged(slot: i32, kind: u8, table_id: u32, key_hash: u64, mut dst: []mut u8) -> i32 {
+    if !TxActive(slot) { return -1 }
     let n: usize = g_tx.write_count[slot]
     let i: usize = tx_find((slot as usize) * 96 + 64, n, kind, table_id, key_hash)
     if i == n { return -1 }
@@ -193,7 +199,7 @@ func tx_conflict(p: usize, snap: u64) -> bool {
 }
 
 func tx_abort(slot: i32) -> i32 {
-    tx_rollback(slot)
+    TxRollback(slot)
     g_tx.aborted[slot] = true
     g_tx.aborts = g_tx.aborts + 1
     return TX_ERR_SSI
@@ -201,8 +207,8 @@ func tx_abort(slot: i32) -> i32 {
 
 // Capture staged payloads before certification and apply them on success
 // in the same serialized call. Capacity failure leaves the slot open.
-pub func tx_commit_check_ssi(slot: i32) -> i32 {
-    if !tx_active(slot) { return TX_ERR_CLOSED }
+func TxCommitCheckSsi(slot: i32) -> i32 {
+    if !TxActive(slot) { return TX_ERR_CLOSED }
     let base: usize = (slot as usize) * 96
     let snap: u64 = g_tx.snap_seq[slot]
     for i in 0..g_tx.read_count[slot] {
@@ -229,6 +235,6 @@ pub func tx_commit_check_ssi(slot: i32) -> i32 {
         if g_tx.kind[p] == TX_KEY_VEC { g_tx.vec_ver = g_tx.commit_seq }
         g_tx.table_ver[g_tx.tid[p]] = g_tx.commit_seq
     }
-    tx_rollback(slot)
+    TxRollback(slot)
     return 0
 }

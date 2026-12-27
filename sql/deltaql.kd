@@ -1,13 +1,19 @@
-pkg deltadb
+pkg sql
+
+import (
+    deltadb.wire
+)
 
 // The two frontends share a cursor over the caller's bytes. Token kinds
 // are 0 EOF, 1 word, 2 number, 3 punctuation, 4 literal, 5 quoted name.
-var g_dql_pos: usize = 0
-var g_dql_start: usize = 0
-var g_dql_end: usize = 0
-var g_dql_kind: u8 = 0
-var g_dql_err: u32 = 0
-var g_dql_hints: u32 = 0
+var (
+    g_dql_pos: usize = 0
+    g_dql_start: usize = 0
+    g_dql_end: usize = 0
+    g_dql_kind: u8 = 0
+    g_dql_err: u32 = 0
+    g_dql_hints: u32 = 0
+)
 
 func dql_clear(mut q: &mut QirQuery) {
     q.table_id = 0
@@ -43,7 +49,7 @@ func dql_clear(mut q: &mut QirQuery) {
 }
 
 func dql_digit(c: u8) -> bool { return c >= 48 && c <= 57; }
-func dql_alpha(c: u8) -> bool { return (pgw_lower(c) >= 97 && pgw_lower(c) <= 122) || c == 95; }
+func dql_alpha(c: u8) -> bool { return (wire.PgwLower(c) >= 97 && wire.PgwLower(c) <= 122) || c == 95; }
 
 func dql_next(s: []u8) {
     var i: usize = g_dql_pos
@@ -90,7 +96,7 @@ func dql_next(s: []u8) {
 }
 
 func dql_is(s: []u8, word: []u8) -> bool {
-    return g_dql_kind != 0 && g_dql_kind != 4 && g_dql_kind != 5 && pgw_eq(s[g_dql_start..g_dql_end], word)
+    return g_dql_kind != 0 && g_dql_kind != 4 && g_dql_kind != 5 && wire.PgwEq(s[g_dql_start..g_dql_end], word)
 }
 
 func dql_take(s: []u8, word: []u8) -> bool {
@@ -100,12 +106,12 @@ func dql_take(s: []u8, word: []u8) -> bool {
 }
 
 func dql_name(s: []u8, word: []u8) -> bool {
-    return (g_dql_kind == 1 || g_dql_kind == 5) && pgw_eq(s[g_dql_start..g_dql_end], word)
+    return (g_dql_kind == 1 || g_dql_kind == 5) && wire.PgwEq(s[g_dql_start..g_dql_end], word)
 }
 
 func dql_table(s: []u8) -> u32 {
     if g_dql_kind != 1 && g_dql_kind != 5 { return 0; }
-    let oid: u32 = pgw_catalog_table_oid(s[g_dql_start..g_dql_end])
+    let oid: u32 = wire.PgwCatalogTableOid(s[g_dql_start..g_dql_end])
     if oid < 16385 { return 0; }
     dql_next(s)
     return oid - 16384
@@ -162,9 +168,9 @@ func dql_limit(s: []u8, mut q: &mut QirQuery, sql: bool) -> bool {
 func dql_prefix(pattern: []u8, name: []u8) -> bool {
     if pattern.len > 0 && pattern[pattern.len-1] == 37 {
         let n: usize = pattern.len - 1
-        return n <= name.len && pgw_eq(pattern[0..n], name[0..n])
+        return n <= name.len && wire.PgwEq(pattern[0..n], name[0..n])
     }
-    return pgw_eq(pattern, name)
+    return wire.PgwEq(pattern, name)
 }
 
 func dql_region(s: []u8) -> bool {
@@ -243,7 +249,7 @@ func dql_stage(s: []u8, mut q: &mut QirQuery) -> bool {
     return false
 }
 
-pub func dql_parse(src: []u8, mut out: &mut QirQuery) -> i32 {
+func DqlParse(src: []u8, mut out: &mut QirQuery) -> i32 {
     dql_clear(out)
     dql_next(src)
     while dql_stage(src, out) {

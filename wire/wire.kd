@@ -1,0 +1,297 @@
+pkg wire
+
+struct DbStorage {
+    wal: [262144]u8,
+    offsets: [4096]usize,
+    frame: [16384]u8,
+}
+var g_db: DbStorage
+
+@wire(size = 64, align = 8)
+struct PageHeader {
+    magic: u32le = 0x3142444b,
+    wire_schema_v: u16le = 1,
+    page_kind: u8,
+    flags: u8,
+    page_id: u64le,
+    page_lsn: u64le,
+    generation: u64le,
+    segment_id: u64le,
+    right_sibling: u64le,
+    lower: u16le,
+    upper: u16le,
+    slot_count: u16le,
+    reserved: u16le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
+}
+
+@wire(size = 80, align = 8)
+struct WalHeader {
+    magic: u16le = 0x4357,
+    wire_schema_v: u8 = 1,
+    record_kind: u8,
+    flags: u16le,
+    header_bytes: u16le = 80,
+    record_bytes: u32le,
+    payload_bytes: u32le,
+    lsn: u64le,
+    prev_lsn: u64le,
+    tx_id: u64le,
+    page_id: u64le,
+    epoch: u64le,
+    hlc: u64le,
+    actor_id: u64le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
+}
+
+@wire(size = 32, align = 8)
+struct RpcFrame {
+    wire_schema_v: u16le = 1,
+    opcode: u16le,
+    payload_bytes: u32le,
+    request_id: u64le,
+    hlc: u64le,
+    payload_crc32c: u32le,
+    header_crc32c: u32le,
+}
+
+@wire(size = 48, align = 8)
+struct ManifestMeta {
+    wire_schema_v: u16le = 1,
+    hnsw_m: u16le,
+    ef_construction: u32le,
+    ef_search: u32le,
+    quant_bits: u16le = 4,
+    dim: u16le = 32,
+    seed: u64le,
+    provider_hash: u64le,
+    checkpoint_lsn: u64le,
+    epoch: u64le,
+}
+
+cap DbTree at "/db/main" {
+    file "ctl": ctl Bytes
+    file "query": rw Bytes
+    file "tx": rw Bytes
+    file "stats": ro Bytes
+}
+
+// Provider zero denotes the built-in, caller-supplied codebook.
+var g_wire_provider: u64 = 0
+func WireManifestBind(provider_hash: u64) { g_wire_provider = provider_hash; }
+
+func WireManifestValidate(expected_schema: u16, expected_dim: u16, expected_provider: u64) -> i32 {
+    if expected_schema != 1 { return -1; }
+    if expected_dim != 32 { return -2; }
+    if expected_provider != g_wire_provider { return -3; }
+    return 0
+}
+
+func WirePutU16LE(mut buf: []mut u8, off: usize, v: u16) {
+    if buf.len < 2 || off > buf.len - 2 { return; }
+    for i in 0..2 { buf[off+i] = (v >> ((i * 8) as u16)) as u8; }
+}
+
+func WireGetU16LE(buf: []u8, off: usize) -> u16 { return wire_read16(buf, off); }
+
+func wire_read16(buf: []u8, off: usize) -> u16 {
+    if buf.len < 2 || off > buf.len - 2 { return 0; }
+    var v: u16 = 0
+    for i in 0..2 { v = v | ((buf[off+i] as u16) << ((i * 8) as u16)); }
+    return v
+}
+
+func WirePutU32LE(mut buf: []mut u8, off: usize, v: u32) {
+    if buf.len < 4 || off > buf.len - 4 { return; }
+    for i in 0..4 { buf[off+i] = (v >> ((i * 8) as u32)) as u8; }
+}
+
+func WireGetU32LE(buf: []u8, off: usize) -> u32 { return wire_read32(buf, off); }
+
+func wire_read32(buf: []u8, off: usize) -> u32 {
+    if buf.len < 4 || off > buf.len - 4 { return 0; }
+    var v: u32 = 0
+    for i in 0..4 { v = v | ((buf[off+i] as u32) << ((i * 8) as u32)); }
+    return v
+}
+
+func WirePutU64LE(mut buf: []mut u8, off: usize, v: u64) {
+    if buf.len < 8 || off > buf.len - 8 { return; }
+    for i in 0..8 { buf[off+i] = (v >> ((i * 8) as u64)) as u8; }
+}
+
+func WireGetU64LE(buf: []u8, off: usize) -> u64 {
+    if buf.len < 8 || off > buf.len - 8 { return 0; }
+    var v: u64 = 0
+    for i in 0..8 { v = v | ((buf[off+i] as u64) << ((i * 8) as u64)); }
+    return v
+}
+
+func WireEncodePageHdr(mut buf: []mut u8, h: PageHeader) -> bool {
+    if buf.len < 64 { return false; }
+    WirePutU32LE(buf, 0, 0x3142444b)
+    WirePutU16LE(buf, 4, 1)
+    buf[6] = h.page_kind
+    buf[7] = h.flags
+    WirePutU64LE(buf, 8, h.page_id)
+    WirePutU64LE(buf, 16, h.page_lsn)
+    WirePutU64LE(buf, 24, h.generation)
+    WirePutU64LE(buf, 32, h.segment_id)
+    WirePutU64LE(buf, 40, h.right_sibling)
+    WirePutU16LE(buf, 48, h.lower)
+    WirePutU16LE(buf, 50, h.upper)
+    WirePutU16LE(buf, 52, h.slot_count)
+    WirePutU16LE(buf, 54, 0)
+    WirePutU32LE(buf, 56, h.payload_crc32c)
+    WirePutU32LE(buf, 60, WireCrc(buf[0..60]))
+    return true
+}
+
+func WireVerifyPageHdr(buf: []u8) -> bool {
+    return buf.len >= 64 && wire_read32(buf, 0) == 0x3142444b &&
+        wire_read16(buf, 4) == 1 && wire_read32(buf, 60) == WireCrc(buf[0..60])
+}
+
+// Logical offsets start at zero. Reset releases the old span and advances
+// the ring head. Never overwrite live records when the ring is full.
+var (
+    g_wire_head: usize = 0
+    g_wire_used: usize = 0
+    g_wire_count: u32 = 0
+    g_wire_lsn: u64 = 0
+)
+
+func WireWalReset() {
+    g_wire_head = (g_wire_head + g_wire_used) & 262143
+    g_wire_used = 0
+    g_wire_count = 0
+    g_wire_lsn = 0
+}
+
+@assert_fact(allocates == none)
+func WireWalAppend(kind: u8, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> u64 {
+    return wire_append(g_db.frame, kind, tx_id, page_id, epoch, hlc, actor_id, payload)
+}
+
+func wire_append(mut f: []mut u8, kind: u8, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> u64 {
+    if payload.len > f.len - 80 || payload.len + 80 > 262144 - g_wire_used { return 0; }
+    let size: usize = 80 + payload.len
+    let lsn: u64 = g_wire_lsn + 1
+    WireEncodeWal(f, kind, lsn, tx_id, page_id, epoch, hlc, actor_id, payload)
+    for i in 0..size { g_db.wal[(g_wire_head + g_wire_used + i) & 262143] = f[i]; }
+    g_db.offsets[g_wire_count] = g_wire_used
+    g_wire_used = g_wire_used + size
+    g_wire_count = g_wire_count + 1
+    g_wire_lsn = lsn
+    return lsn
+}
+
+func WireWalCorruptByte(off: usize) {
+    if off < g_wire_used {
+        let i: usize = (g_wire_head + off) & 262143
+        g_db.wal[i] = g_db.wal[i] ^ 1
+    }
+}
+
+func wire_load(mut f: []mut u8, off: usize) -> usize {
+    if f.len < 80 || off > g_wire_used || g_wire_used - off < 80 { return 0; }
+    for i in 0..80 { f[i] = g_db.wal[(g_wire_head + off + i) & 262143]; }
+    let size: usize = WireGetU32LE(f, 8) as usize
+    if size < 80 || size > f.len || size > g_wire_used - off { return 0; }
+    if WireGetU16LE(f, 0) != 0x4357 || f[2] != 1 || WireGetU16LE(f, 6) != 80 { return 0; }
+    if WireGetU32LE(f, 12) != (size - 80) as u32 || WireGetU32LE(f, 76) != WireCrc(f[0..76]) { return 0; }
+    for j in 80..size { f[j] = g_db.wal[(g_wire_head + off + j) & 262143]; }
+    if WireGetU32LE(f, 72) != WireCrc(f[80..size]) { return 0; }
+    return size
+}
+
+@assert_fact(allocates == none)
+func WireWalRecover() -> u32 {
+    var off: usize = 0
+    g_wire_count = 0
+    while off < g_wire_used {
+        let size: usize = wire_load(g_db.frame, off)
+        if size == 0 { break; }
+        let prev: u64 = g_wire_count as u64
+        if WireGetU64LE(g_db.frame, 24) != prev || WireGetU64LE(g_db.frame, 16) != prev + 1 { break; }
+        g_db.offsets[g_wire_count] = off
+        g_wire_count = g_wire_count + 1
+        off = off + size
+    }
+    g_wire_used = off
+    g_wire_lsn = g_wire_count as u64
+    return g_wire_count
+}
+
+func wire_record(idx: u32) -> usize {
+    if idx >= g_wire_count { return 0; }
+    return wire_load(g_db.frame, g_db.offsets[idx])
+}
+
+func WireWalRecordLSN(idx: u32) -> u64 {
+    if wire_record(idx) == 0 { return 0; }
+    return WireGetU64LE(g_db.frame, 16)
+}
+
+func WireWalRecordTx(idx: u32) -> u64 {
+    if wire_record(idx) == 0 { return 0; }
+    return WireGetU64LE(g_db.frame, 32)
+}
+
+func WireWalRecordKind(idx: u32) -> u8 {
+    if wire_record(idx) == 0 { return 0; }
+    return g_db.frame[3]
+}
+
+func WireWalRecordPayloadU64(idx: u32) -> u64 {
+    if wire_record(idx) < 88 { return 0; }
+    return WireGetU64LE(g_db.frame, 80)
+}
+
+// Reflected CRC-32C.
+func WireCrc(data: []u8) -> u32 {
+    return WireCrcExtend(0, data)
+}
+
+func WireCrcExtend(previous: u32, data: []u8) -> u32 {
+    var crc: u32 = previous ^ 0xffffffff
+    for i in 0..data.len {
+        crc = crc ^ (data[i] as u32)
+        for bit in 0..8 {
+            if (crc & 1) == 1 { crc = (crc >> 1) ^ 0x82f63b78; }
+            else { crc = crc >> 1; }
+        }
+    }
+    return crc ^ 0xffffffff
+}
+
+func WireWalCopyRecord(idx: u32, mut dst: []mut u8) -> usize {
+    if idx >= g_wire_count { return 0; }
+    return wire_load(dst, g_db.offsets[idx])
+}
+
+
+func WireEncodeWal(mut f: []mut u8, kind: u8, lsn: u64, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> usize {
+    if lsn == 0 || f.len < 80 || payload.len > f.len - 80 { return 0; }
+    let size: usize = payload.len + 80
+    WirePutU16LE(f, 0, 0x4357)
+    f[2] = 1
+    f[3] = kind
+    WirePutU16LE(f, 4, 0)
+    WirePutU16LE(f, 6, 80)
+    WirePutU32LE(f, 8, size as u32)
+    WirePutU32LE(f, 12, payload.len as u32)
+    WirePutU64LE(f, 16, lsn)
+    WirePutU64LE(f, 24, lsn - 1)
+    WirePutU64LE(f, 32, tx_id)
+    WirePutU64LE(f, 40, page_id)
+    WirePutU64LE(f, 48, epoch)
+    WirePutU64LE(f, 56, hlc)
+    WirePutU64LE(f, 64, actor_id)
+    WirePutU32LE(f, 72, WireCrc(payload))
+    WirePutU32LE(f, 76, WireCrc(f[0..76]))
+    for j in 0..payload.len { f[80+j] = payload[j]; }
+    return size
+}

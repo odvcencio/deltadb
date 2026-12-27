@@ -1,7 +1,7 @@
-pkg deltadb.deploy
+pkg deploy
 
 // Deployment workload descriptor for least-privilege cells / k3s manifest emission.
 @budget(arena = 256MiB, threads = 4, disk_write = 1GiB)
-pub func main() ! uses /net/tcp:rw, /fs/data:rw, /io/stdout:wo {
+func main() ! uses /net/tcp:rw, /fs:rw, /io/stdout:wo {
     return
 }
