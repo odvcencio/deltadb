@@ -1,0 +1,10 @@
+[package]
+name = "kudadb"
+version = "0.1.0"
+edition = "2026"
+
+[targets]
+enabled = ["c23", "wasm32", "gopkg"]
+
+[capabilities]
+allow = ["/fs/db:rw", "/io/stdout:wo", "/clock:ro", "/db/main:rw"]

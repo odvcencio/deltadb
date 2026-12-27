@@ -1,0 +1,533 @@
+pkg kudadb
+
+pub enum QirOp : u8 {
+    OP_SCAN = 1, OP_COVERING_SCAN = 2, OP_FILTER = 3, OP_HASH_JOIN = 4,
+    OP_MERGE_JOIN = 5, OP_NESTED_LOOP = 6, OP_GROUP_SUM = 7, OP_TOP_K = 8,
+    OP_CACHE_WRAP = 9, OP_AS_OF = 10, OP_UPSERT = 11, OP_UPDATE = 12, OP_DELETE = 13,
+}
+
+pub struct QirQuery {
+    pub filter_val: i64,
+    pub cache_ttl_ms: u64,
+    pub as_of_hlc: u64,
+    pub upsert_key: u64,
+    pub upsert_val: u64,
+    pub conflict_val: u64,
+    pub table_id: u32,
+    pub join_count: u32,
+    pub join_tables: [5]u32,
+    pub limit_n: u32,
+    pub offset_n: u32,
+    pub hints_mask: u32,
+    pub err_code: u32,
+    pub join_keys: [5]u8,
+    pub filter_col: u8,
+    pub filter_op: u8,
+    pub group_by_region: bool,
+    pub returning: bool,
+    pub is_write: bool,
+    pub upsert_mode: u8,
+    pub write_op: u8,
+    pub covering: bool,
+    pub has_limit: bool,
+    pub descending: bool,
+    pub count_only: bool,
+    pub order_id: bool,
+    pub has_conflict_val: bool,
+    pub sum_only: bool,
+}
+
+pub struct TableStats {
+    pub rows: u64,
+    pub selectivity_pct: u32,
+    pub histogram: [4]u32,
+    pub sorted: bool,
+    pub covering: bool,
+}
+
+pub struct QirPlan {
+    pub g_qir_plan_ops: [24]u32,
+    pub costs: [24]u64,
+    pub tables: [24]u32,
+}
+
+struct QirStorage {
+    // Wasm hosts must grow memory to 14 pages. Pages 12 and 13 hold QIR.
+    pub gap: [786432]u8,
+    pub plan: QirPlan,
+    pub rows: [7]u64,
+    pub sorted: [7]u8,
+    pub covering: [7]u8,
+    pub histogram: [28]u32,
+    pub cust_id: [1024]u32,
+    pub region_id: [1024]u32,
+    pub product_id: [1024]u32,
+    pub tag: [1024]u32,
+    pub amount_micros: [1024]i64,
+    pub hlc: [1024]u64,
+    pub present: [1024]u8,
+    pub join_ops: [5]u32,
+    pub inner_keys: [5120]u32,
+    pub inner_size: [5]usize,
+    pub cursor: [5]usize,
+    pub lanes: [32]i64,
+    pub selected: [32]u8,
+    pub sums: [5]i64,
+    pub counts: [5]u32,
+    pub g_qir_out_ids: [1024]u64,
+    pub g_qir_out_vals: [1024]i64,
+    pub saved_ids: [1024]u64,
+    pub saved_vals: [1024]i64,
+    pub saved_counts: [5]u32,
+    pub signature: [20]u64,
+    pub saved_signature: [20]u64,
+}
+
+var g_qir: QirStorage = null;
+var g_qir_index_epoch: u64 = 0;
+var g_qir_ops: u32 = 0;
+var g_qir_cost: u64 = 0;
+var g_qir_count: u32 = 0;
+var g_qir_hit: bool = false;
+var g_qir_saved: u32 = 0;
+var g_qir_token: u64 = 0;
+
+pub fn qir_out_count() -> u32 { return g_qir_count; }
+pub fn qir_out_id(i: u32) -> u64 {
+    if i >= g_qir_count { return 0; }
+    return g_qir.g_qir_out_ids[i];
+}
+pub fn qir_out_val(i: u32) -> i64 {
+    if i >= g_qir_count { return 0; }
+    return g_qir.g_qir_out_vals[i];
+}
+pub fn qir_out_sum() -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..g_qir_count { total = total + g_qir.g_qir_out_vals[i]; }
+    return total;
+}
+pub fn qir_group_count(region: u32) -> u32 {
+    if region > 4 { return 0; }
+    return g_qir.counts[region];
+}
+pub fn qir_plan_op(i: u32) -> u32 {
+    if i >= g_qir_ops { return 0; }
+    return g_qir.plan.g_qir_plan_ops[i];
+}
+pub fn qir_plan_op_count() -> u32 { return g_qir_ops; }
+pub fn qir_plan_cost() -> u64 { return g_qir_cost; }
+pub fn qir_last_cache_hit() -> bool { return g_qir_hit; }
+
+fn qir_push(op: QirOp, table_id: u32, cost: u64) {
+    g_qir.plan.g_qir_plan_ops[g_qir_ops] = op as u32;
+    g_qir.plan.tables[g_qir_ops] = table_id;
+    g_qir.plan.costs[g_qir_ops] = cost;
+    g_qir_cost = g_qir_cost + cost;
+    g_qir_ops = g_qir_ops + 1;
+}
+
+// Cost units are key visits. A heap lookup adds one visit. A hash build
+// writes and reads each inner key, a merge reads each input once.
+fn qir_scan(t: u32, rows: u64, covered: bool) {
+    if covered { qir_push(QirOp::OP_COVERING_SCAN, t, rows); }
+    else { qir_push(QirOp::OP_SCAN, t, rows * 2); }
+}
+
+fn qir_join(t: u32, outer: u64, inner: u64, sorted: bool) -> u32 {
+    let mut op: QirOp = QirOp::OP_HASH_JOIN;
+    let mut cost: u64 = outer + inner * 2;
+    if sorted && outer + inner <= cost {
+        op = QirOp::OP_MERGE_JOIN;
+        cost = outer + inner;
+    }
+    // Tiny inner relations fit in one 16-key comparison batch.
+    if inner <= 16 {
+        op = QirOp::OP_NESTED_LOOP;
+        cost = outer;
+    }
+    qir_push(op, t, cost);
+    return op as u32;
+}
+
+pub fn qir_plan_joins(n_tables: u32, sorted_mask: u32, covering_mask: u32, min_rows: u64, max_rows: u64) -> u32 {
+    g_qir_ops = 0;
+    g_qir_cost = 0;
+    if n_tables == 0 || n_tables > 6 || min_rows > max_rows { return 0; }
+    qir_scan(1, max_rows, (covering_mask & 1) != 0);
+    let mut code: u32 = qir_plan_op(0);
+    let mut ordered: bool = (sorted_mask & 1) != 0;
+    for i in 1..n_tables {
+        let bit: u32 = 1u32 << (i as u32);
+        qir_scan((i as u32) + 1, min_rows, (covering_mask & bit) != 0);
+        ordered = ordered && (sorted_mask & bit) != 0;
+        code = qir_join((i as u32) + 1, max_rows, min_rows, ordered);
+    }
+    return code;
+}
+
+pub fn qir_reset() {
+    mvcc_reset();
+    wire_wal_reset();
+    g_qir_count = 0;
+    g_qir_ops = 0;
+    g_qir_cost = 0;
+    g_qir_hit = false;
+    g_qir_token = 0;
+    g_qir_index_epoch = 0;
+    for k in 0..1024 { g_qir.present[k] = 0; }
+    for i in 0..7 { g_qir.rows[i] = 0; }
+    for j in 0..28 { g_qir.histogram[j] = 0; }
+    for r in 0..5 { g_qir.counts[r] = 0; }
+}
+
+fn qir_dimensions(k: usize) {
+    g_qir.cust_id[k] = ((k + 15) % 16 + 1) as u32;
+    g_qir.region_id[k] = ((k + 3) % 4 + 1) as u32;
+    g_qir.product_id[k] = ((k * 3 + 15) % 16 + 1) as u32;
+    g_qir.tag[k] = (k % 8) as u32;
+}
+
+fn qir_bucket(v: u64) -> usize {
+    if v < 100 { return 0; }
+    if v < 250 { return 1; }
+    if v < 500 { return 2; }
+    return 3;
+}
+
+pub fn qir_seed_demo() {
+    qir_reset();
+    for k in 0..1024 { qir_dimensions(k); }
+    for t in 1..7 {
+        let mut n: usize = 16;
+        if t == 1 || t == 5 { n = 64; }
+        if t == 3 { n = 4; }
+        g_qir.rows[t] = n as u64;
+        g_qir.sorted[t] = 1;
+        g_qir.covering[t] = 1;
+        let tx: i32 = mvcc_tx_begin(0);
+        for i in 1..(n+1) {
+            let mut v: u64 = (i * 10) as u64;
+            if t == 2 { v = g_qir.region_id[i] as u64; }
+            if t == 3 { v = i as u64; }
+            if t == 4 { v = (i * 5) as u64; }
+            if t == 6 { v = (100 - i) as u64; }
+            mvcc_tx_put(tx, t as u32, i as u64, v, 0);
+            let b: usize = t * 4 + qir_bucket(v);
+            g_qir.histogram[b] = g_qir.histogram[b] + 1;
+        }
+        mvcc_tx_commit(tx, 0);
+        if t == 1 { qir_refresh_index(); }
+    }
+}
+
+// Refresh the covering projection after a write outside the QIR executor.
+fn qir_refresh_index() {
+    for k in 0..1024 {
+        let i: usize = mvcc_lookup(1, k as u32, 0xffffffffffffffffu64);
+        g_qir.present[k] = 0;
+        if i < 2048 && g_db.tombstone[i] == 0 {
+            g_qir.present[k] = 1;
+            g_qir.amount_micros[k] = g_db.val[i] as i64;
+            g_qir.hlc[k] = g_db.hlc[i];
+        }
+    }
+    g_qir_index_epoch = g_db.g_cache_table_epoch[1];
+}
+
+pub fn qir_stats(t: u32, threshold: u64, mut out: &mut TableStats) -> bool {
+    if t == 0 || t > 6 { return false; }
+    out.rows = g_qir.rows[t];
+    out.sorted = g_qir.sorted[t] != 0;
+    out.covering = g_qir.covering[t] != 0;
+    let mut estimate: u64 = 0;
+    for i in 0..4 {
+        let n: u32 = g_qir.histogram[(t as usize)*4+i];
+        out.histogram[i] = n;
+        if i > qir_bucket(threshold) { estimate = estimate + (n as u64); }
+        if i == qir_bucket(threshold) { estimate = estimate + (n as u64)/2; }
+    }
+    out.selectivity_pct = 0;
+    if out.rows > 0 { out.selectivity_pct = (estimate * 100 / out.rows) as u32; }
+    return true;
+}
+
+fn qir_emit(k: u64, v: i64) {
+    g_qir.g_qir_out_ids[g_qir_count] = k;
+    g_qir.g_qir_out_vals[g_qir_count] = v;
+    g_qir_count = g_qir_count + 1;
+}
+
+fn qir_write(q: &QirQuery, now: u64) -> i64 {
+    let t: u32 = q.table_id;
+    let k: u64 = q.upsert_key;
+    if k >= 1024 || q.as_of_hlc != 0 { return -1; }
+    let deleting: bool = q.write_op == 13;
+    if deleting { qir_push(QirOp::OP_DELETE, t, 1); }
+    else if q.write_op == 12 { qir_push(QirOp::OP_UPDATE, t, 1); }
+    else { qir_push(QirOp::OP_UPSERT, t, 1); }
+    let tx: i32 = mvcc_tx_begin(now);
+    if tx < 0 { return -1; }
+    let old: u64 = mvcc_tx_get(tx, t, k);
+    let found: bool = mvcc_last_found();
+    if found && q.upsert_mode == 0 && q.write_op == 11 { mvcc_tx_abort(tx); return -1; }
+    if (found && q.upsert_mode == 2) || (!found && (deleting || q.write_op == 12)) {
+        mvcc_tx_abort(tx);
+        return 0;
+    }
+    let mut value: u64 = q.upsert_val;
+    if found && q.has_conflict_val { value = q.conflict_val; }
+    let mut rc: i32 = 0;
+    if deleting {
+        value = old;
+        rc = mvcc_tx_delete(tx, t, k, now);
+    } else {
+        rc = mvcc_tx_put(tx, t, k, value, now);
+    }
+    if rc != 0 { mvcc_tx_abort(tx); return -1; }
+    if mvcc_tx_commit(tx, now) == 0 { return -1; }
+    if found {
+        let b: usize = (t as usize)*4 + qir_bucket(old);
+        if g_qir.histogram[b] > 0 { g_qir.histogram[b] = g_qir.histogram[b] - 1; }
+        if g_qir.rows[t] > 0 { g_qir.rows[t] = g_qir.rows[t] - 1; }
+    }
+    if !deleting {
+        qir_dimensions(k as usize);
+        let bin: usize = (t as usize)*4 + qir_bucket(value);
+        g_qir.histogram[bin] = g_qir.histogram[bin] + 1;
+        g_qir.rows[t] = g_qir.rows[t] + 1;
+    }
+    if t == 1 { qir_refresh_index(); }
+    if q.returning { qir_emit(k, value as i64); }
+    return 1;
+}
+
+// A single materialized result slot. Check every field and dependency
+// epoch before reusing it, even if another cache client used the same key.
+fn qir_signature(q: &QirQuery) -> bool {
+    g_qir.signature[0] = q.table_id as u64;
+    g_qir.signature[1] = q.filter_val as u64;
+    g_qir.signature[2] = (q.filter_col as u64)*256 + (q.filter_op as u64);
+    g_qir.signature[3] = q.limit_n as u64;
+    g_qir.signature[4] = q.offset_n as u64;
+    g_qir.signature[5] = q.as_of_hlc;
+    g_qir.signature[6] = q.cache_ttl_ms;
+    g_qir.signature[7] = 0;
+    if q.group_by_region { g_qir.signature[7] = 1; }
+    if q.has_limit { g_qir.signature[7] = g_qir.signature[7] + 2; }
+    if q.descending { g_qir.signature[7] = g_qir.signature[7] + 4; }
+    if q.count_only { g_qir.signature[7] = g_qir.signature[7] + 8; }
+    if q.order_id { g_qir.signature[7] = g_qir.signature[7] + 16; }
+    if q.sum_only { g_qir.signature[7] = g_qir.signature[7] + 32; }
+    g_qir.signature[8] = g_db.g_cache_table_epoch[q.table_id];
+    g_qir.signature[9] = q.join_count as u64;
+    for h in 10..20 { g_qir.signature[h] = 0; }
+    for i in 0..q.join_count {
+        g_qir.signature[10+i] = (q.join_tables[i] as u64) * 256 + (q.join_keys[i] as u64);
+        g_qir.signature[15+i] = g_db.g_cache_table_epoch[q.join_tables[i]];
+    }
+    for j in 0..20 {
+        if g_qir.signature[j] != g_qir.saved_signature[j] { return false; }
+    }
+    return true;
+}
+
+fn qir_filter(q: &QirQuery, k: usize, amount: i64) -> bool {
+    let mut v: i64 = amount;
+    if q.filter_col == 2 { v = k as i64; }
+    if q.filter_col == 3 { v = g_qir.region_id[k] as i64; }
+    if q.filter_op == 1 { return v > q.filter_val; }
+    if q.filter_op == 2 { return v >= q.filter_val; }
+    if q.filter_op == 3 { return v == q.filter_val; }
+    // Both parsers lower region prefixes to a bitset over the dictionary.
+    if q.filter_op == 4 { return q.filter_col == 3 && (q.filter_val & (1i64 << v)) != 0; }
+    return q.filter_op == 0;
+}
+
+fn qir_join_key(t: u32, k: usize) -> u64 {
+    if t == 2 { return g_qir.cust_id[k] as u64; }
+    if t == 3 { return g_qir.region_id[k] as u64; }
+    if t == 4 || t == 6 { return g_qir.product_id[k] as u64; }
+    return k as u64;
+}
+
+// Keys are bounded by MVCC to 0..1023. The hash join can therefore
+// use a collision-free identity hash. Other joins use sorted key vectors.
+fn qir_build_inner(j: usize, t: u32, ts: u64) {
+    let base: usize = j * 1024;
+    g_qir.inner_size[j] = 0;
+    g_qir.cursor[j] = 0;
+    for k in 0..1024 {
+        mvcc_get_as_of(t, k as u64, ts);
+        if g_qir.join_ops[j] == 4 {
+            g_qir.inner_keys[base+k] = 0;
+            if mvcc_last_found() { g_qir.inner_keys[base+k] = 1; }
+        } else if mvcc_last_found() {
+            g_qir.inner_keys[base+g_qir.inner_size[j]] = k as u32;
+            g_qir.inner_size[j] = g_qir.inner_size[j] + 1;
+        }
+    }
+}
+
+fn qir_probe(j: usize, key: u32) -> bool {
+    let base: usize = j * 1024;
+    if g_qir.join_ops[j] == 4 { return g_qir.inner_keys[base+(key as usize)] != 0; }
+    if g_qir.join_ops[j] == 5 {
+        while g_qir.cursor[j] < g_qir.inner_size[j] {
+            let current: u32 = g_qir.inner_keys[base+g_qir.cursor[j]];
+            if current >= key { return current == key; }
+            g_qir.cursor[j] = g_qir.cursor[j] + 1;
+        }
+        return false;
+    }
+    for i in 0..g_qir.inner_size[j] {
+        if g_qir.inner_keys[base+i] == key { return true; }
+    }
+    return false;
+}
+
+// Fetch a vector of visible versions, refine its selection mask per join,
+// then aggregate only surviving lanes.
+fn qir_batch(q: &QirQuery, base: usize, ts: u64) {
+    for lane in 0..32 {
+        let k: usize = base + lane;
+        let mut v: i64 = 0;
+        let mut visible: bool = false;
+        if q.covering && q.table_id == 1 && q.as_of_hlc == 0 {
+            v = g_qir.amount_micros[k];
+            visible = g_qir.present[k] != 0;
+        } else {
+            v = mvcc_get_as_of(q.table_id, k as u64, ts) as i64;
+            visible = mvcc_last_found();
+        }
+        g_qir.lanes[lane] = v;
+        g_qir.selected[lane] = 0;
+        if visible && qir_filter(q, k, v) { g_qir.selected[lane] = 1; }
+    }
+    for j in 0..q.join_count {
+        let mut t: u32 = q.join_tables[j];
+        if q.join_keys[j] != 0 { t = q.join_keys[j] as u32; }
+        for i in 0..32 {
+            if g_qir.selected[i] != 0 {
+                if !qir_probe(j, qir_join_key(t, base+i) as u32) { g_qir.selected[i] = 0; }
+            }
+        }
+    }
+    for n in 0..32 {
+        if g_qir.selected[n] != 0 {
+            let r: u32 = g_qir.region_id[base+n];
+            if q.group_by_region {
+                g_qir.sums[r] = g_qir.sums[r] + g_qir.lanes[n];
+                g_qir.counts[r] = g_qir.counts[r] + 1;
+            } else { qir_emit((base+n) as u64, g_qir.lanes[n]); }
+        }
+    }
+}
+
+fn qir_window(q: &QirQuery) {
+    if q.offset_n >= g_qir_count { g_qir_count = 0; return; }
+    let mut n: u32 = g_qir_count - q.offset_n;
+    if (q.has_limit || q.limit_n > 0) && n > q.limit_n { n = q.limit_n; }
+    if q.descending {
+        for i in 0..(n+q.offset_n) {
+            let mut best: usize = i;
+            for j in (i+1)..g_qir_count {
+                if q.order_id {
+                    if g_qir.g_qir_out_ids[j] > g_qir.g_qir_out_ids[best] { best = j; }
+                } else if g_qir.g_qir_out_vals[j] > g_qir.g_qir_out_vals[best] { best = j; }
+            }
+            let id: u64 = g_qir.g_qir_out_ids[i];
+            let val: i64 = g_qir.g_qir_out_vals[i];
+            g_qir.g_qir_out_ids[i] = g_qir.g_qir_out_ids[best];
+            g_qir.g_qir_out_vals[i] = g_qir.g_qir_out_vals[best];
+            g_qir.g_qir_out_ids[best] = id;
+            g_qir.g_qir_out_vals[best] = val;
+        }
+    }
+    for pos in 0..n {
+        let source: usize = pos + (q.offset_n as usize);
+        g_qir.g_qir_out_ids[pos] = g_qir.g_qir_out_ids[source];
+        g_qir.g_qir_out_vals[pos] = g_qir.g_qir_out_vals[source];
+    }
+    g_qir_count = n;
+}
+
+@assert_fact(allocates == none)
+pub fn qir_exec(q: &QirQuery, now_ms: u64) -> i64 {
+    g_qir_hit = false;
+    g_qir_count = 0;
+    g_qir_ops = 0;
+    g_qir_cost = 0;
+    for r in 0..5 { g_qir.sums[r] = 0; g_qir.counts[r] = 0; }
+    let t: u32 = q.table_id;
+    if q.err_code != 0 || t == 0 || t > 6 || q.join_count > 5 { return -1; }
+    if q.is_write { return qir_write(q, now_ms); }
+    let mut ts: u64 = 0xffffffffffffffffu64;
+    if q.as_of_hlc > 0 { ts = q.as_of_hlc; qir_push(QirOp::OP_AS_OF, t, 0); }
+    let mut rows: u64 = g_qir.rows[t];
+    qir_scan(t, rows, q.covering && t == 1 && q.as_of_hlc == 0);
+    if q.filter_op != 0 {
+        qir_push(QirOp::OP_FILTER, t, rows);
+        let mut stats: TableStats = TableStats.{};
+        if q.filter_op == 1 && qir_stats(t, q.filter_val as u64, &mut stats) {
+            rows = rows * (stats.selectivity_pct as u64) / 100;
+        }
+    }
+    for j in 0..q.join_count {
+        let inner: u32 = q.join_tables[j];
+        if inner == 0 || inner > 6 { return -1; }
+        qir_scan(inner, g_qir.rows[inner], g_qir.covering[inner] != 0);
+        g_qir.join_ops[j] = qir_join(inner, rows, g_qir.rows[inner], inner == 5 && q.join_keys[j] <= 1 && g_qir.sorted[t] != 0);
+    }
+    if q.group_by_region { qir_push(QirOp::OP_GROUP_SUM, t, rows); }
+    if q.has_limit || q.limit_n > 0 || q.descending { qir_push(QirOp::OP_TOP_K, t, rows); }
+    let epoch: u64 = g_db.g_cache_table_epoch[t];
+    let key: u64 = 0x5149520000000000u64 + g_qir_token;
+    if q.cache_ttl_ms > 0 {
+        qir_push(QirOp::OP_CACHE_WRAP, t, 1);
+        let same: bool = qir_signature(q);
+        let mut lookup: u64 = key;
+        if !same { lookup = key + 1; }
+        let token: u64 = cache_get_valid(t, lookup, epoch, now_ms);
+        if same && cache_last_hit() && token == g_qir_token && token != 0 {
+            g_qir_hit = true;
+            for i in 0..g_qir_saved { qir_emit(g_qir.saved_ids[i], g_qir.saved_vals[i]); }
+            for c in 0..5 { g_qir.counts[c] = g_qir.saved_counts[c]; }
+            return g_qir_count as i64;
+        }
+    }
+    if q.covering && t == 1 && g_qir_index_epoch != epoch { qir_refresh_index(); }
+    for z in 0..q.join_count { qir_build_inner(z, q.join_tables[z], ts); }
+    for block in 0..32 { qir_batch(q, block * 32, ts); }
+    if q.group_by_region {
+        for region in 1..5 {
+            if g_qir.counts[region] > 0 {
+                let mut value: i64 = g_qir.sums[region];
+                if q.count_only { value = g_qir.counts[region] as i64; }
+                qir_emit(region as u64, value);
+            }
+        }
+    }
+    if q.sum_only && !q.group_by_region {
+        let total: i64 = qir_out_sum();
+        g_qir_count = 0;
+        qir_emit(0, total);
+    }
+    if q.count_only && !q.group_by_region {
+        let count: i64 = g_qir_count as i64;
+        g_qir_count = 0;
+        qir_emit(0, count);
+    }
+    qir_window(q);
+    if q.cache_ttl_ms > 0 {
+        g_qir_token = g_qir_token + 1;
+        g_qir_saved = g_qir_count;
+        for a in 0..20 { g_qir.saved_signature[a] = g_qir.signature[a]; }
+        for b in 0..5 { g_qir.saved_counts[b] = g_qir.counts[b]; }
+        for h in 0..g_qir_count {
+            g_qir.saved_ids[h] = g_qir.g_qir_out_ids[h];
+            g_qir.saved_vals[h] = g_qir.g_qir_out_vals[h];
+        }
+        cache_put(t, key + 1, g_qir_token, epoch, now_ms, q.cache_ttl_ms);
+    }
+    return g_qir_count as i64;
+}

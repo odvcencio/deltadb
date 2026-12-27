@@ -1,0 +1,255 @@
+pkg kudadb
+
+// The two frontends share a cursor over the caller's bytes. Token kinds
+// are 0 EOF, 1 word, 2 number, 3 punctuation, 4 literal, 5 quoted name.
+var g_dql_pos: usize = 0;
+var g_dql_start: usize = 0;
+var g_dql_end: usize = 0;
+var g_dql_kind: u8 = 0;
+var g_dql_err: u32 = 0;
+var g_dql_hints: u32 = 0;
+
+fn dql_clear(mut q: &mut QirQuery) {
+    q.table_id = 0;
+    q.join_count = 0;
+    for i in 0..5 { q.join_tables[i] = 0; q.join_keys[i] = 0; }
+    q.filter_col = 0;
+    q.filter_op = 0;
+    q.filter_val = 0;
+    q.group_by_region = false;
+    q.limit_n = 0;
+    q.offset_n = 0;
+    q.cache_ttl_ms = 0;
+    q.as_of_hlc = 0;
+    q.returning = false;
+    q.is_write = false;
+    q.upsert_key = 0;
+    q.upsert_val = 0;
+    q.upsert_mode = 0;
+    q.hints_mask = 0;
+    q.err_code = 0;
+    q.write_op = 0;
+    q.covering = false;
+    q.has_limit = false;
+    q.descending = false;
+    q.count_only = false;
+    q.order_id = false;
+    q.sum_only = false;
+    q.has_conflict_val = false;
+    q.conflict_val = 0;
+    g_dql_err = 0;
+    g_dql_hints = 0;
+    g_dql_pos = 0;
+}
+
+fn dql_digit(c: u8) -> bool { return c >= 48 && c <= 57; }
+fn dql_alpha(c: u8) -> bool { return (pgw_lower(c) >= 97 && pgw_lower(c) <= 122) || c == 95; }
+
+fn dql_next(s: []u8) {
+    let mut i: usize = g_dql_pos;
+    while i < s.len && s[i] <= 32 { i = i + 1; }
+    g_dql_start = i;
+    g_dql_end = i;
+    g_dql_kind = 0;
+    if i >= s.len || g_dql_err != 0 { return; }
+    let c: u8 = s[i];
+    i = i + 1;
+    g_dql_kind = 3;
+    if dql_alpha(c) {
+        g_dql_kind = 1;
+        while i < s.len && (dql_alpha(s[i]) || dql_digit(s[i])) { i = i + 1; }
+    } else if dql_digit(c) {
+        g_dql_kind = 2;
+        while i < s.len && dql_digit(s[i]) { i = i + 1; }
+        if i < s.len && s[i] == 46 {
+            i = i + 1;
+            let point: usize = i;
+            while i < s.len && dql_digit(s[i]) { i = i + 1; }
+            if i - point > 6 { g_dql_err = ERR_PRECISION_LOSS; }
+            if i == point { g_dql_err = 1; }
+        }
+    } else if c == 39 || c == 34 || c == 96 || c == 91 {
+        g_dql_kind = 5;
+        let mut close: u8 = c;
+        if c == 39 { g_dql_kind = 4; }
+        if c == 96 { g_dql_hints = g_dql_hints | HINT_BACKTICK_QUOTE; }
+        if c == 91 { close = 93; g_dql_hints = g_dql_hints | HINT_BRACKET_QUOTE; }
+        if c == 34 { g_dql_hints = g_dql_hints | HINT_DOUBLE_QUOTE; }
+        g_dql_start = i;
+        while i < s.len && s[i] != close { i = i + 1; }
+        if i == s.len { g_dql_err = 1; g_dql_kind = 0; return; }
+        g_dql_end = i;
+        g_dql_pos = i + 1;
+        return;
+    } else if i < s.len {
+        if c == 45 && s[i] == 45 { g_dql_err = ERR_SQLI_MULTISTMT; }
+        if (c == 62 || c == 61) && s[i] == 61 { i = i + 1; }
+    }
+    g_dql_pos = i;
+    g_dql_end = i;
+}
+
+fn dql_is(s: []u8, word: []u8) -> bool {
+    return g_dql_kind != 0 && g_dql_kind != 4 && g_dql_kind != 5 && pgw_eq(s[g_dql_start..g_dql_end], word);
+}
+
+fn dql_take(s: []u8, word: []u8) -> bool {
+    if !dql_is(s, word) { return false; }
+    dql_next(s);
+    return true;
+}
+
+fn dql_name(s: []u8, word: []u8) -> bool {
+    return (g_dql_kind == 1 || g_dql_kind == 5) && pgw_eq(s[g_dql_start..g_dql_end], word);
+}
+
+fn dql_table(s: []u8) -> u32 {
+    if g_dql_kind != 1 && g_dql_kind != 5 { return 0; }
+    let oid: u32 = pgw_catalog_table_oid(s[g_dql_start..g_dql_end]);
+    if oid < 16385 { return 0; }
+    dql_next(s);
+    return oid - 16384;
+}
+
+// Integer amounts are already micros. A decimal point denotes major units.
+fn dql_number(s: []u8, money: bool) -> u64 {
+    if g_dql_kind != 2 { g_dql_err = 1; return 0; }
+    let mut value: u64 = 0;
+    let mut scale: u64 = 1;
+    for i in g_dql_start..g_dql_end {
+        if s[i] == 46 {
+            if !money { g_dql_err = 1; return 0; }
+            scale = 1000000;
+        } else {
+            let digit: u64 = (s[i] - 48) as u64;
+            if value > (0xffffffffffffffffu64 - digit) / 10 { g_dql_err = 1; return 0; }
+            value = value * 10 + digit;
+            if scale > 1 { scale = scale / 10; }
+        }
+    }
+    if value > 0xffffffffffffffffu64 / scale { g_dql_err = 1; return 0; }
+    dql_next(s);
+    return value * scale;
+}
+
+fn dql_u32(s: []u8) -> u32 {
+    let n: u64 = dql_number(s, false);
+    if n > 4294967295 { g_dql_err = 1; }
+    return n as u32;
+}
+
+fn dql_cache(s: []u8, mut q: &mut QirQuery) -> bool {
+    let ttl: u64 = dql_number(s, false);
+    if ttl == 0 || ttl > 18446744073709551u64 { return false; }
+    q.cache_ttl_ms = ttl;
+    if dql_take(s, b"s") { q.cache_ttl_ms = ttl * 1000; }
+    else { dql_take(s, b"ms"); }
+    return true;
+}
+
+fn dql_limit(s: []u8, mut q: &mut QirQuery, sql: bool) -> bool {
+    if q.has_limit { return false; }
+    q.has_limit = true;
+    q.limit_n = dql_u32(s);
+    if sql && dql_take(s, b",") {
+        g_dql_hints = g_dql_hints | HINT_MYSQL_LIMIT;
+        q.offset_n = q.limit_n;
+        q.limit_n = dql_u32(s);
+    } else if dql_take(s, b"offset") { q.offset_n = dql_u32(s); }
+    return g_dql_err == 0;
+}
+
+fn dql_prefix(pattern: []u8, name: []u8) -> bool {
+    if pattern.len > 0 && pattern[pattern.len-1] == 37 {
+        let n: usize = pattern.len - 1;
+        return n <= name.len && pgw_eq(pattern[0..n], name[0..n]);
+    }
+    return pgw_eq(pattern, name);
+}
+
+fn dql_region(s: []u8) -> bool {
+    if !dql_name(s, b"region") && !dql_name(s, b"region_id") { return false; }
+    dql_next(s);
+    return true;
+}
+
+fn dql_filter(s: []u8, mut q: &mut QirQuery, sql: bool) -> bool {
+    if q.filter_op != 0 || (g_dql_kind != 1 && g_dql_kind != 5) { return false; }
+    if g_dql_pos < s.len && s[g_dql_pos] == 46 { dql_next(s); dql_next(s); }
+    if dql_name(s, b"amount") || dql_name(s, b"amount_micros") { q.filter_col = 1; }
+    else if dql_name(s, b"id") { q.filter_col = 2; }
+    else if dql_name(s, b"region") || dql_name(s, b"region_id") || dql_name(s, b"name") { q.filter_col = 3; }
+    else { return false; }
+    dql_next(s);
+    if dql_take(s, b">") { q.filter_op = 1; }
+    else if dql_take(s, b">=") { q.filter_op = 2; }
+    else if dql_take(s, b"=") || dql_take(s, b"==") { q.filter_op = 3; }
+    else if q.filter_col == 3 && dql_take(s, b"ilike") {
+        if g_dql_kind != 4 { return false; }
+        if sql { g_dql_hints = g_dql_hints | HINT_ILIKE_LOWER; }
+        q.filter_op = 4;
+        let pat: []u8 = s[g_dql_start..g_dql_end];
+        if dql_prefix(pat, b"north") { q.filter_val = 2; }
+        if dql_prefix(pat, b"south") { q.filter_val = q.filter_val | 4; }
+        if dql_prefix(pat, b"east") { q.filter_val = q.filter_val | 8; }
+        if dql_prefix(pat, b"west") { q.filter_val = q.filter_val | 16; }
+        dql_next(s);
+        return true;
+    } else { return false; }
+    let negative: bool = dql_take(s, b"-");
+    let v: u64 = dql_number(s, q.filter_col == 1);
+    if v > 0x7fffffffffffffffu64 { return false; }
+    q.filter_val = v as i64;
+    if negative { q.filter_val = 0 - q.filter_val; }
+    return g_dql_err == 0;
+}
+
+fn dql_add_join(t: u32, mut q: &mut QirQuery) -> bool {
+    if t == 0 || q.join_count >= 5 { return false; }
+    q.join_tables[q.join_count] = t;
+    q.join_count = q.join_count + 1;
+    return true;
+}
+
+fn dql_stage(s: []u8, mut q: &mut QirQuery) -> bool {
+    if dql_take(s, b"cache") { return dql_cache(s, q); }
+    if dql_take(s, b"scan") {
+        if q.table_id != 0 { return false; }
+        q.table_id = dql_table(s);
+        return q.table_id != 0;
+    }
+    if dql_take(s, b"upsert") {
+        if q.is_write { return false; }
+        if q.table_id == 0 { q.table_id = 1; }
+        q.is_write = true;
+        q.write_op = 11;
+        q.upsert_mode = 1;
+        q.upsert_key = dql_number(s, false);
+        q.upsert_val = dql_number(s, true);
+        return g_dql_err == 0;
+    }
+    if q.table_id == 0 { return false; }
+    if dql_take(s, b"join") { return dql_add_join(dql_table(s), q); }
+    if dql_take(s, b"cover") { q.covering = true; return true; }
+    if dql_take(s, b"as_of") { q.as_of_hlc = dql_number(s, false); return q.as_of_hlc != 0; }
+    if dql_take(s, b"where") { return dql_filter(s, q, false); }
+    if dql_take(s, b"group") {
+        q.group_by_region = true;
+        return dql_take(s, b"by") && dql_region(s);
+    }
+    if dql_take(s, b"returning") { q.returning = true; return q.is_write; }
+    if dql_take(s, b"top") { q.descending = true; return dql_limit(s, q, false); }
+    if dql_take(s, b"limit") { return dql_limit(s, q, false); }
+    return false;
+}
+
+pub fn dql_parse(src: []u8, mut out: &mut QirQuery) -> i32 {
+    dql_clear(out);
+    dql_next(src);
+    while dql_stage(src, out) {
+        if g_dql_kind == 0 && g_dql_err == 0 && out.table_id != 0 { return 0; }
+        if !dql_take(src, b"|") { break; }
+    }
+    out.err_code = 1;
+    return 1;
+}
