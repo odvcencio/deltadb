@@ -2,6 +2,8 @@
 """Zero-Go live E2E, crash-recovery, 3-node Raft, and benchmark suite for DeltaDB."""
 
 import argparse
+import hmac
+from pathlib import Path
 import os
 import re
 import shutil
@@ -105,13 +107,23 @@ class RespClient:
 
 
 class PgClient:
-    def __init__(self, port, timeout=5.0):
+    def __init__(self, port, timeout=5.0, password=None):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
         self.sock.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
         assert self.sock.recv(1) == b"N", "expected SSL deny 'N'"
         params = b"user\x00deltadb\x00database\x00deltadb\x00\x00"
         msg = struct.pack("!II", 8 + len(params), 196608) + params
         self.sock.sendall(msg)
+        if password is not None:
+            assert self._read_msg() == (b"R", struct.pack("!I", 3))
+            value = password.encode() + b"\0"
+            self.sock.sendall(b"p" + struct.pack("!I", 4 + len(value)) + value)
+            kind, body = self._read_msg()
+            if kind == b"E":
+                self.sock.close()
+                assert b"C28P01\0" in body, body
+                raise PermissionError("28P01")
+            assert (kind, body) == (b"R", bytes(4))
         while True:
             kind, _ = self._read_msg()
             if kind == b"Z":
@@ -189,7 +201,7 @@ class PgClient:
 
 
 class NodeProc:
-    def __init__(self, binary, data_dir, pg_port, resp_port, raft_port=None, node_id=1, peers=None, log_path=None):
+    def __init__(self, binary, data_dir, pg_port, resp_port, raft_port=None, node_id=1, peers=None, log_path=None, extra=(), env=None):
         self.pg_port = pg_port
         self.resp_port = resp_port
         self.raft_port = raft_port
@@ -207,7 +219,7 @@ class NodeProc:
         if peers:
             args += ["--peers", ",".join(f"127.0.0.1:{p}" for p in peers)]
         self.log_file = open(log_path, "w") if log_path else subprocess.DEVNULL
-        self.proc = subprocess.Popen(args, stdout=self.log_file, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen(args + list(extra), env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
         wait_port(resp_port)
         wait_port(pg_port)
         if raft_port is not None:
@@ -257,7 +269,7 @@ def test_standalone_and_crash_recovery(binary, work_dir):
         rc.close()
 
         pg = PgClient(pg_p)
-        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.2.0 (pure Kuda)"]]
+        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.3.0 (pure Kuda)"]]
         assert pg.query("SELECT v FROM kv WHERE k = 'alpha'")["rows"] == [["one"]]
         assert pg.query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")["tag"] == "CREATE TABLE"
         assert pg.query("CREATE INDEX idx_users_name ON users (name)")["tag"] == "CREATE INDEX"
@@ -302,6 +314,23 @@ def test_standalone_and_crash_recovery(binary, work_dir):
         assert pg2.query("ROLLBACK")["tag"] == "ROLLBACK"
         assert pg2.query("SELECT v FROM kv WHERE k = 'ghost'")["rows"] == []
         pg2.close()
+
+        # Validate without publishing partial DDL, duplicate rows or invalid types.
+        last = dict(pg.query("SHOW deltadb.status")["rows"])["durable_lsn"]
+        for bad in ("CREATE TABLE scratch (id INT, bad UNKNOWN)",
+                    "INSERT INTO users VALUES (1, 'duplicate')",
+                    "INSERT INTO orders VALUES (12, 'invalid', 'bad')"):
+            assert pg.query(bad)["err"], bad
+        assert pg.query("BEGIN")["tag"] == "BEGIN"
+        for sql in ("CREATE TABLE scratch (id INT PRIMARY KEY)",
+                    "CREATE INDEX scratch_idx ON scratch (id)",
+                    "INSERT INTO scratch VALUES (42)", f"VEC_UPSERT(6, 1.0, 3, {vec})"):
+            assert not pg.query(sql)["err"], sql
+        assert pg.query("SELECT id FROM scratch WHERE id = '42'")["rows"] == [["42"]]
+        assert len(pg.query(f"VEC_SEARCH(1, 5, {w})")["rows"]) == 2
+        assert pg.query("ROLLBACK")["tag"] == "ROLLBACK"
+        assert pg.query(f"VEC_SEARCH(1, 5, {w})")["rows"] == vres["rows"]
+        assert dict(pg.query("SHOW deltadb.status")["rows"])["durable_lsn"] == last
 
         # Checkpoint compaction -> wal_bytes == 0
         before = {r[0]: int(r[1]) for r in pg.query("SHOW deltadb.status")["rows"]}
@@ -349,6 +378,7 @@ def test_standalone_and_crash_recovery(binary, work_dir):
             t.start()
         for t in th:
             t.join()
+        assert counts == [500, 500], counts
         pg_ops = sum(counts) / (time.monotonic() - t0)
 
         # Regression: oversized JOIN must return PGWire 53100 without crashing server
@@ -364,7 +394,7 @@ def test_standalone_and_crash_recovery(binary, work_dir):
             assert pg.query(f"INSERT INTO jb VALUES ({vals})")["tag"] == "INSERT 0 1"
         ovf = pg.query("SELECT * FROM ja JOIN jb ON ja.k = jb.k")
         assert ovf["err"] and ovf["err"].get("C") == "53100", f"expected 53100 on oversized JOIN, got {ovf}"
-        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.2.0 (pure Kuda)"]]
+        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.3.0 (pure Kuda)"]]
         pg.close()
     finally:
         srv.kill()
@@ -524,7 +554,13 @@ def test_raft_cluster(binary, work_dir):
         assert vpg.query(f"VEC_SEARCH(1, 5, {w})")["rows"] == [["7", "80.000000"]]
         vpg.close()
 
-        # Kill the leader -> remaining 2 nodes elect a NEW leader and replicate a write!
+        def restart(old):
+            i = old.node_id - 1
+            peer_ports = [ports[j][2] for j in range(3) if j != i]
+            nodes[i] = NodeProc(binary, old.data_dir, *ports[i], old.node_id, peer_ports)
+            return nodes[i]
+
+        # Keep both followers running through the first election.
         leader.kill()
         new_leader, nl_info = wait_leader(nodes, timeout=8.0, exclude_id=old_leader_id)
         assert nl_info["term"] > initial_term, f"expected term > {initial_term}, got {nl_info}"
@@ -533,6 +569,38 @@ def test_raft_cluster(binary, work_dir):
         nlrc.close()
         survivor = [n for n in nodes if n.proc.poll() is None and n.node_id != new_leader.node_id][0]
         wait_replica_kv(survivor, "after_failover", "ok", timeout=6.0)
+
+        rejoined = restart(leader)
+        recovered = wait_replica_kv(rejoined, "after_failover", "ok", timeout=8.0)
+        assert recovered["leader"] == new_leader.node_id
+
+        # Isolate the new leader, then replace its uncommitted suffix.
+        others = [n for n in nodes if n != new_leader]
+        for n in others:
+            wait_replica_kv(n, "after_failover", "ok")
+            n.kill()
+        isolated = RespClient(new_leader.resp_port)
+        published = isolated.info()["published_lsn"]
+        failed = isolated.cmd("SET", "discard_me", "uncommitted")
+        assert isinstance(failed, tuple) and "no quorum" in failed[1], failed
+        state = isolated.info()
+        assert state["durable_lsn"] == published + 1 and state["published_lsn"] == published
+        assert isolated.cmd("GET", "discard_me") is None
+        isolated.close()
+        new_leader.kill()
+        for n in others:
+            restart(n)
+        replacement, _ = wait_leader(nodes, timeout=8.0)
+        rc = RespClient(replacement.resp_port)
+        assert rc.cmd("SET", "replacement", "committed") == "OK"
+        rc.close()
+        restart(new_leader)
+        for n in nodes:
+            info = wait_replica_kv(n, "replacement", "committed", timeout=8.0)
+            assert info["leader"] == replacement.node_id and info["published_lsn"] > published
+            rc = RespClient(n.resp_port)
+            assert rc.cmd("GET", "discard_me") is None
+            rc.close()
 
         return {
             "initial_leader": old_leader_id,
@@ -556,18 +624,22 @@ def crc32c(data):
     return c ^ 0xFFFFFFFF
 
 
-def send_raft_frame(port, kind, term, sender, index, log_term, commit, payload):
+def raft_frame(kind, term, sender, index, log_term, commit, payload, version=1):
     hdr = bytearray(56)
     hdr[0:4] = b"RAFT"
-    hdr[4] = 1
+    hdr[4] = version
     hdr[5] = kind
     struct.pack_into("<H", hdr, 6, 24)
     struct.pack_into("<I", hdr, 8, len(payload))
     struct.pack_into("<I", hdr, 12, 0)
     struct.pack_into("<QQQQQ", hdr, 16, term, sender, index, log_term, commit)
     struct.pack_into("<I", hdr, 12, crc32c(bytes(hdr) + payload))
+    return bytes(hdr) + payload
+
+
+def send_raft_frame(port, kind, term, sender, index, log_term, commit, payload):
     with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
-        s.sendall(bytes(hdr) + payload)
+        s.sendall(raft_frame(kind, term, sender, index, log_term, commit, payload))
         buf = bytearray()
         while len(buf) < 57:
             chunk = s.recv(4096)
@@ -599,16 +671,142 @@ def test_corrupt_snapshot_preserves_state(binary, work_dir):
         srv.kill()
 
 
+def wal_set(seq, payload):
+    header = bytearray(80)
+    struct.pack_into("<HBBHHIIQQQ", header, 0, 0x4357, 1, 5, 0, 80,
+                     80 + len(payload), len(payload), seq, seq - 1, 1)
+    struct.pack_into("<I", header, 72, crc32c(payload))
+    struct.pack_into("<I", header, 76, crc32c(header[:76]))
+    return bytes(header) + payload
+
+
+def test_startup_refusals(binary, work_dir):
+    def refuse(data, message, *options):
+        proc = subprocess.run([binary, "--data", str(data), *options],
+                              capture_output=True, text=True, timeout=5)
+        assert proc.returncode == 1 and message in proc.stderr, proc
+
+    legacy = Path(work_dir, "legacy")
+    legacy.mkdir()
+    (legacy / "checkpoint.snap").write_bytes(b"DDS1")
+    refuse(legacy, "incompatible v0.1.0 data directory (checkpoint.snap detected)")
+    assert not (legacy / "active.wal").exists()
+    old = Path(work_dir, "legacy_wal")
+    old.mkdir()
+    payload = struct.pack("<II", 65, 1) + b"k" * 65 + b"v"
+    (old / "active.wal").write_bytes(wal_set(1, payload))
+    refuse(old, "incompatible v0.1.0 WAL record format")
+
+    damaged = Path(work_dir, "damaged")
+    damaged.mkdir()
+    wal = damaged / "active.wal"
+    bad = wal_set(1, b"\x01av")[:-1] + b"x"
+    for records in (bad, bad + wal_set(2, b"\x01bw")):
+        wal.write_bytes(records)
+        refuse(damaged, "refusing to start cluster node with damaged WAL",
+               "--raft", "127.0.0.1:31001", "--peers", "127.0.0.1:31002")
+        assert wal.read_bytes() == records
+    return damaged
+
+
+def test_damaged_standalone(binary, work_dir, damaged):
+    # Also accept a valid one-byte NUL key whose payload fits both formats.
+    ambiguous = struct.pack("<II", 1, 1) + b"kv"
+    (damaged / "active.wal").write_bytes(wal_set(1, ambiguous) + b"corrupt" + wal_set(3, b"\x01bw"))
+    log = Path(work_dir, "damaged.log")
+    srv = NodeProc(binary, str(damaged), free_port(), free_port(), log_path=log)
+    try:
+        rc = RespClient(srv.resp_port)
+        assert rc.cmd("GET", b"\0").encode() == ambiguous[2:]
+        assert rc.cmd("GET", "b") == "w"
+        assert rc.info()["wal_corrupt_skipped"] == 1
+        rc.close()
+        pg = PgClient(srv.pg_port)
+        assert dict(pg.query("SHOW deltadb.status")["rows"])["wal_corrupt_skipped"] == "1"
+        pg.close()
+        assert "WARNING skipped damaged WAL" in log.read_text()
+    finally:
+        srv.kill()
+
+
+def test_auth(binary, work_dir):
+    password = "client-password"
+    for mode in ("password", "override", "environment", "raft_only"):
+        data = Path(work_dir, mode)
+        env = dict(os.environ)
+        extra = ["--password", password]
+        secret = password.encode()
+        if mode == "override":
+            secret = b"r" * 80
+            extra += ["--raft-secret", secret.decode()]
+        if mode == "raft_only":
+            extra = ["--raft-secret", "peer-secret"]
+            secret = b"peer-secret"
+        if mode == "environment":
+            env["DELTADB_PASSWORD"] = password
+            extra = []
+        srv = NodeProc(binary, str(data), free_port(), free_port(), free_port(),
+                       extra=extra, env=env)
+        try:
+            rc = RespClient(srv.resp_port)
+            if mode != "raft_only":
+                assert rc.cmd("GET", "private")[1].startswith("NOAUTH")
+                assert rc.cmd("AUTH", "incorrect")[1].startswith("WRONGPASS")
+                assert rc.cmd("AUTH", password) == "OK"
+                try:
+                    PgClient(srv.pg_port, password="incorrect")
+                except PermissionError as exc:
+                    assert str(exc) == "28P01"
+                else:
+                    raise AssertionError("invalid password accepted")
+                pg = PgClient(srv.pg_port, password=password)
+                assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.3.0 (pure Kuda)"]]
+                pg.close()
+            before = rc.info()
+            meta = data / "raft_meta.dat"
+            original = meta.read_bytes()
+            args = (1, before["term"] + 10, 2, 0, 0, 0, b"")
+            frame = raft_frame(*args, version=2)
+            tag = hmac.digest(secret, frame, "sha256")
+            wrong = password.encode() if mode == "override" else b"wrong"
+            forged = frame + hmac.digest(wrong, frame, "sha256")
+            original_frame = raft_frame(*args[:-1], b"abc", version=2)
+            changed = raft_frame(*args[:-1], b"abd", version=2)
+            tampered = changed + hmac.digest(secret, original_frame, "sha256")
+            for invalid in (raft_frame(*args), frame, frame + tag[:-1], forged, tampered):
+                with socket.create_connection(("127.0.0.1", srv.raft_port), timeout=3) as sock:
+                    sock.sendall(invalid)
+                    sock.shutdown(socket.SHUT_WR)
+                    try:
+                        assert sock.recv(1) == b""
+                    except ConnectionResetError:
+                        pass
+                assert rc.info() == before and meta.read_bytes() == original
+            with socket.create_connection(("127.0.0.1", srv.raft_port), timeout=3) as sock:
+                sock.sendall(frame + tag)
+                reply = sock.recv(89, socket.MSG_WAITALL)
+                assert len(reply) == 89 and reply[4:6] == b"\x02\x04" and reply[56] == 1
+                assert hmac.compare_digest(reply[57:], hmac.digest(secret, reply[:57], "sha256"))
+            assert rc.info()["term"] == args[1]
+            rc.close()
+        finally:
+            srv.kill()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
     ap.add_argument("--label", default="deltadbd")
     args = ap.parse_args()
 
+    os.environ.pop("DELTADB_PASSWORD", None)
     binary = os.path.abspath(args.binary)
     elf_bytes = os.path.getsize(binary)
     work_dir = tempfile.mkdtemp(prefix="deltadb-e2e-")
     try:
+        damaged = test_startup_refusals(binary, work_dir)
+        test_damaged_standalone(binary, work_dir, damaged)
+        test_auth(binary, work_dir)
         rss_kib = measure_rss_kib(binary, work_dir)
         solo = test_standalone_and_crash_recovery(binary, work_dir)
         test_corrupt_snapshot_preserves_state(binary, work_dir)

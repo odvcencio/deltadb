@@ -8,7 +8,7 @@ const (
     TX_MAX_SLOTS: usize = 16
     TX_MAX_READS: usize = 64
     TX_MAX_WRITES: usize = 32
-    TX_VER_BUCKETS: usize = 256
+    TX_VER_BUCKETS: usize = 4096
     TX_KEY_KV: u8 = 1
     TX_KEY_ROW: u8 = 2
     TX_KEY_VEC: u8 = 3
@@ -33,11 +33,11 @@ struct TxStorage {
     val_u64: [512]u64,
     val_len: [512]usize,
     val_bytes: [32768]u8,
-    ver_used: [1024]bool,
-    ver_kind: [1024]u8,
-    ver_tid: [1024]u32,
-    ver_hash: [1024]u64,
-    ver_seq: [1024]u64,
+    ver_used: [16384]bool,
+    ver_kind: [16384]u8,
+    ver_tid: [16384]u32,
+    ver_hash: [16384]u64,
+    ver_seq: [16384]u64,
     ver_count: usize,
     table_ver: [16]u64,
     vec_ver: u64,
@@ -55,7 +55,7 @@ func TxReset() {
         g_tx.read_count[i] = 0
         g_tx.write_count[i] = 0
     }
-    for i in 0..1024 { g_tx.ver_used[i] = false }
+    for i in 0..16384 { g_tx.ver_used[i] = false }
     g_tx.ver_count = 0
     g_tx.commit_seq = 0
     g_tx.vec_ver = 0
@@ -67,6 +67,18 @@ func TxCommits() -> u64 { return g_tx.commit_seq }
 func TxAborts() -> u64 { return g_tx.aborts }
 
 func TxBegin() -> i32 {
+    // Once all snapshots have closed, no future transaction can conflict
+    // with an older version. Reclaim the probe table before it fills.
+    if g_tx.ver_count >= 8192 {
+        var idle = true
+        for j in 0..16 {
+            if g_tx.active[j] { idle = false; }
+        }
+        if idle {
+            for k in 0..16384 { g_tx.ver_used[k] = false; }
+            g_tx.ver_count = 0
+        }
+    }
     for i in 0..16 {
         if !g_tx.active[i] {
             g_tx.active[i] = true
@@ -180,13 +192,13 @@ func TxLookupStaged(slot: i32, kind: u8, table_id: u32, key_hash: u64, mut dst: 
 // Four entries per bucket, with linear overflow across bucket boundaries.
 func tx_version(p: usize) -> usize {
     let h: u64 = g_tx.hash[p] ^ (g_tx.tid[p] as u64) ^ (g_tx.kind[p] as u64)
-    var v: usize = (h as usize) & 1023
-    for i in 0..1024 {
+    var v: usize = (h as usize) & 16383
+    for i in 0..16384 {
         if !g_tx.ver_used[v] || (g_tx.ver_hash[v] == g_tx.hash[p] &&
             g_tx.ver_kind[v] == g_tx.kind[p] && g_tx.ver_tid[v] == g_tx.tid[p]) { return v }
-        v = (v + 1) & 1023
+        v = (v + 1) & 16383
     }
-    return 1024
+    return 16384
 }
 
 // TBL reads cover the whole table. Vector operations conservatively cover
@@ -195,7 +207,7 @@ func tx_conflict(p: usize, snap: u64) -> bool {
     if g_tx.kind[p] == TX_KEY_TBL && g_tx.table_ver[g_tx.tid[p]] > snap { return true }
     if g_tx.kind[p] == TX_KEY_VEC && g_tx.vec_ver > snap { return true }
     let v: usize = tx_version(p)
-    return v < 1024 && g_tx.ver_used[v] && g_tx.ver_seq[v] > snap
+    return v < 16384 && g_tx.ver_used[v] && g_tx.ver_seq[v] > snap
 }
 
 func tx_abort(slot: i32) -> i32 {
@@ -219,9 +231,9 @@ func TxCommitCheckSsi(slot: i32) -> i32 {
         let p: usize = base + 64 + i
         if tx_conflict(p, snap) { return tx_abort(slot) }
         let v: usize = tx_version(p)
-        if v == 1024 || !g_tx.ver_used[v] { needed = needed + 1 }
+        if v == 16384 || !g_tx.ver_used[v] { needed = needed + 1 }
     }
-    if needed + g_tx.ver_count > 1024 { return TX_ERR_FULL }
+    if needed + g_tx.ver_count > 16384 { return TX_ERR_FULL }
     g_tx.commit_seq = g_tx.commit_seq + 1
     g_tx.ver_count = g_tx.ver_count + needed
     for i in 0..g_tx.write_count[slot] {

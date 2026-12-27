@@ -11,6 +11,7 @@ const (
     RespSave: u8 = 8
     RespCheckpoint: u8 = 9
     RespQuit: u8 = 10
+    RespAuth: u8 = 11
 )
 
 // Offsets borrow the input. Consumed stops before the next pipelined command.
@@ -25,6 +26,7 @@ struct RespCommand {
 
 func respKind(s: []u8) -> u8 {
     if PgwEq(s, b"ping") { return RespPing; }
+    if PgwEq(s, b"auth") { return RespAuth; }
     if PgwEq(s, b"quit") { return RespQuit; }
     if PgwEq(s, b"get") { return RespGet; }
     if PgwEq(s, b"set") { return RespSet; }
@@ -113,7 +115,9 @@ func RespParse(s: []u8, mut cmd: &mut RespCommand) -> u8 {
     if n == 0 { return 0; }
     let k: u8 = respKind(s[cmd.Start[0]..cmd.End[0]])
     cmd.Count = n
-    if k == RespPing {
+    if k == RespAuth {
+        if n != 2 && n != 3 { return 0; }
+    } else if k == RespPing {
         if n > 2 { return 0; }
     } else if k == RespSet && n == 5 {
         if !PgwEq(s[cmd.Start[3]..cmd.End[3]], b"ex") { return 0; }
