@@ -1,6 +1,6 @@
 pkg vector
 
-import std.turboquant
+import x.turboquant
 
 struct VecStorage {
     codes: [1024]u8,

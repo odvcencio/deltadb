@@ -242,7 +242,8 @@ func WalReadSeq(target_seq: u64, mut out_kind: &mut u8, mut out_payload: []mut u
     return (size-80) as i64
 }
 
-@budget(disk_write = 64KiB)
+// Single frame is bounded by disk.frame (64 KiB); cumulative ceiling matches main() (1 GiB).
+@budget(disk_write = 1GiB)
 func WalAppendDurable(kind: u8, tx_id: u64, payload: []u8) -> !u64 uses /fs:rw {
     if writer < 0 || disk.blocked || disk.end == 0xffffffffffffffffu64 { fail 22; }
     let seq = disk.end + 1
