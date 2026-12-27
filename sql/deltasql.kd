@@ -1,20 +1,28 @@
-pkg deltadb
+pkg sql
 
-pub const HINT_BACKTICK_QUOTE: u32 = 1
-pub const HINT_BRACKET_QUOTE: u32 = 2
-pub const HINT_DOUBLE_QUOTE: u32 = 4
-pub const HINT_TRAILING_COMMA: u32 = 8
-pub const HINT_MYSQL_LIMIT: u32 = 16
-pub const HINT_MYSQL_UPSERT: u32 = 32
-pub const HINT_SQLITE_REPLACE: u32 = 64
-pub const HINT_ILIKE_LOWER: u32 = 128
-pub const HINT_CTE_INLINE: u32 = 256
-pub const HINT_PG_RETURNING: u32 = 512
+import (
+    deltadb.wire
+)
 
-pub const ERR_SQLI_MULTISTMT: u32 = 4001
-pub const ERR_PRECISION_LOSS: u32 = 4002
-pub const ERR_AMBIGUOUS_JOIN: u32 = 4003
-pub const ERR_DURABILITY_DOWNGRADE: u32 = 4004
+const (
+    HINT_BACKTICK_QUOTE: u32 = 1
+    HINT_BRACKET_QUOTE: u32 = 2
+    HINT_DOUBLE_QUOTE: u32 = 4
+    HINT_TRAILING_COMMA: u32 = 8
+    HINT_MYSQL_LIMIT: u32 = 16
+    HINT_MYSQL_UPSERT: u32 = 32
+    HINT_SQLITE_REPLACE: u32 = 64
+    HINT_ILIKE_LOWER: u32 = 128
+    HINT_CTE_INLINE: u32 = 256
+    HINT_PG_RETURNING: u32 = 512
+)
+
+const (
+    ERR_SQLI_MULTISTMT: u32 = 4001
+    ERR_PRECISION_LOSS: u32 = 4002
+    ERR_AMBIGUOUS_JOIN: u32 = 4003
+    ERR_DURABILITY_DOWNGRADE: u32 = 4004
+)
 
 // Scan before lowering, so unsupported syntax cannot hide a second
 // statement. Quoted text never acts as statement punctuation.
@@ -25,7 +33,7 @@ func dsql_guard(s: []u8) -> u32 {
     while g_dql_kind != 0 && g_dql_err == 0 {
         if ended { return ERR_SQLI_MULTISTMT; }
         if dql_is(s, b"unsafe") { return ERR_DURABILITY_DOWNGRADE; }
-        if setting && (pgw_eq(s[g_dql_start..g_dql_end], b"off") || dql_is(s, b"0")) {
+        if setting && (wire.PgwEq(s[g_dql_start..g_dql_end], b"off") || dql_is(s, b"0")) {
             return ERR_DURABILITY_DOWNGRADE
         }
         if !dql_is(s, b"=") && !dql_is(s, b"to") {
@@ -265,7 +273,7 @@ func dsql_statement(s: []u8, mut q: &mut QirQuery) -> bool {
     return dsql_write(s, q)
 }
 
-pub func dsql_parse(src: []u8, mut out: &mut QirQuery) -> i32 {
+func DsqlParse(src: []u8, mut out: &mut QirQuery) -> i32 {
     dql_clear(out)
     out.err_code = dsql_guard(src)
     if out.err_code != 0 { return out.err_code as i32; }

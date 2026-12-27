@@ -1,49 +1,36 @@
 # DeltaDB (`δDB`)
 
-A zero-GC caching and ACID-compliant hybrid database written in pure **Kuda (`δ&` v0.8.0)**, featuring:
+A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, and Raft-ready database written **100% in pure Kuda (`δ&` v0.10.0)** — **zero Go code, zero `go.mod`, zero external dependencies**.
 
-- **`DeltaQL`** — typed, composable pipeline query dialect (`cache 30s | scan orders | where amount > 100 | group by region | top 10`)
-- **`DeltaSQL` (`δSQL`)** — forgiving multi-dialect SQL frontend accepting PostgreSQL, SQLite, and MySQL idioms with non-fatal `SQL_HINT_*` diagnostics and hard-fail safety guardrails
-- **One shared Typed Query IR (`qir`)** with a cost-based 3–6 table join planner (`HashJoin`, `MergeJoin`, `NestedLoop`, `CoveringIndexScan`) and coherent cache/MVCC execution
-- **WAL-streaming replication & Raft-ready 4-stage LSN separation** (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`, stale-term fencing, partition handling, CRC-32C catch-up)
-- **Minimal virtual `pg_catalog` + `@fsm`-verified PGWire v3 state machine** + lightweight **RESP3** cache command parser (`PING`, `GET`, `SET`, `DEL`, `EXPIRE`)
-- **Minimal Plan 9 `cap DbTree at "/db/main"`** (`ctl`, `query`, `tx`, `stats`)
+`cmd/deltadbd` compiles directly to a **`197,568 B` (`192.9 KiB`)** statically linked x86-64 ELF (`--runtime=pthread`) or **`216,128 B` (`211.1 KiB`)** on default M:N work-stealing fibers (`ZERO DT_NEEDED`, `allocates: null` across all functions in the compiler receipt).
 
-## Core Engine Layout (`src/`, `2,315` Pure-Kuda LOC)
+## Package Layout (Flat Kuda Packages)
 
-| File | LOC | Responsibility |
-| --- | ---: | --- |
-| `src/wire.kd` | 325 | `@wire` `PageHeader` (64 B `KDB1`), `WalHeader` (80 B `0x4357`), `RpcFrame` (32 B), `ManifestMeta` (48 B), `cap DbTree`, CRC-32C WAL append & torn-write prefix recovery |
-| `src/cache.kd` | 164 | 4-shard CLOCK/S3-FIFO hot cache (256 slots, zero allocs), SipHash keying, TTL expiration, per-table commit-LSN invalidation epochs |
-| `src/mvcc.kd` | 316 | MVCC + Cahill SSI write-skew cycle abort, HLC `AS OF` time-travel, `@fsm` `TxState`, `linear struct TxHandle` with deterministic `drop()` |
-| `src/vector.kd` | 82 | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant` compatible) with pushed-down bitmap metadata pre-filtering & QJL sign dot |
-| `src/repl.kd` | 176 | `@wire(size=80)` `ReplFrame`, 5-node quorum, `published <= replicated <= durable <= append` LSN invariants, stale-term split-brain rejection, CRC-32C follower catch-up |
-| `src/pgwire.kd` | 182 | `@fsm` `PgWireState`, PGWire v3 framing (`Z`, `C`, `T`, `D`), minimal virtual `pg_catalog` (11 tables), RESP3 inline/array command parser |
-| `src/qir.kd` | 533 | Unified Typed Query IR, `TableStats` selectivity histograms, cost-based 3–6 table join planner, zero-alloc executor over MVCC/cache/OLTP tables |
-| `src/deltaql.kd` | 255 | Native `DeltaQL` pipeline parser lowering to `QirQuery` |
-| `src/deltasql.kd` | 282 | Forgiving PG/SQLite/MySQL `DeltaSQL` parser lowering to `QirQuery` with `HINT_*` flags and `ERR_*` guardrails |
+| Package | Files | Responsibility |
+| --- | --- | --- |
+| `wire/` | `wire.kd`, `pgwire.kd`, `resp3.kd` | `@wire` framing (`PageHeader`, `WalHeader`, `RpcFrame`, `ManifestMeta`), CRC-32C Castagnoli, PGWire v3 `@fsm` framing & virtual `pg_catalog`, RESP3/RESP2 parser & encoder |
+| `storage/` | `cache.kd`, `mvcc.kd`, `tables.kd`, `tx.kd`, `diskwal.kd` | 4-shard CLOCK/S3-FIFO cache, MVCC + Cahill SSI (`40001`), multi-table SQL slabs with open-addressed FNV-1a secondary indexes, inner/left joins, `EXPLAIN`, CRC-32C `TBS1` snapshots, and durable native `fs.*` WAL with atomic checkpoint compaction and snapshot installation |
+| `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
+| `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
+| `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
+| `cmd/deltadbd/` | `main.kd` | Concurrent dual-protocol PGWire v3 + RESP3/RESP2 + Raft leader election/replication TCP server with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--self-check`) |
+| `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Least-privilege `cells` / Kubernetes `CellPool` manifest emitted with `kuda k8s emit` |
+| `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
-## Go Runtime, Server & Deployment (`github.com/odvcencio/deltadb`, zero external deps)
-
-| Path | Responsibility |
-| --- | --- |
-| `internal/engine/` | Compiled `CGO_ENABLED=0` `emit/gopkg` package from `src/*.kd` (`31` Plan 9 `.s` AVX2 kernels, `3,368 B` `.text`, pure-Go `-race` twin) |
-| `wal/diskwal.go` | Append-only disk WAL matching `src/wire.kd` 80-byte `WalHeader` (`0x4357`, CRC-32C Castagnoli), **group-commit `AppendDurableGrouped`/`EnqueueDurable`**, torn-tail truncation, **online `CompactCheckpoint` and `InstallSnapshot`**, `ReplayPITR` |
-| `raft/cluster.go` | 3-node (general N-node) localhost TCP Raft cluster (`RequestVote`, `AppendEntries`, `InstallSnapshot`, snapshot compaction, catch-up, conflict truncation) enforcing `published <= replicated <= durable <= append` |
-| `server/server.go`, `server/acid_raft_vec.go`, `server/sql_tables.go` | Concurrent dual-protocol TCP server: **PostgreSQL Wire Protocol v3** (transactional multi-table `CREATE TABLE`/`CREATE INDEX`/`INSERT`/`UPDATE`/`DELETE`/`SELECT` with chained `INNER`/`LEFT JOIN` + `EXPLAIN`, `CHECKPOINT`, `SHOW deltadb.status`, dynamic `pg_catalog`, true ACID `BEGIN`/`COMMIT`/`ROLLBACK` + MVCC/SSI `40001`, Raft leader hints `25006`, transactional `VEC_UPSERT` + `VEC_SEARCH`/`ORDER BY vec <=> [...]`, `DeltaQL`/`DeltaSQL`) + **Redis RESP3/RESP2** (`SAVE`, `BGSAVE`, `INFO`, `-READONLY` leader hints, cache + group-commit WAL/Raft) |
-| `cmd/deltadbd/main.go` | Standalone `deltadbd` daemon (`--data-dir`, `--pg-addr`, `--resp-addr`, `--raft-id`, `--raft-addr`, `--peers`, `SIGINT`/`SIGTERM` graceful drain; `CGO_ENABLED=0` static binary) |
-| `deploy/` | Least-privilege `cells` / Kubernetes `CellPool` manifest generated with `kuda k8s emit`, deployment guide, and live smoke test |
-
-## Build & Verify
+## Build & Run
 
 ```sh
-CGO_ENABLED=0 go build -o deltadbd ./cmd/deltadbd
-CGO_ENABLED=0 go vet ./...
-go test -race -count=1 ./...
-go test -run='^$' -bench=BenchmarkDeltaDB -benchmem -benchtime=500ms ./server
+kuda check ./cmd/deltadbd
+kuda lint --strict ./wire ./storage ./sql ./vector ./raft ./cmd/deltadbd
+kuda build --target c23 -o deltadbd ./cmd/deltadbd
+./deltadbd --self-check --data /tmp/deltadb-sc
+python3 tests/e2e_live_test.py --binary ./deltadbd --label fibers
+./deltadbd --pg 127.0.0.1:5432 --resp 127.0.0.1:6379 --data ./deltadb-data
 ```
 
-See [`RESULTS.md`](RESULTS.md) for measured cross-target parity (`0x343ae976bc045e3`), formal state-machine verification, 1,024-seed simulation, Raft snapshot compaction, and live localhost TCP benchmark results. See [`deploy/README.md`](deploy/README.md) for standalone, 3-node Raft, and `cells`/`CellPool` deployment.
+See [`RESULTS.md`](RESULTS.md) for measured binary sizes, compiler receipt proofs, live TCP verification, and current runtime notes. For deployment manifests, see [`deploy/README.md`](deploy/README.md).
+
+*(The prior Go-hosted `v0.1.0` release remains tagged at `v0.1.0`.)*
 
 ## License
 

@@ -1,23 +1,32 @@
-pkg deltadb
+pkg vector
 
 import std.turboquant
 
+struct VecStorage {
+    codes: [1024]u8,
+    norm: [64]f32,
+    tags: [64]u64,
+    sign: [64]u64,
+    used: [64]u8,
+}
+var g_vec: VecStorage
+
 var g_vec_count: u32 = 0
 
-pub func vec_reset() {
+func VecReset() {
     for i in 0..64 {
-        g_db.g_vec_used[i] = 0
+        g_vec.used[i] = 0
     }
     g_vec_count = 0
 }
 
-pub func vec_count() -> u32 {
+func VecCount() -> u32 {
     return g_vec_count
 }
 
 // Codes 8..15 represent nonnegative coordinates. Bit i holds sign i.
 @assert_fact(allocates == none)
-pub func vec_put(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
+func VecPut(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
     if id >= 64 || codes.len != 32 || norm < 0.0f32 { return; }
     var signs: u64 = 0
     for i in 0..32 {
@@ -25,28 +34,28 @@ pub func vec_put(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
         if codes[i] >= 8 { signs = signs | ((1 as u64) << i); }
     }
     let off: usize = (id as usize) * 16
-    if turboquant.pack_4bit(codes, vec_part(g_db.g_vec_codes, off)) != 16 { return; }
-    g_db.g_vec_sign[id] = signs
-    g_db.g_vec_tags[id] = meta_tags
-    g_db.g_vec_norm[id] = norm
-    if g_db.g_vec_used[id] == 0 {
+    if turboquant.Pack4bit(codes, vec_part(g_vec.codes, off)) != 16 { return; }
+    g_vec.sign[id] = signs
+    g_vec.tags[id] = meta_tags
+    g_vec.norm[id] = norm
+    if g_vec.used[id] == 0 {
         g_vec_count = g_vec_count + 1
-        g_db.g_vec_used[id] = 1
+        g_vec.used[id] = 1
     }
 }
 
 // LUT entries are inner products for unit vectors. Keep the best k in
 // descending order, breaking ties by id, even when outputs are short.
 @assert_fact(allocates == none)
-pub func vec_score_mips_filtered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
     if k == 0 || query_lut.len < 512 { return 0; }
     var n: usize = 0
     for i in 0..64 {
-        if g_db.g_vec_used[i] == 1 && (g_db.g_vec_tags[i] & required_mask) == required_mask {
+        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
             let off: usize = i * 16
-            let score: f32 = turboquant.adc_score_lut_4bit(vec_part(g_db.g_vec_codes, off), query_lut, 32) * g_db.g_vec_norm[i]
+            let score: f32 = turboquant.AdcScoreLut4bit(vec_part(g_vec.codes, off), query_lut, 32) * g_vec.norm[i]
             var j: usize = n
             while j > 0 {
                 if out_scores[j-1] >= score { break; }
@@ -66,11 +75,11 @@ pub func vec_score_mips_filtered(query_lut: []f32, required_mask: u64, mut out_i
     return n as u32
 }
 
-pub func vec_score_qjl_sign(id: u32, query_sign: u64) -> i64 {
-    if id >= 64 || g_db.g_vec_used[id] == 0 { return 0; }
+func VecScoreQjlSign(id: u32, query_sign: u64) -> i64 {
+    if id >= 64 || g_vec.used[id] == 0 { return 0; }
     let q: [1]u64 = [query_sign & 0xffffffff]
     let i: usize = id as usize
-    return turboquant.qjl_sign_dot_u64(vec_word(g_db.g_vec_sign, i), q) - 32
+    return turboquant.QjlSignDotU64(vec_word(g_vec.sign, i), q) - 32
 }
 
 func vec_part(mut buf: []mut u8, off: usize) -> []mut u8 {

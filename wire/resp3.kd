@@ -1,0 +1,188 @@
+pkg wire
+
+const (
+    RespPing: u8 = 1
+    RespGet: u8 = 2
+    RespSet: u8 = 3
+    RespDel: u8 = 4
+    RespExpire: u8 = 5
+    RespIncr: u8 = 6
+    RespInfo: u8 = 7
+    RespSave: u8 = 8
+    RespCheckpoint: u8 = 9
+    RespQuit: u8 = 10
+)
+
+// Offsets borrow the input. Consumed stops before the next pipelined command.
+struct RespCommand {
+    Kind: u8,
+    Count: usize,
+    Consumed: usize,
+    Start: [5]usize,
+    End: [5]usize,
+    Seconds: u64,
+}
+
+func respKind(s: []u8) -> u8 {
+    if PgwEq(s, b"ping") { return RespPing; }
+    if PgwEq(s, b"quit") { return RespQuit; }
+    if PgwEq(s, b"get") { return RespGet; }
+    if PgwEq(s, b"set") { return RespSet; }
+    if PgwEq(s, b"del") { return RespDel; }
+    if PgwEq(s, b"expire") { return RespExpire; }
+    if PgwEq(s, b"incr") { return RespIncr; }
+    if PgwEq(s, b"info") { return RespInfo; }
+    if PgwEq(s, b"save") { return RespSave; }
+    if PgwEq(s, b"checkpoint") { return RespCheckpoint; }
+    return 0
+}
+
+func respSeconds(s: []u8) -> u64 {
+    var n: u64 = 0
+    for i in 0..s.len {
+        if s[i] < 48 || s[i] > 57 { return 0; }
+        let d: u64 = (s[i] - 48) as u64
+        if n > (0xffffffffffffffffu64 - d) / 10 { return 0; }
+        n = n * 10 + d
+    }
+    return n
+}
+
+func respArray(s: []u8, mut cmd: &mut RespCommand) -> usize {
+    var p: usize = 0
+    var count: usize = 0
+    var arg: usize = 0
+    while arg <= count {
+        if p >= s.len || (arg != 0 && s[p] != 36) { return 0; }
+        p = p + 1
+        let start: usize = p
+        var n: usize = 0
+        while p < s.len && s[p] >= 48 && s[p] <= 57 {
+            if n > 100000000 { return 0; }
+            n = n * 10 + ((s[p] - 48) as usize)
+            p = p + 1
+        }
+        if p == start || s.len - p < 2 || s[p] != 13 || s[p+1] != 10 { return 0; }
+        p = p + 2
+        if arg == 0 {
+            if n == 0 || n > 5 { return 0; }
+            count = n
+        } else {
+            if n > s.len - p || s.len - p - n < 2 { return 0; }
+            cmd.Start[arg-1] = p
+            p = p + n
+            cmd.End[arg-1] = p
+            if s[p] != 13 || s[p+1] != 10 { return 0; }
+            p = p + 2
+        }
+        arg = arg + 1
+    }
+    cmd.Consumed = p
+    return count
+}
+
+func respInline(s: []u8, mut cmd: &mut RespCommand) -> usize {
+    var p: usize = 0
+    var count: usize = 0
+    while p < s.len {
+        if s[p] == 13 {
+            if p + 1 >= s.len || s[p+1] != 10 { return 0; }
+            p = p + 2
+            break
+        }
+        if s[p] == 10 { p = p + 1; break; }
+        if s[p] == 32 || s[p] == 9 { p = p + 1; continue; }
+        if count == 5 || s[p] < 32 { return 0; }
+        cmd.Start[count] = p
+        while p < s.len && s[p] > 32 { p = p + 1; }
+        cmd.End[count] = p
+        count = count + 1
+    }
+    cmd.Consumed = p
+    return count
+}
+
+func RespParse(s: []u8, mut cmd: &mut RespCommand) -> u8 {
+    cmd.Kind = 0
+    cmd.Seconds = 0
+    cmd.Consumed = 0
+    if s.len == 0 { return 0; }
+    var n: usize = 0
+    if s[0] == 42 { n = respArray(s, cmd); }
+    else { n = respInline(s, cmd); }
+    if n == 0 { return 0; }
+    let k: u8 = respKind(s[cmd.Start[0]..cmd.End[0]])
+    cmd.Count = n
+    if k == RespPing {
+        if n > 2 { return 0; }
+    } else if k == RespSet && n == 5 {
+        if !PgwEq(s[cmd.Start[3]..cmd.End[3]], b"ex") { return 0; }
+        cmd.Seconds = respSeconds(s[cmd.Start[4]..cmd.End[4]])
+        if cmd.Seconds == 0 { return 0; }
+    } else if k == RespExpire && n == 3 {
+        cmd.Seconds = respSeconds(s[cmd.Start[2]..cmd.End[2]])
+        if cmd.Seconds == 0 { return 0; }
+    } else if k == RespSet {
+        if n != 3 { return 0; }
+    } else if k == RespGet || k == RespDel || k == RespIncr {
+        if n != 2 { return 0; }
+    } else if n != 1 || k == RespExpire { return 0; }
+    cmd.Kind = k
+    return k
+}
+
+func RespParseCmd(input: []u8) -> u8 {
+    var cmd: RespCommand
+    return RespParse(input, &mut cmd)
+}
+
+func respLine(mut dst: []mut u8, prefix: []u8, body: []u8) -> usize {
+    let n: usize = prefix.len + body.len
+    if dst.len < n + 2 { return 0; }
+    for i in 0..prefix.len { dst[i] = prefix[i]; }
+    for j in 0..body.len { dst[prefix.len+j] = body[j]; }
+    dst[n] = 13
+    dst[n+1] = 10
+    return n + 2
+}
+
+func RespOK(mut dst: []mut u8) -> usize { return respLine(dst, b"+OK", b""); }
+func RespPong(mut dst: []mut u8) -> usize { return respLine(dst, b"+PONG", b""); }
+func RespNull(mut dst: []mut u8) -> usize { return respLine(dst, b"$-1", b""); }
+
+func respErrorLine(mut dst: []mut u8, prefix: []u8, msg: []u8) -> usize {
+    for i in 0..msg.len {
+        if msg[i] == 13 || msg[i] == 10 { return 0; }
+    }
+    return respLine(dst, prefix, msg)
+}
+
+func RespError(mut dst: []mut u8, msg: []u8) -> usize { return respErrorLine(dst, b"-ERR ", msg); }
+func RespReadonly(mut dst: []mut u8, msg: []u8) -> usize { return respErrorLine(dst, b"-READONLY ", msg); }
+
+func respNumber(mut dst: []mut u8, prefix: u8, value: u64, negative: bool) -> usize {
+    var digits: [22]u8
+    var p: usize = 22
+    var n: u64 = value
+    while true {
+        p = p - 1
+        digits[p] = (48 + n % 10) as u8
+        n = n / 10
+        if n == 0 { break; }
+    }
+    if negative { p = p - 1; digits[p] = 45; }
+    p = p - 1
+    digits[p] = prefix
+    return respLine(dst, digits[p..22], b"")
+}
+
+func RespInteger(mut dst: []mut u8, n: i64) -> usize {
+    if n < 0 { return respNumber(dst, 58, ((0 - (n + 1)) as u64) + 1, true); }
+    return respNumber(dst, 58, n as u64, false)
+}
+
+func RespBulk(mut dst: []mut u8, data: []u8) -> usize {
+    let p: usize = respNumber(dst, 36, data.len as u64, false)
+    if p == 0 || dst.len - p < data.len + 2 { return 0; }
+    return p + respLine(dst[p..dst.len], b"", data)
+}
