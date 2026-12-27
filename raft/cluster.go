@@ -62,6 +62,10 @@ type Node struct {
 	deadline, heartbeat time.Time
 	peers               map[uint64]*peer
 	changed             chan struct{}
+	onApply             func(string, []byte, uint64)
+	pending             []func()
+	dispatching         bool
+	lastData            uint64
 }
 
 // NewNode binds Addr immediately so callers can populate Peers with ephemeral
@@ -267,7 +271,7 @@ func (n *Node) tick() {
 					n.elect()
 				}
 			}
-			n.mu.Unlock()
+			n.unlockWorker()
 		}
 	}
 }
@@ -396,12 +400,90 @@ func (n *Node) commit(i uint64) bool {
 	return true
 }
 
+func (n *Node) IsLeader() bool {
+	role, _ := n.State()
+	return role == "leader"
+}
+
+func (n *Node) PeerAddr(id uint64) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if id == n.ID() {
+		return n.Addr()
+	}
+	if p := n.peers[id]; p != nil {
+		return p.addr
+	}
+	return ""
+}
+
+// SetOnApply replays the committed prefix to a new consumer, then delivers
+// future publications in log order. Nil detaches the consumer.
+func (n *Node) SetOnApply(fn func(key string, val []byte, lsn uint64)) {
+	n.mu.Lock()
+	defer n.unlockAndDispatch()
+	n.onApply = fn
+	if fn != nil {
+		for i := uint64(1); i <= n.state.PublishedLSN; i++ {
+			r := n.log[i]
+			if len(r.Payload) != 0 {
+				k, v, _ := wal.DecodeKVPayload(r.Payload)
+				n.enqueue(k, v, r.LSN)
+			}
+		}
+	}
+}
+
+func (n *Node) enqueue(k string, v []byte, lsn uint64) {
+	if fn := n.onApply; fn != nil {
+		n.pending = append(n.pending, func() { fn(k, bytes.Clone(v), lsn) })
+	}
+}
+
+// Callbacks from Raft workers must be able to call Stop (which waits
+// for those workers) or Propose (which may need their next RPC).
+func (n *Node) unlockWorker() {
+	if len(n.pending) > 0 && !n.dispatching {
+		n.dispatching = true
+		go n.drain()
+	}
+	n.mu.Unlock()
+}
+
+func (n *Node) unlockAndDispatch() {
+	if len(n.pending) == 0 || n.dispatching {
+		n.mu.Unlock()
+		return
+	}
+	n.dispatching = true
+	n.mu.Unlock()
+	n.drain()
+}
+
+// A callback may itself propose. Only the outer dispatcher drains the queue.
+func (n *Node) drain() {
+	n.mu.Lock()
+	for len(n.pending) > 0 {
+		batch := n.pending
+		n.pending = nil
+		n.mu.Unlock()
+		for _, call := range batch {
+			call()
+		}
+		n.mu.Lock()
+	}
+	n.dispatching = false
+	n.mu.Unlock()
+}
+
 func (n *Node) apply() {
 	for n.state.PublishedLSN < n.state.ReplicatedLSN {
 		r := n.log[n.state.PublishedLSN+1]
 		if len(r.Payload) > 0 {
 			k, v, _ := wal.DecodeKVPayload(r.Payload) // checked before insertion
 			n.kv[k] = v
+			n.lastData = r.LSN
+			n.enqueue(k, v, r.LSN)
 		}
 		n.state.PublishedLSN++
 		n.check()
@@ -410,11 +492,26 @@ func (n *Node) apply() {
 
 // Propose waits for publication. A timeout leaves the outcome uncertain.
 func (n *Node) Propose(key string, val []byte) (uint64, uint64, error) {
+	return n.propose(key, val, nil)
+}
+
+var ErrStale = errors.New("raft: state changed or proposal outstanding")
+
+// ProposeAt fences read-modify-write operations against leadership changes
+// and unresolved earlier proposals. No-op log entries need no callback.
+func (n *Node) ProposeAt(key string, val []byte, applied uint64) (uint64, uint64, error) {
+	return n.propose(key, val, &applied)
+}
+
+func (n *Node) propose(key string, val []byte, applied *uint64) (uint64, uint64, error) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	defer n.unlockAndDispatch()
 	term := n.state.Term
 	if n.role != "leader" {
 		return 0, term, ErrNotLeader
+	}
+	if applied != nil && (n.lastData != *applied || n.state.AppendLSN != n.state.PublishedLSN) {
+		return 0, term, ErrStale
 	}
 	if len(key)+len(val) > maxPayload {
 		return 0, term, errors.New("raft: proposal too large")
@@ -481,7 +578,7 @@ func validEntry(r wal.Record, i, prev, term uint64) bool {
 
 func (n *Node) handle(q request) (out response) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	defer n.unlockWorker()
 	defer func() { out.Term = n.state.Term }()
 	if n.ctx.Err() != nil || q.Term < n.state.Term || q.Term == 0 || n.peers[q.From] == nil {
 		return
@@ -572,7 +669,7 @@ func (n *Node) worker(p *peer) {
 
 func (n *Node) receive(p *peer, q request, res response) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	defer n.unlockWorker()
 	if n.ctx.Err() != nil {
 		return
 	}

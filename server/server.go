@@ -20,20 +20,32 @@ import (
 	"time"
 
 	"m31labs.dev/deltadb/internal/engine"
+	"m31labs.dev/deltadb/raft"
 	"m31labs.dev/deltadb/wal"
 )
 
-type Config struct{ DataDir, PGAddr, RESPAddr string }
+type Config struct {
+	DataDir, PGAddr, RESPAddr string
+	Raft                      *raft.Node
+	LeaderHints               map[uint64]string
+}
 
 // All instances share the engine's assembly scratch space.
 var engineMu sync.Mutex
 
 type Server struct {
-	mu      *sync.Mutex
-	cfg     Config
-	log     *wal.DiskWAL
-	kv      map[string]entry
-	backend string
+	mu                 *sync.Mutex
+	cfg                Config
+	log                *wal.DiskWAL
+	kv                 map[string]entry
+	backend            string
+	commitMu, acidMu   sync.Mutex
+	commitSeq, applied uint64
+	keyVer             map[string]uint64
+	history            map[string][]kvVersion
+	vectors            map[uint32]vecEntry
+	raft               *raft.Node
+	applyErr           error
 
 	life     sync.Mutex
 	ctx      context.Context
@@ -58,33 +70,26 @@ const (
 )
 
 func Open(cfg Config) (*Server, error) {
-	w, err := wal.Open(cfg.DataDir)
-	if err != nil {
-		return nil, err
-	}
-	records, err := w.ReadAll()
-	if err != nil {
-		w.Close()
-		return nil, err
-	}
-	s := &Server{cfg: cfg, log: w, mu: &engineMu, kv: make(map[string]entry)}
-	for _, r := range records {
-		switch r.Kind {
-		case wal.KindKVSet, wal.KindKVDel, wal.KindPut, wal.KindDelete:
-			k, v, err := wal.DecodeKVPayload(r.Payload)
-			if err != nil {
-				w.Close()
-				return nil, fmt.Errorf("KV record %d: %w", r.LSN, err)
-			}
-			if r.Kind == wal.KindKVDel || r.Kind == wal.KindDelete {
-				delete(s.kv, k)
-				continue
-			}
-			e := entry{value: string(v)}
-			if r.Kind == wal.KindKVSet && r.Flags&hasTTL != 0 {
-				e.expires = int64(r.PageID)
-			}
-			s.kv[k] = e
+	s := &Server{cfg: cfg, raft: cfg.Raft, mu: &engineMu, kv: make(map[string]entry),
+		keyVer: make(map[string]uint64), history: make(map[string][]kvVersion), vectors: make(map[uint32]vecEntry)}
+	if s.raft == nil {
+		w, err := wal.Open(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		s.log = w
+		if err = s.replay(); err != nil {
+			w.Close()
+			return nil, err
+		}
+	} else {
+		s.raft.SetOnApply(s.applyRaftEntry)
+		s.acidMu.Lock()
+		err := s.applyErr
+		s.acidMu.Unlock()
+		if err != nil {
+			s.raft.SetOnApply(nil)
+			return nil, err
 		}
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -107,9 +112,19 @@ func Open(cfg Config) (*Server, error) {
 
 func (s *Server) BackendMode() string { return s.backend }
 
-func (s *Server) DurableLSN() uint64 { return s.log.DurableLSN() }
+func (s *Server) DurableLSN() uint64 {
+	if s.raft != nil {
+		return s.raft.LSNs().DurableLSN
+	}
+	return s.log.DurableLSN()
+}
 
-func (s *Server) AppendLSN() uint64 { return s.log.AppendLSN() }
+func (s *Server) AppendLSN() uint64 {
+	if s.raft != nil {
+		return s.raft.LSNs().AppendLSN
+	}
+	return s.log.AppendLSN()
+}
 
 func (s *Server) PGAddr() string {
 	s.life.Lock()
@@ -210,7 +225,11 @@ func (s *Server) Close() error {
 		}
 		s.life.Unlock()
 		s.wg.Wait()
-		s.closeErr = errors.Join(s.closeErr, s.log.Close())
+		if s.raft != nil {
+			s.raft.SetOnApply(nil)
+		} else {
+			s.closeErr = errors.Join(s.closeErr, s.log.Close())
+		}
 	})
 	return s.closeErr
 }
@@ -238,30 +257,6 @@ func (s *Server) get(k string, now int64) (entry, bool) {
 		s.mirror(k, e, now)
 	}
 	return e, ok
-}
-
-func (s *Server) store(k string, e entry, del bool) error {
-	r := wal.Record{Kind: wal.KindKVSet, Payload: wal.EncodeKVPayload(k, []byte(e.value))}
-	if del {
-		r.Kind = wal.KindKVDel
-	} else if e.expires != 0 {
-		r.Flags = hasTTL
-		r.PageID = uint64(e.expires)
-	}
-	lsn, err := s.log.AppendDurable(r)
-	if err != nil {
-		return err
-	}
-	if _, ok := s.kv[k]; ok {
-		engine.CacheInvalidateTable(kvTable, lsn)
-	}
-	if del {
-		delete(s.kv, k)
-	} else {
-		s.kv[k] = e
-		s.mirror(k, e, time.Now().UnixMilli())
-	}
-	return nil
 }
 
 var badFrame = errors.New("invalid frame")
@@ -341,10 +336,25 @@ func (s *Server) HandleRESPConn(c net.Conn) {
 }
 
 func (s *Server) command(a []string, proto *int) (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	const invalid = "-ERR invalid command or arguments\r\n"
-	const failed = "-ERR durable write failed\r\n"
+	if len(a[0]) > 16 {
+		return invalid, false
+	}
+	cmd := strings.ToUpper(a[0])
+	s.mu.Lock()
+	op := engine.RespParseCmd([]byte(cmd))
+	s.mu.Unlock()
+	write := op == 3 || op == 4 || op == 5 || cmd == "INCR"
+	if write {
+		s.commitMu.Lock()
+		defer s.commitMu.Unlock()
+		if s.raft != nil && !s.raft.IsLeader() {
+			return s.respError(raft.ErrNotLeader), false
+		}
+	}
+	s.lockState()
+	defer s.unlockState()
+
 	const ok = "+OK\r\n"
 	const number = "-ERR value is not an integer or out of range\r\n"
 	now := time.Now().UnixMilli()
@@ -357,11 +367,6 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 		}
 		return "$-1\r\n"
 	}
-	if len(a[0]) > 16 {
-		return invalid, false
-	}
-	cmd := strings.ToUpper(a[0])
-	op := engine.RespParseCmd([]byte(cmd))
 	switch {
 	case op == 1 && len(a) == 1:
 		return "+PONG\r\n", false
@@ -386,21 +391,21 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 			}
 			e.expires = now + n*scale
 		}
-		if s.store(a[1], e, false) != nil {
-			return failed, false
+		if err := s.store(a[1], e, false); err != nil {
+			return s.respError(err), false
 		}
 		return ok, false
 	case op == 4 && len(a) > 1:
-		var count int64
+		writes := make(map[string]txWrite)
 		for _, k := range a[1:] {
 			if _, found := s.lookup(k, now); found {
-				if s.store(k, entry{}, true) != nil {
-					return failed, false
-				}
-				count++
+				writes[k] = txWrite{deleted: true}
 			}
 		}
-		return integer(count), false
+		if err := s.saveWrites(writes, false); err != nil {
+			return s.respError(err), false
+		}
+		return integer(int64(len(writes))), false
 	case op == 5 && len(a) == 3:
 		n, err := strconv.ParseInt(a[2], 10, 64)
 		if err != nil || n > (math.MaxInt64-now)/1000 {
@@ -415,8 +420,8 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 		} else {
 			e.expires = now + n*1000
 		}
-		if s.store(a[1], e, n <= 0) != nil {
-			return failed, false
+		if err := s.store(a[1], e, n <= 0); err != nil {
+			return s.respError(err), false
 		}
 		return integer(1), false
 	case cmd == "INCR" && len(a) == 2:
@@ -430,8 +435,8 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 			n = v
 		}
 		e.value = strconv.FormatInt(n+1, 10)
-		if s.store(a[1], e, false) != nil {
-			return failed, false
+		if err := s.store(a[1], e, false); err != nil {
+			return s.respError(err), false
 		}
 		return integer(n + 1), false
 	case cmd == "MGET" && len(a) > 1:
@@ -469,7 +474,7 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 	return invalid, false
 }
 
-// PostgreSQL v3. All result columns use the text type and text format.
+// PostgreSQL v3. Results use text format.
 const version = "DeltaDB 0.2.0 (Kuda v0.6.0, PostgreSQL 17 wire compat)"
 
 var be = binary.BigEndian
@@ -497,10 +502,10 @@ func send(w *bufio.Writer, t byte, b []byte) {
 func cstr(v string) []byte { return append([]byte(v), 0) }
 
 type result struct {
-	cols      []string
-	rows      [][]string
-	tag       string
-	code, msg string
+	cols            []string
+	rows            [][]string
+	tag             string
+	code, msg, hint string
 }
 
 func failure(code, msg string) result { return result{code: code, msg: msg} }
@@ -511,12 +516,20 @@ func (r result) describe(w *bufio.Writer) {
 		return
 	}
 	b := be.AppendUint16(nil, uint16(len(r.cols)))
-	for _, name := range r.cols {
+	for i, name := range r.cols {
 		b = append(b, cstr(name)...)
-		b = be.AppendUint32(b, 0)              // table OID
-		b = be.AppendUint16(b, 0)              // attribute number
-		b = be.AppendUint32(b, 25)             // text
-		b = be.AppendUint16(b, math.MaxUint16) // variable length
+		b = be.AppendUint32(b, 0) // table OID
+		b = be.AppendUint16(b, 0) // attribute number
+		oid, size := uint32(25), uint16(math.MaxUint16)
+		if len(r.cols) == 2 && r.cols[1] == "score" {
+			if i == 0 {
+				oid, size = 20, 8
+			} else {
+				oid, size = 700, 4
+			}
+		}
+		b = be.AppendUint32(b, oid)
+		b = be.AppendUint16(b, size)
 		b = be.AppendUint32(b, math.MaxUint32) // no type modifier
 		b = be.AppendUint16(b, 0)              // text format
 	}
@@ -604,6 +617,7 @@ type session struct {
 	s          *Server
 	state      engine.PgWireState
 	tx         byte
+	active     *pgTx
 	statements map[string]statement
 	portals    map[string]*portal
 }
@@ -616,56 +630,18 @@ func (p *session) step(t byte) {
 	}
 }
 
-// Transaction commands track wire status. Each KV change is durable
-// immediately, including a change made between BEGIN and ROLLBACK.
 func (p *session) query(sql string, describe bool) result {
 	s := p.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
 	lower := strings.ToLower(sql)
-	if lower == "commit" || lower == "rollback" {
-		if p.tx == 'E' {
-			lower = "rollback"
-		}
-		if !describe {
-			p.tx = 'I'
-		}
-		return result{tag: strings.ToUpper(lower)}
-	}
-	if p.tx == 'E' {
-		return failure("25P02", "transaction is aborted")
-	}
-	if lower == "begin" {
-		if !describe {
-			p.tx = 'T'
-		}
-		return result{tag: "BEGIN"}
-	}
-	if versionSQL.MatchString(sql) {
-		return result{cols: []string{"version"}, rows: [][]string{{version}}}
-	}
-	now := time.Now().UnixMilli()
-	if m := selectKV.FindStringSubmatch(sql); m != nil {
-		r := result{cols: []string{"v"}}
-		if !describe {
-			if e, ok := s.get(unquote(m[1]), now); ok {
-				r.rows = [][]string{{e.value}}
-			}
-		}
+	if r, handled := p.transactionQuery(sql, lower, describe); handled {
 		return r
 	}
-	m := setKV.FindStringSubmatch(sql)
-	tag := "SET"
-	if m == nil {
-		m = insertKV.FindStringSubmatch(sql)
-		tag = "INSERT 0 1"
-	}
-	if m != nil {
-		if !describe && s.store(unquote(m[1]), entry{value: unquote(m[2])}, false) != nil {
-			return failure("58030", "durable write failed")
-		}
-		return result{tag: tag}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UnixMilli()
+	if versionSQL.MatchString(sql) {
+		return result{cols: []string{"version"}, rows: [][]string{{version}}}
 	}
 	if !strings.Contains(sql, ";") && strings.HasPrefix(lower, "select") {
 		if m := catalogFrom.FindStringSubmatch(lower); m != nil {
@@ -696,6 +672,15 @@ func (p *session) query(sql string, describe bool) result {
 	}
 	if describe {
 		return r
+	}
+	if q.IsWrite && p.active != nil {
+		return failure("0A000", "unsupported transactional write")
+	}
+	if q.IsWrite && s.raft != nil {
+		if !s.raft.IsLeader() {
+			return s.pgError(raft.ErrNotLeader)
+		}
+		return failure("0A000", "unsupported replicated write")
 	}
 	n := engine.QirExec(&q, uint64(now))
 	if n < 0 {
@@ -1059,7 +1044,12 @@ func (s *Server) HandlePGConn(c net.Conn) {
 				if p.tx == 'T' {
 					p.tx = 'E'
 				}
-				send(w, 'E', []byte("SERROR\x00C"+res.code+"\x00M"+res.msg+"\x00\x00"))
+				p.active = nil
+				msg := "SERROR\x00C" + res.code + "\x00M" + res.msg + "\x00"
+				if res.hint != "" {
+					msg += "H" + res.hint + "\x00"
+				}
+				send(w, 'E', cstr(msg))
 				failed = t != 'Q'
 			}
 			if t == 'Q' {

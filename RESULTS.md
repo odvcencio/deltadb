@@ -62,10 +62,21 @@ Verified with `GOWORK=off CGO_ENABLED=0 go vet ./...` (exit `0`), `GOWORK=off CG
 | `m31labs.dev/deltadb/raft` | **5/5 PASS** | `3.774s` | **`TestThreeNodeRaftFailoverZeroLoss`** (`1.35s`, real localhost TCP, `terms 1 to 2, 30/30 acknowledged values on all three nodes`), `3/3` `-count=3 -race` (`4.783s`), `TestRaftStaleTermRejection`, `TestRaftConflictRecovery`, `TestPipeRaftFailover`, `TestRaftNoQuorum` |
 | `m31labs.dev/deltadb/server` | **2/2 PASS** | `2.389s` | **`TestPGWireAndRESP3LiveTCP`** (`0.09s`, 8 concurrent live TCP PGWire v3 + RESP3 clients), `TestPGWireAndRESP3OverPipe` (`1.29s`: `SSLRequest`, `SimpleQuery`, `ExtendedQuery`, `pg_catalog`, `DeltaQL == DeltaSQL`, SQLi guardrail, TTL, `INCR`, WAL reopen survival) |
 
+## Phase 3 Live ACID/SSI, 3-Node Raft-Backed PGWire/RESP3 & Vector Search
+
+Verified with `GOWORK=off CGO_ENABLED=0 go vet ./...` (exit `0`), `GOWORK=off CGO_ENABLED=0 go build -o deltadbd ./cmd/deltadbd` (**`5,411,886 B` / `5.2 MiB`**, zero external Go deps), and `GOWORK=off go test -race -v -count=1 ./...`:
+
+| Package | Result | Runtime | Key Verified Scenarios |
+| --- | --- | ---: | --- |
+| `m31labs.dev/deltadb/wal` | **5/5 PASS** | `1.312s` | Round-trip, `AppendRequiresSync`, `WALTailRecovery` (torn/payload/header), `CheckpointPITR`, `TruncateFrom` |
+| `m31labs.dev/deltadb/raft` | **5/5 PASS** | `3.844s` | **`TestThreeNodeRaftFailoverZeroLoss`** (`1.43s`, real localhost TCP, `terms 1 to 2, 30/30`), `StaleTermRejection`, `ConflictRecovery`, `PipeRaftFailover`, `NoQuorum`, `SetOnApply`/`IsLeader`/`PeerAddr`/`ProposeAt` |
+| `m31labs.dev/deltadb/server` | **5/5 PASS** | `13.069s` | **`TestLiveACIDRollbackAndSSIWriteSkew40001`** (`0.06s`, `a=0 b=100 rolled=absent dropped=absent err=40001`), **`TestLiveVectorSearchAndRestartPersistence`** (`0.02s`, `top2=[303,101] filtered_out=202`), **`TestLiveClusterPGWireAndRESP3Failover`** (`10.70s`, `old_leader=3 new_leader=2 old_term=1 new_term=2 converged_nodes=3`, follower `25006` + `-READONLY` leader hints, zero SQL/Redis/vector data loss), `TestPGWireAndRESP3OverPipe` (`1.19s`), `TestPGWireAndRESP3LiveTCP` (`0.08s`) |
+
 ## Honest Limits & Notes
 
 - **All 3 targets verified live:** Native C23 (`ftlc -O3`), freestanding 0-import WASM32 (Node), and `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm` + `-race -tags purego` `mir-purego`). (Initial `emit/gopkg` codegen issues on void calls, `[N]T -> []T` coercion, `!T` `@fsm` results, and non-PIC switch jump tables were fixed in Kuda `emit/gopkg`.)
+- **Vector kernel backend note:** `server/` invokes `internal/engine.VecPut` and `internal/engine.VecScoreMipsFiltered` (`0` heap allocs on scoring, WAL-persisted + Raft-replicated across restart); in the current `internal/engine` build, `VecScoreMipsFiltered` dispatches through the generated pure-Go Typed MIR path rather than Plan 9 AVX2 `.s`.
+- **Vector upsert tx scope:** `VEC_UPSERT` currently executes in autocommit mode.
 - **WASM32 linear memory:** hosts must grow memory to `14` pages before initializing DeltaDB's static `.bss` slabs.
-- **Server transaction scope:** `BEGIN`/`COMMIT`/`ROLLBACK` track PGWire `ReadyForQuery` status (`I`/`T`/`E`), while KV writes in `server/` persist immediately via `wal.AppendDurable` and are not yet undone by `ROLLBACK`.
-- **MVP scope:** `qir` SQL/DeltaQL execution runs over fixed-capacity slabs backed by `internal/engine` (`mu`-guarded for concurrent TCP clients); AEAD envelope encryption and S3 cold offload remain future phases.
+- **Future phases:** AEAD envelope encryption at rest, S3 cold-tier offload, and full multi-table SQL disk-backed storage.
 - **Directory path:** created at `kudadb/` (`pkg kudadb`) with `DeltaDB` (`δDB`), `DeltaSQL` (`δSQL`), and `DeltaQL` branding; safe to rename directory to `deltadb/` if desired.

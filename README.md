@@ -30,8 +30,8 @@ A zero-GC caching and ACID-compliant hybrid database written in pure **Kuda (`δ
 | `internal/engine/` | Compiled `CGO_ENABLED=0` `emit/gopkg` package from `src/*.kd` (`31` Plan 9 `.s` AVX2 kernels, `3,368 B` `.text`, pure-Go `-race` twin) |
 | `wal/diskwal.go` | Append-only disk WAL matching `src/wire.kd` 80-byte `WalHeader` (`0x4357`, CRC-32C Castagnoli), explicit `fsync`, torn-tail truncation, atomic temp+rename checkpoints, `ReplayPITR` |
 | `raft/cluster.go` | 3-node (general N-node) localhost TCP Raft cluster (`RequestVote`, `AppendEntries`, catch-up, conflict truncation) enforcing `published <= replicated <= durable <= append` |
-| `server/server.go` | Concurrent dual-protocol TCP server: **PostgreSQL Wire Protocol v3** (`Startup`/`SSLRequest`, `SimpleQuery`, `ExtendedQuery`, `pg_catalog`, `DeltaQL`/`DeltaSQL`) + **Redis RESP3/RESP2** (`PING`, `HELLO`, `GET`, `SET`, `MGET`, `DEL`, `INCR`, `INFO`, `QUIT`) |
-| `cmd/deltadbd/main.go` | Standalone `deltadbd` daemon (`--data-dir`, `--pg-addr`, `--resp-addr`, `SIGINT`/`SIGTERM` graceful drain; `4.5 MiB` `CGO_ENABLED=0` binary) |
+| `server/server.go` + `server/acid_raft_vec.go` | Concurrent dual-protocol TCP server: **PostgreSQL Wire Protocol v3** (true ACID `BEGIN`/`COMMIT`/`ROLLBACK` + MVCC/SSI `40001`, Raft leader hints `25006`, live `VEC_UPSERT`/`VEC_SEARCH` & `ORDER BY vec <=> [...]`, `pg_catalog`, `DeltaQL`/`DeltaSQL`) + **Redis RESP3/RESP2** (`-READONLY` leader hints, cache + WAL/Raft) |
+| `cmd/deltadbd/main.go` | Standalone `deltadbd` daemon (`--data-dir`, `--pg-addr`, `--resp-addr`, `--raft-id`, `--raft-addr`, `--peers`, `SIGINT`/`SIGTERM` graceful drain; `CGO_ENABLED=0` static binary) |
 
 ## Verification & Results
 
