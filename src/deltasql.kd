@@ -1,58 +1,58 @@
 pkg kudadb
 
-pub const HINT_BACKTICK_QUOTE: u32 = 1;
-pub const HINT_BRACKET_QUOTE: u32 = 2;
-pub const HINT_DOUBLE_QUOTE: u32 = 4;
-pub const HINT_TRAILING_COMMA: u32 = 8;
-pub const HINT_MYSQL_LIMIT: u32 = 16;
-pub const HINT_MYSQL_UPSERT: u32 = 32;
-pub const HINT_SQLITE_REPLACE: u32 = 64;
-pub const HINT_ILIKE_LOWER: u32 = 128;
-pub const HINT_CTE_INLINE: u32 = 256;
-pub const HINT_PG_RETURNING: u32 = 512;
+pub const HINT_BACKTICK_QUOTE: u32 = 1
+pub const HINT_BRACKET_QUOTE: u32 = 2
+pub const HINT_DOUBLE_QUOTE: u32 = 4
+pub const HINT_TRAILING_COMMA: u32 = 8
+pub const HINT_MYSQL_LIMIT: u32 = 16
+pub const HINT_MYSQL_UPSERT: u32 = 32
+pub const HINT_SQLITE_REPLACE: u32 = 64
+pub const HINT_ILIKE_LOWER: u32 = 128
+pub const HINT_CTE_INLINE: u32 = 256
+pub const HINT_PG_RETURNING: u32 = 512
 
-pub const ERR_SQLI_MULTISTMT: u32 = 4001;
-pub const ERR_PRECISION_LOSS: u32 = 4002;
-pub const ERR_AMBIGUOUS_JOIN: u32 = 4003;
-pub const ERR_DURABILITY_DOWNGRADE: u32 = 4004;
+pub const ERR_SQLI_MULTISTMT: u32 = 4001
+pub const ERR_PRECISION_LOSS: u32 = 4002
+pub const ERR_AMBIGUOUS_JOIN: u32 = 4003
+pub const ERR_DURABILITY_DOWNGRADE: u32 = 4004
 
 // Scan before lowering, so unsupported syntax cannot hide a second
 // statement. Quoted text never acts as statement punctuation.
-fn dsql_guard(s: []u8) -> u32 {
-    let mut ended: bool = false;
-    let mut setting: bool = false;
-    dql_next(s);
+func dsql_guard(s: []u8) -> u32 {
+    var ended: bool = false
+    var setting: bool = false
+    dql_next(s)
     while g_dql_kind != 0 && g_dql_err == 0 {
         if ended { return ERR_SQLI_MULTISTMT; }
         if dql_is(s, b"unsafe") { return ERR_DURABILITY_DOWNGRADE; }
         if setting && (pgw_eq(s[g_dql_start..g_dql_end], b"off") || dql_is(s, b"0")) {
-            return ERR_DURABILITY_DOWNGRADE;
+            return ERR_DURABILITY_DOWNGRADE
         }
         if !dql_is(s, b"=") && !dql_is(s, b"to") {
-            setting = dql_name(s, b"fsync") || dql_name(s, b"synchronous");
+            setting = dql_name(s, b"fsync") || dql_name(s, b"synchronous")
         }
-        ended = dql_is(s, b";");
-        dql_next(s);
+        ended = dql_is(s, b";")
+        dql_next(s)
     }
-    return g_dql_err;
+    return g_dql_err
 }
 
-fn dsql_ident(s: []u8) -> bool {
+func dsql_ident(s: []u8) -> bool {
     if (g_dql_kind != 1 && g_dql_kind != 5) || g_dql_start == g_dql_end { return false; }
-    dql_next(s);
-    return true;
+    dql_next(s)
+    return true
 }
 
-fn dsql_column(s: []u8) -> bool {
+func dsql_column(s: []u8) -> bool {
     if !dsql_ident(s) { return false; }
     if dql_take(s, b".") { return dsql_ident(s); }
-    return true;
+    return true
 }
 
-fn dsql_projection(s: []u8, mut q: &mut QirQuery) -> bool {
-    let mut sum: bool = false;
-    let mut count: bool = false;
-    let mut more: bool = true;
+func dsql_projection(s: []u8, mut q: &mut QirQuery) -> bool {
+    var sum: bool = false
+    var count: bool = false
+    var more: bool = true
     while more {
         if dql_is(s, b"from") { return false; }
         if dql_is(s, b"sum") { sum = true; }
@@ -63,85 +63,85 @@ fn dsql_projection(s: []u8, mut q: &mut QirQuery) -> bool {
             if !dql_take(s, b")") { return false; }
         } else if !dql_take(s, b"*") && !dsql_column(s) { return false; }
         if dql_take(s, b"as") && !dsql_ident(s) { return false; }
-        more = dql_take(s, b",");
+        more = dql_take(s, b",")
         if more && dql_is(s, b"from") {
-            g_dql_hints = g_dql_hints | HINT_TRAILING_COMMA;
-            break;
+            g_dql_hints = g_dql_hints | HINT_TRAILING_COMMA
+            break
         }
     }
     if count && !sum { q.count_only = true; }
     if sum { q.sum_only = true; }
-    return true;
+    return true
 }
 
-fn dsql_alias(s: []u8) -> bool {
+func dsql_alias(s: []u8) -> bool {
     if dql_take(s, b"as") { return dsql_ident(s); }
     if g_dql_kind == 5 { return dsql_ident(s); }
     if g_dql_kind != 1 || dql_is(s, b"join") || dql_is(s, b"inner") || dql_is(s, b"on") ||
         dql_is(s, b"where") || dql_is(s, b"group") || dql_is(s, b"order") || dql_is(s, b"limit") ||
         dql_is(s, b"offset") || dql_is(s, b"cache") || dql_is(s, b"as_of") || dql_is(s, b"cover") { return false; }
-    return dsql_ident(s);
+    return dsql_ident(s)
 }
 
 // The demo schema has four possible key vectors. A qualified column
 // and its unqualified spelling select the same vector.
-fn dsql_key(s: []u8) -> u8 {
+func dsql_key(s: []u8) -> u8 {
     if g_dql_pos < s.len && s[g_dql_pos] == 46 { dql_next(s); dql_next(s); }
-    let mut key: u8 = 0;
+    var key: u8 = 0
     if dql_name(s, b"id") || dql_name(s, b"order_id") { key = 1; }
     if dql_name(s, b"cust_id") || dql_name(s, b"customer_id") { key = 2; }
     if dql_name(s, b"region_id") { key = 3; }
     if dql_name(s, b"product_id") { key = 4; }
     if key != 0 { dql_next(s); }
-    return key;
+    return key
 }
 
-fn dsql_joins(s: []u8, mut q: &mut QirQuery) -> bool {
+func dsql_joins(s: []u8, mut q: &mut QirQuery) -> bool {
     while dql_is(s, b"inner") || dql_is(s, b"join") {
-        dql_take(s, b"inner");
+        dql_take(s, b"inner")
         if !dql_take(s, b"join") { return false; }
-        let t: u32 = dql_table(s);
-        let alias: bool = dsql_alias(s);
-        let mut duplicate: bool = q.table_id == t;
+        let t: u32 = dql_table(s)
+        let alias: bool = dsql_alias(s)
+        var duplicate: bool = q.table_id == t
         for i in 0..q.join_count {
             if t == q.join_tables[i] { duplicate = true; }
         }
         if (duplicate && !alias) || !dql_take(s, b"on") {
-            g_dql_err = ERR_AMBIGUOUS_JOIN;
-            return false;
+            g_dql_err = ERR_AMBIGUOUS_JOIN
+            return false
         }
-        let left: u8 = dsql_key(s);
+        let left: u8 = dsql_key(s)
         if left == 0 || !dql_take(s, b"=") { g_dql_err = ERR_AMBIGUOUS_JOIN; return false; }
-        let right: u8 = dsql_key(s);
+        let right: u8 = dsql_key(s)
         if right == 0 || (left != 1 && right != 1 && left != right) {
-            g_dql_err = ERR_AMBIGUOUS_JOIN;
-            return false;
+            g_dql_err = ERR_AMBIGUOUS_JOIN
+            return false
         }
         if !dql_add_join(t, q) { return false; }
-        let mut key: u8 = left;
+        var key: u8 = left
         if left == 1 { key = right; }
         // Preserve the implicit key used by DeltaQL for canonical joins.
-        let mut natural: u8 = t as u8;
+        var natural: u8 = t as u8
         if t == 5 { natural = 1; }
         if t == 6 { natural = 4; }
         if key != natural { q.join_keys[q.join_count-1] = key; }
     }
-    return true;
+    return true
 }
 
-fn dsql_select(s: []u8, mut q: &mut QirQuery, cte: []u8) -> bool {
+func dsql_select(s: []u8, mut q: &mut QirQuery, cte: []u8) -> bool {
     if !dql_take(s, b"select") || !dsql_projection(s, q) || !dql_take(s, b"from") { return false; }
     if cte.len > 0 {
         if !dql_name(s, cte) { return false; }
-        dql_next(s);
+        dql_next(s)
     } else {
-        q.table_id = dql_table(s);
+        q.table_id = dql_table(s)
         if q.table_id == 0 { return false; }
     }
     if dql_take(s, b"as") {
         if dql_take(s, b"of") {
-            dql_take(s, b"hlc");
-            q.as_of_hlc = dql_number(s, false);
+            dql_take(s, b"hlc")
+            q.as_of_hlc = dql_number(s, false)
         } else if !dsql_ident(s) { return false; }
     } else { dsql_alias(s); }
     if !dsql_joins(s, q) { return false; }
@@ -152,131 +152,131 @@ fn dsql_select(s: []u8, mut q: &mut QirQuery, cte: []u8) -> bool {
         if !dql_take(s, b"by") { return false; }
         if g_dql_pos < s.len && s[g_dql_pos] == 46 { dql_next(s); dql_next(s); }
         if !dql_region(s) { return false; }
-        q.group_by_region = true;
-        q.sum_only = false;
+        q.group_by_region = true
+        q.sum_only = false
     }
     if dql_take(s, b"order") {
         if !dql_take(s, b"by") { return false; }
-        let order_key: bool = dql_name(s, b"id") || dql_name(s, b"region") || dql_name(s, b"region_id");
+        let order_key: bool = dql_name(s, b"id") || dql_name(s, b"region") || dql_name(s, b"region_id")
         if dql_take(s, b"sum") {
             if !dql_take(s, b"(") || !dsql_column(s) || !dql_take(s, b")") { return false; }
         } else if !dsql_column(s) { return false; }
-        q.descending = dql_take(s, b"desc");
+        q.descending = dql_take(s, b"desc")
         if q.descending && order_key { q.order_id = true; }
         if !q.descending { dql_take(s, b"asc"); }
     }
     if dql_take(s, b"limit") && !dql_limit(s, q, true) { return false; }
     if dql_take(s, b"offset") { q.offset_n = dql_u32(s); }
     if dql_take(s, b"cache") && !dql_cache(s, q) { return false; }
-    return true;
+    return true
 }
 
-fn dsql_amount(s: []u8) -> bool {
+func dsql_amount(s: []u8) -> bool {
     if !dql_name(s, b"amount") && !dql_name(s, b"amount_micros") { return false; }
-    dql_next(s);
-    return true;
+    dql_next(s)
+    return true
 }
 
-fn dsql_assignment(s: []u8, mut q: &mut QirQuery) -> bool {
+func dsql_assignment(s: []u8, mut q: &mut QirQuery) -> bool {
     if !dsql_amount(s) || !dql_take(s, b"=") { return false; }
     if g_dql_kind == 2 {
-        q.conflict_val = dql_number(s, true);
-        q.has_conflict_val = true;
-        return true;
+        q.conflict_val = dql_number(s, true)
+        q.has_conflict_val = true
+        return true
     }
     if dql_take(s, b"excluded") { return dql_take(s, b".") && dsql_amount(s); }
-    return dql_take(s, b"values") && dql_take(s, b"(") && dsql_amount(s) && dql_take(s, b")");
+    return dql_take(s, b"values") && dql_take(s, b"(") && dsql_amount(s) && dql_take(s, b")")
 }
 
-fn dsql_id(s: []u8) -> bool {
+func dsql_id(s: []u8) -> bool {
     if !dql_name(s, b"id") { return false; }
-    dql_next(s);
-    return true;
+    dql_next(s)
+    return true
 }
 
-fn dsql_insert(s: []u8, mut q: &mut QirQuery) -> bool {
-    q.write_op = 11;
+func dsql_insert(s: []u8, mut q: &mut QirQuery) -> bool {
+    q.write_op = 11
     if dql_take(s, b"or") {
         if !dql_take(s, b"replace") { return false; }
-        q.upsert_mode = 4;
-        g_dql_hints = g_dql_hints | HINT_SQLITE_REPLACE;
+        q.upsert_mode = 4
+        g_dql_hints = g_dql_hints | HINT_SQLITE_REPLACE
     }
     if !dql_take(s, b"into") { return false; }
-    q.table_id = dql_table(s);
+    q.table_id = dql_table(s)
     if dql_take(s, b"(") {
         if !dsql_id(s) || !dql_take(s, b",") || !dsql_amount(s) || !dql_take(s, b")") { return false; }
     }
     if !dql_take(s, b"values") || !dql_take(s, b"(") { return false; }
-    q.upsert_key = dql_number(s, false);
+    q.upsert_key = dql_number(s, false)
     if !dql_take(s, b",") { return false; }
-    q.upsert_val = dql_number(s, true);
+    q.upsert_val = dql_number(s, true)
     if !dql_take(s, b")") { return false; }
     if !dql_take(s, b"on") { return true; }
     if q.upsert_mode != 0 { return false; }
     if dql_take(s, b"duplicate") {
         if !dql_take(s, b"key") || !dql_take(s, b"update") { return false; }
-        q.upsert_mode = 3;
-        g_dql_hints = g_dql_hints | HINT_MYSQL_UPSERT;
-        return dsql_assignment(s, q);
+        q.upsert_mode = 3
+        g_dql_hints = g_dql_hints | HINT_MYSQL_UPSERT
+        return dsql_assignment(s, q)
     }
     if !dql_take(s, b"conflict") { return false; }
     if dql_take(s, b"(") && (!dsql_id(s) || !dql_take(s, b")")) { return false; }
     if !dql_take(s, b"do") { return false; }
     if dql_take(s, b"nothing") { q.upsert_mode = 2; return true; }
-    q.upsert_mode = 1;
-    return dql_take(s, b"update") && dql_take(s, b"set") && dsql_assignment(s, q);
+    q.upsert_mode = 1
+    return dql_take(s, b"update") && dql_take(s, b"set") && dsql_assignment(s, q)
 }
 
-fn dsql_write(s: []u8, mut q: &mut QirQuery) -> bool {
-    q.is_write = true;
+func dsql_write(s: []u8, mut q: &mut QirQuery) -> bool {
+    q.is_write = true
     if dql_take(s, b"insert") {
         if !dsql_insert(s, q) { return false; }
     } else {
         if dql_take(s, b"update") {
-            q.write_op = 12;
-            q.table_id = dql_table(s);
+            q.write_op = 12
+            q.table_id = dql_table(s)
             if !dql_take(s, b"set") || !dsql_amount(s) || !dql_take(s, b"=") { return false; }
-            q.upsert_val = dql_number(s, true);
+            q.upsert_val = dql_number(s, true)
         } else if dql_take(s, b"delete") && dql_take(s, b"from") {
-            q.write_op = 13;
-            q.table_id = dql_table(s);
+            q.write_op = 13
+            q.table_id = dql_table(s)
         } else { return false; }
         if !dql_take(s, b"where") || !dsql_id(s) || !dql_take(s, b"=") { return false; }
-        q.upsert_key = dql_number(s, false);
+        q.upsert_key = dql_number(s, false)
     }
     if dql_take(s, b"returning") {
-        q.returning = true;
-        g_dql_hints = g_dql_hints | HINT_PG_RETURNING;
-        return dsql_projection(s, q);
+        q.returning = true
+        g_dql_hints = g_dql_hints | HINT_PG_RETURNING
+        return dsql_projection(s, q)
     }
-    return true;
+    return true
 }
 
-fn dsql_statement(s: []u8, mut q: &mut QirQuery) -> bool {
+func dsql_statement(s: []u8, mut q: &mut QirQuery) -> bool {
     if dql_take(s, b"cache") && !dql_cache(s, q) { return false; }
     if dql_take(s, b"with") {
-        let name: []u8 = s[g_dql_start..g_dql_end];
+        let name: []u8 = s[g_dql_start..g_dql_end]
         if !dsql_ident(s) || !dql_take(s, b"as") || !dql_take(s, b"(") { return false; }
         if !dsql_select(s, q, s[0..0]) || !dql_take(s, b")") { return false; }
-        g_dql_hints = g_dql_hints | HINT_CTE_INLINE;
-        return dsql_select(s, q, name);
+        g_dql_hints = g_dql_hints | HINT_CTE_INLINE
+        return dsql_select(s, q, name)
     }
     if dql_is(s, b"select") { return dsql_select(s, q, s[0..0]); }
-    return dsql_write(s, q);
+    return dsql_write(s, q)
 }
 
-pub fn dsql_parse(src: []u8, mut out: &mut QirQuery) -> i32 {
-    dql_clear(out);
-    out.err_code = dsql_guard(src);
+pub func dsql_parse(src: []u8, mut out: &mut QirQuery) -> i32 {
+    dql_clear(out)
+    out.err_code = dsql_guard(src)
     if out.err_code != 0 { return out.err_code as i32; }
-    g_dql_pos = 0;
-    dql_next(src);
-    let ok: bool = dsql_statement(src, out);
-    dql_take(src, b";");
-    out.hints_mask = g_dql_hints;
-    out.err_code = g_dql_err;
+    g_dql_pos = 0
+    dql_next(src)
+    let ok: bool = dsql_statement(src, out)
+    dql_take(src, b";")
+    out.hints_mask = g_dql_hints
+    out.err_code = g_dql_err
     if !ok || g_dql_kind != 0 || out.table_id == 0 {
         if out.err_code == 0 { out.err_code = 1; }
     }
-    return out.err_code as i32;
+    return out.err_code as i32
 }

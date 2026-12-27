@@ -4,111 +4,111 @@ pkg kudadb
 @transition("Startup -> Ready | Closed", "Ready -> Parsed | Executing | Closed", "Parsed -> Bound | FailedTx | Ready | Closed", "Bound -> Executing | FailedTx | Ready | Closed", "Executing -> Ready | FailedTx | Closed", "FailedTx -> Ready | Closed")
 pub enum PgWireState : u8 { Startup = 0, Ready = 1, Parsed = 2, Bound = 3, Executing = 4, FailedTx = 5, Closed = 6, }
 
-fn pgw_checked(state: PgWireState, next: PgWireState) -> !i32 {
-    let result: PgWireState = PgWireState_transition(state, next)?;
-    return result as i32;
+func pgw_checked(state: PgWireState, next: PgWireState) -> !i32 {
+    let result: PgWireState = PgWireState_transition(state, next)?
+    return result as i32
 }
 
-pub fn pgw_step(state: PgWireState, msg_kind: u8) -> i32 {
-    let mut next: PgWireState = PgWireState::Closed;
-    if msg_kind == 83 { next = PgWireState::Ready; }
-    else if msg_kind == 80 { next = PgWireState::Parsed; }
-    else if msg_kind == 66 { next = PgWireState::Bound; }
-    else if msg_kind == 69 { next = PgWireState::Executing; }
+pub func pgw_step(state: PgWireState, msg_kind: u8) -> i32 {
+    var next: PgWireState = PgWireState.Closed
+    if msg_kind == 83 { next = PgWireState.Ready; }
+    else if msg_kind == 80 { next = PgWireState.Parsed; }
+    else if msg_kind == 66 { next = PgWireState.Bound; }
+    else if msg_kind == 69 { next = PgWireState.Executing; }
     else if msg_kind != 88 && msg_kind != 67 { return -1; }
     if !PgWireState_can_transition(state, next) { return -1; }
-    pgw_checked(state, next);
-    return next as i32;
+    pgw_checked(state, next)
+    return next as i32
 }
 
-fn pgw_be32(mut out: []mut u8, i: usize, v: u32) {
-    out[i] = (v >> 24) as u8;
-    out[i+1] = (v >> 16) as u8;
-    out[i+2] = (v >> 8) as u8;
-    out[i+3] = v as u8;
+func pgw_be32(mut out: []mut u8, i: usize, v: u32) {
+    out[i] = (v >> 24) as u8
+    out[i+1] = (v >> 16) as u8
+    out[i+2] = (v >> 8) as u8
+    out[i+3] = v as u8
 }
 
-fn pgw_header(mut out: []mut u8, kind: u8, size: usize) {
-    out[0] = kind;
-    pgw_be32(out, 1, (size - 1) as u32);
+func pgw_header(mut out: []mut u8, kind: u8, size: usize) {
+    out[0] = kind
+    pgw_be32(out, 1, (size - 1) as u32)
 }
 
-pub fn pgw_encode_ready(status: u8, mut out: []mut u8) -> usize {
+pub func pgw_encode_ready(status: u8, mut out: []mut u8) -> usize {
     if out.len < 6 || (status != 73 && status != 84 && status != 69) { return 0; }
-    pgw_header(out, 90, 6);
-    out[5] = status;
-    return 6;
+    pgw_header(out, 90, 6)
+    out[5] = status
+    return 6
 }
 
-fn pgw_string(s: []u8, mut out: []mut u8, start: usize) -> bool {
+func pgw_string(s: []u8, mut out: []mut u8, start: usize) -> bool {
     for i in 0..s.len {
         if s[i] == 0 { return false; }
-        out[start+i] = s[i];
+        out[start+i] = s[i]
     }
-    out[start+s.len] = 0;
-    return true;
+    out[start+s.len] = 0
+    return true
 }
 
-pub fn pgw_encode_cmd_complete(tag: []u8, mut out: []mut u8) -> usize {
+pub func pgw_encode_cmd_complete(tag: []u8, mut out: []mut u8) -> usize {
     if out.len < 6 || tag.len > out.len - 6 { return 0; }
     if !pgw_string(tag, out, 5) { return 0; }
-    pgw_header(out, 67, tag.len + 6);
-    return tag.len + 6;
+    pgw_header(out, 67, tag.len + 6)
+    return tag.len + 6
 }
 
-pub fn pgw_encode_row_desc_1col(col_name: []u8, type_oid: u32, mut out: []mut u8) -> usize {
+pub func pgw_encode_row_desc_1col(col_name: []u8, type_oid: u32, mut out: []mut u8) -> usize {
     if out.len < 26 || col_name.len > out.len - 26 { return 0; }
     if !pgw_string(col_name, out, 7) { return 0; }
-    let end: usize = col_name.len + 26;
-    pgw_header(out, 84, end);
-    out[5] = 0;
-    out[6] = 1;
-    let pos: usize = col_name.len + 8;
+    let end: usize = col_name.len + 26
+    pgw_header(out, 84, end)
+    out[5] = 0
+    out[6] = 1
+    let pos: usize = col_name.len + 8
     for i in 0..18 { out[pos+i] = 0; }
-    pgw_be32(out, pos+6, type_oid);
-    let mut width: u32 = 65535;
+    pgw_be32(out, pos+6, type_oid)
+    var width: u32 = 65535
     if type_oid == 20 || type_oid == 701 { width = 8; }
     if type_oid == 23 || type_oid == 26 || type_oid == 700 { width = 4; }
     if type_oid == 21 { width = 2; }
     if type_oid == 16 { width = 1; }
-    out[pos+10] = (width >> 8) as u8;
-    out[pos+11] = width as u8;
-    pgw_be32(out, pos+12, 0xffffffff);
-    return end;
+    out[pos+10] = (width >> 8) as u8
+    out[pos+11] = width as u8
+    pgw_be32(out, pos+12, 0xffffffff)
+    return end
 }
 
-pub fn pgw_encode_data_row_u64(val: u64, mut out: []mut u8) -> usize {
-    let mut v: u64 = val;
-    let mut n: usize = 1;
+pub func pgw_encode_data_row_u64(val: u64, mut out: []mut u8) -> usize {
+    var v: u64 = val
+    var n: usize = 1
     while v >= 10 { v = v / 10; n = n + 1; }
     if out.len < n + 11 { return 0; }
-    pgw_header(out, 68, n + 11);
-    out[5] = 0;
-    out[6] = 1;
-    pgw_be32(out, 7, n as u32);
-    v = val;
+    pgw_header(out, 68, n + 11)
+    out[5] = 0
+    out[6] = 1
+    pgw_be32(out, 7, n as u32)
+    v = val
     for i in 0..n {
-        out[10+n-i] = ((v % 10) + 48) as u8;
-        v = v / 10;
+        out[10+n-i] = ((v % 10) + 48) as u8
+        v = v / 10
     }
-    return n + 11;
+    return n + 11
 }
 
-fn pgw_lower(c: u8) -> u8 {
+func pgw_lower(c: u8) -> u8 {
     if c >= 65 && c <= 90 { return c + 32; }
-    return c;
+    return c
 }
 
-fn pgw_eq(a: []u8, b: []u8) -> bool {
+func pgw_eq(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false; }
     for i in 0..a.len {
         if pgw_lower(a[i]) != pgw_lower(b[i]) { return false; }
     }
-    return true;
+    return true
 }
 
-pub fn pgw_catalog_count() -> u32 { return 11; }
-pub fn pgw_catalog_table_oid(name: []u8) -> u32 {
+pub func pgw_catalog_count() -> u32 { return 11; }
+pub func pgw_catalog_table_oid(name: []u8) -> u32 {
     if pgw_eq(name, b"pg_class") { return 1259; }
     if pgw_eq(name, b"pg_attribute") { return 1249; }
     if pgw_eq(name, b"pg_namespace") { return 2615; }
@@ -120,63 +120,63 @@ pub fn pgw_catalog_table_oid(name: []u8) -> u32 {
     if pgw_eq(name, b"products") { return 16388; }
     if pgw_eq(name, b"payments") { return 16389; }
     if pgw_eq(name, b"inventory") { return 16390; }
-    return 0;
+    return 0
 }
 
-pub fn pgw_catalog_attr_count(table_oid: u32) -> u32 {
+pub func pgw_catalog_attr_count(table_oid: u32) -> u32 {
     if table_oid == 16385 { return 7; }
     if table_oid == 2615 || table_oid == 16387 { return 2; }
     if table_oid == 1259 || table_oid == 1249 || table_oid == 1247 || table_oid == 2610 { return 4; }
     if table_oid >= 16386 && table_oid <= 16390 { return 3; }
-    return 0;
+    return 0
 }
 
-pub fn pgw_catalog_has_index(table_oid: u32) -> bool {
-    return pgw_catalog_attr_count(table_oid) > 0;
+pub func pgw_catalog_has_index(table_oid: u32) -> bool {
+    return pgw_catalog_attr_count(table_oid) > 0
 }
 
-fn resp_kind(s: []u8) -> u8 {
+func resp_kind(s: []u8) -> u8 {
     if pgw_eq(s, b"ping") { return 1; }
     if pgw_eq(s, b"get") { return 2; }
     if pgw_eq(s, b"set") { return 3; }
     if pgw_eq(s, b"del") { return 4; }
     if pgw_eq(s, b"expire") { return 5; }
-    return 0;
+    return 0
 }
 
-pub fn resp_parse_cmd(input: []u8) -> u8 {
-    let mut i: usize = 0;
+pub func resp_parse_cmd(input: []u8) -> u8 {
+    var i: usize = 0
     while i < input.len && input[i] <= 32 { i = i + 1; }
     if i == input.len { return 0; }
     if input[i] != 42 {
-        let start: usize = i;
+        let start: usize = i
         while i < input.len && input[i] > 32 { i = i + 1; }
-        return resp_kind(input[start..i]);
+        return resp_kind(input[start..i])
     }
-    let mut count: usize = 0;
-    let mut kind: u8 = 0;
-    let mut arg: usize = 0;
+    var count: usize = 0
+    var kind: u8 = 0
+    var arg: usize = 0
     while arg <= count {
         if i >= input.len || (arg > 0 && input[i] != 36) { return 0; }
-        i = i + 1;
-        let digits: usize = i;
-        let mut n: usize = 0;
+        i = i + 1
+        let digits: usize = i
+        var n: usize = 0
         while i < input.len && input[i] >= 48 && input[i] <= 57 {
             if n > 100000000 { return 0; }
-            n = n * 10 + ((input[i] - 48) as usize);
-            i = i + 1;
+            n = n * 10 + ((input[i] - 48) as usize)
+            i = i + 1
         }
         if i == digits || i + 2 > input.len || input[i] != 13 || input[i+1] != 10 { return 0; }
-        i = i + 2;
+        i = i + 2
         if arg == 0 { count = n; }
         else {
             if n > input.len - i { return 0; }
-            let end: usize = i + n;
+            let end: usize = i + n
             if end + 2 > input.len || input[end] != 13 || input[end+1] != 10 { return 0; }
             if arg == 1 { kind = resp_kind(input[i..end]); }
-            i = end + 2;
+            i = end + 2
         }
-        arg = arg + 1;
+        arg = arg + 1
     }
-    return kind;
+    return kind
 }

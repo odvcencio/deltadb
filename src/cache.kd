@@ -1,118 +1,118 @@
 pkg kudadb
 
-var g_cache_hits: u64 = 0;
-var g_cache_misses: u64 = 0;
-var g_cache_evictions: u64 = 0;
-var g_cache_invalidations: u64 = 0;
-var g_cache_hit: bool = false;
+var g_cache_hits: u64 = 0
+var g_cache_misses: u64 = 0
+var g_cache_evictions: u64 = 0
+var g_cache_invalidations: u64 = 0
+var g_cache_hit: bool = false
 
-pub fn cache_hits() -> u64 { return g_cache_hits; }
-pub fn cache_misses() -> u64 { return g_cache_misses; }
-pub fn cache_evictions() -> u64 { return g_cache_evictions; }
-pub fn cache_invalidations() -> u64 { return g_cache_invalidations; }
-pub fn cache_last_hit() -> bool { return g_cache_hit; }
+pub func cache_hits() -> u64 { return g_cache_hits; }
+pub func cache_misses() -> u64 { return g_cache_misses; }
+pub func cache_evictions() -> u64 { return g_cache_evictions; }
+pub func cache_invalidations() -> u64 { return g_cache_invalidations; }
+pub func cache_last_hit() -> bool { return g_cache_hit; }
 
-pub fn cache_reset() {
+pub func cache_reset() {
     for i in 0..256 {
-        g_db.cache_valid[i] = 0;
-        g_db.cache_queue_kind[i] = 0;
+        g_db.cache_valid[i] = 0
+        g_db.cache_queue_kind[i] = 0
     }
     for t in 0..16 { g_db.g_cache_table_epoch[t] = 0; }
     for s in 0..4 { g_db.cache_hand[s] = 0; }
-    g_cache_hits = 0;
-    g_cache_misses = 0;
-    g_cache_evictions = 0;
-    g_cache_invalidations = 0;
-    g_cache_hit = false;
+    g_cache_hits = 0
+    g_cache_misses = 0
+    g_cache_evictions = 0
+    g_cache_invalidations = 0
+    g_cache_hit = false
 }
 
-fn cache_rot(x: u64, n: u64) -> u64 { return (x << n) | (x >> (64 - n)); }
+func cache_rot(x: u64, n: u64) -> u64 { return (x << n) | (x >> (64 - n)); }
 
 // SipHash-2-4 specialized to key_id LE followed by table_id LE.
 // Fixed shard seed 00..0f. Exact keys are checked on every lookup.
-fn cache_hash(table_id: u32, key_id: u64) -> u64 {
-    let mut a: u64 = 0x736f6d6570736575 ^ 0x0706050403020100;
-    let mut b: u64 = 0x646f72616e646f6d ^ 0x0f0e0d0c0b0a0908;
-    let mut c: u64 = 0x6c7967656e657261 ^ 0x0706050403020100;
-    let mut d: u64 = 0x7465646279746573 ^ 0x0f0e0d0c0b0a0908;
-    let tail: u64 = (table_id as u64) | 0x0c00000000000000;
-    d = d ^ key_id;
+func cache_hash(table_id: u32, key_id: u64) -> u64 {
+    var a: u64 = 0x736f6d6570736575 ^ 0x0706050403020100
+    var b: u64 = 0x646f72616e646f6d ^ 0x0f0e0d0c0b0a0908
+    var c: u64 = 0x6c7967656e657261 ^ 0x0706050403020100
+    var d: u64 = 0x7465646279746573 ^ 0x0f0e0d0c0b0a0908
+    let tail: u64 = (table_id as u64) | 0x0c00000000000000
+    d = d ^ key_id
     for r in 0..8 {
         if r == 2 { a = a ^ key_id; d = d ^ tail; }
         if r == 4 { a = a ^ tail; c = c ^ 255; }
-        a = a + b;
-        b = cache_rot(b, 13) ^ a;
-        a = cache_rot(a, 32);
-        c = c + d;
-        d = cache_rot(d, 16) ^ c;
-        a = a + d;
-        d = cache_rot(d, 21) ^ a;
-        c = c + b;
-        b = cache_rot(b, 17) ^ c;
-        c = cache_rot(c, 32);
+        a = a + b
+        b = cache_rot(b, 13) ^ a
+        a = cache_rot(a, 32)
+        c = c + d
+        d = cache_rot(d, 16) ^ c
+        a = a + d
+        d = cache_rot(d, 21) ^ a
+        c = c + b
+        b = cache_rot(b, 17) ^ c
+        c = cache_rot(c, 32)
     }
-    return a ^ b ^ c ^ d;
+    return a ^ b ^ c ^ d
 }
 
-fn cache_remove(i: usize) {
-    g_db.cache_valid[i] = 0;
-    g_db.cache_queue_kind[i] = 0;
-    g_cache_evictions = g_cache_evictions + 1;
+func cache_remove(i: usize) {
+    g_db.cache_valid[i] = 0
+    g_db.cache_queue_kind[i] = 0
+    g_cache_evictions = g_cache_evictions + 1
 }
 
-fn cache_expired(i: usize, now_ms: u64) -> bool {
-    return g_db.cache_expire_ms[i] != 0 && now_ms >= g_db.cache_expire_ms[i];
+func cache_expired(i: usize, now_ms: u64) -> bool {
+    return g_db.cache_expire_ms[i] != 0 && now_ms >= g_db.cache_expire_ms[i]
 }
 
-pub fn cache_evict_expired(now_ms: u64) -> u32 {
-    let mut n: u32 = 0;
+pub func cache_evict_expired(now_ms: u64) -> u32 {
+    var n: u32 = 0
     for i in 0..256 {
         if g_db.cache_valid[i] != 0 && cache_expired(i, now_ms) {
-            cache_remove(i);
-            n = n + 1;
+            cache_remove(i)
+            n = n + 1
         }
     }
-    return n;
+    return n
 }
 
-pub fn cache_invalidate_table(table_id: u32, new_commit_lsn: u64) {
+pub func cache_invalidate_table(table_id: u32, new_commit_lsn: u64) {
     if table_id >= 16 || new_commit_lsn <= g_db.g_cache_table_epoch[table_id] { return; }
-    g_db.g_cache_table_epoch[table_id] = new_commit_lsn;
-    g_cache_invalidations = g_cache_invalidations + 1;
+    g_db.g_cache_table_epoch[table_id] = new_commit_lsn
+    g_cache_invalidations = g_cache_invalidations + 1
 }
 
-fn cache_match(i: usize, h: u64, t: u32, key: u64) -> bool {
+func cache_match(i: usize, h: u64, t: u32, key: u64) -> bool {
     return g_db.cache_valid[i] != 0 && g_db.cache_key_hash[i] == h &&
-        g_db.cache_key_id[i] == key && g_db.cache_table_id[i] == t;
+        g_db.cache_key_id[i] == key && g_db.cache_table_id[i] == t
 }
 
 // One circular hand per shard. Probation entries get one turn.
 // Main entries spend one frequency credit per turn before demotion.
-fn cache_victim(shard: usize) -> usize {
+func cache_victim(shard: usize) -> usize {
     while true {
-        let pos: usize = g_db.cache_hand[shard];
-        g_db.cache_hand[shard] = (pos + 1) & 63;
-        let i: usize = shard * 64 + pos;
+        let pos: usize = g_db.cache_hand[shard]
+        g_db.cache_hand[shard] = (pos + 1) & 63
+        let i: usize = shard * 64 + pos
         if g_db.cache_queue_kind[i] == 1 { return i; }
         if g_db.cache_freq[i] == 0 { g_db.cache_queue_kind[i] = 1; }
         else { g_db.cache_freq[i] = g_db.cache_freq[i] - 1; }
     }
-    return shard * 64;
+    return shard * 64
 }
 
 @assert_fact(allocates == none)
-pub fn cache_put(table_id: u32, key_id: u64, val: u64, commit_lsn: u64, now_ms: u64, ttl_ms: u64) {
+pub func cache_put(table_id: u32, key_id: u64, val: u64, commit_lsn: u64, now_ms: u64, ttl_ms: u64) {
     if table_id >= 16 || commit_lsn < g_db.g_cache_table_epoch[table_id] { return; }
-    let h: u64 = cache_hash(table_id, key_id);
-    let shard: usize = (h & 3) as usize;
-    let base: usize = shard * 64;
-    let mut slot: usize = 256;
+    let h: u64 = cache_hash(table_id, key_id)
+    let shard: usize = (h & 3) as usize
+    let base: usize = shard * 64
+    var slot: usize = 256
     for j in 0..64 {
-        let i: usize = base + j;
+        let i: usize = base + j
         if cache_match(i, h, table_id, key_id) {
             if g_db.cache_commit_lsn[i] > commit_lsn { return; }
-            slot = i;
-            break;
+            slot = i
+            break
         }
         if slot == 256 {
             if g_db.cache_valid[i] == 0 || cache_expired(i, now_ms) ||
@@ -122,43 +122,43 @@ pub fn cache_put(table_id: u32, key_id: u64, val: u64, commit_lsn: u64, now_ms: 
     if slot == 256 { slot = cache_victim(shard); }
     if g_db.cache_valid[slot] != 0 && !cache_match(slot, h, table_id, key_id) { cache_remove(slot); }
     if g_db.cache_valid[slot] == 0 {
-        g_db.cache_freq[slot] = 0;
-        g_db.cache_queue_kind[slot] = 1;
+        g_db.cache_freq[slot] = 0
+        g_db.cache_queue_kind[slot] = 1
     }
-    let mut expiry: u64 = 0;
+    var expiry: u64 = 0
     if ttl_ms != 0 {
-        expiry = now_ms + ttl_ms;
+        expiry = now_ms + ttl_ms
         if expiry < now_ms { expiry = 0xffffffffffffffffu64; }
     }
-    g_db.cache_key_hash[slot] = h;
-    g_db.cache_key_id[slot] = key_id;
-    g_db.cache_table_id[slot] = table_id;
-    g_db.cache_val_u64[slot] = val;
-    g_db.cache_commit_lsn[slot] = commit_lsn;
-    g_db.cache_expire_ms[slot] = expiry;
-    g_db.cache_valid[slot] = 1;
+    g_db.cache_key_hash[slot] = h
+    g_db.cache_key_id[slot] = key_id
+    g_db.cache_table_id[slot] = table_id
+    g_db.cache_val_u64[slot] = val
+    g_db.cache_commit_lsn[slot] = commit_lsn
+    g_db.cache_expire_ms[slot] = expiry
+    g_db.cache_valid[slot] = 1
 }
 
 @assert_fact(allocates == none)
-pub fn cache_get_valid(table_id: u32, key_id: u64, min_epoch_lsn: u64, now_ms: u64) -> u64 {
-    g_cache_hit = false;
+pub func cache_get_valid(table_id: u32, key_id: u64, min_epoch_lsn: u64, now_ms: u64) -> u64 {
+    g_cache_hit = false
     if table_id < 16 {
-        let h: u64 = cache_hash(table_id, key_id);
-        let base: usize = ((h & 3) as usize) * 64;
+        let h: u64 = cache_hash(table_id, key_id)
+        let base: usize = ((h & 3) as usize) * 64
         for j in 0..64 {
-            let i: usize = base + j;
+            let i: usize = base + j
             if cache_match(i, h, table_id, key_id) {
                 if cache_expired(i, now_ms) { cache_remove(i); break; }
-                let lsn: u64 = g_db.cache_commit_lsn[i];
+                let lsn: u64 = g_db.cache_commit_lsn[i]
                 if lsn < min_epoch_lsn || lsn < g_db.g_cache_table_epoch[table_id] { break; }
                 if g_db.cache_freq[i] < 3 { g_db.cache_freq[i] = g_db.cache_freq[i] + 1; }
-                g_db.cache_queue_kind[i] = 2;
-                g_cache_hits = g_cache_hits + 1;
-                g_cache_hit = true;
-                return g_db.cache_val_u64[i];
+                g_db.cache_queue_kind[i] = 2
+                g_cache_hits = g_cache_hits + 1
+                g_cache_hit = true
+                return g_db.cache_val_u64[i]
             }
         }
     }
-    g_cache_misses = g_cache_misses + 1;
-    return 0;
+    g_cache_misses = g_cache_misses + 1
+    return 0
 }

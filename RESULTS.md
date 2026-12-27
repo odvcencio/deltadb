@@ -122,6 +122,21 @@ Measured with `GOWORK=off go test -v -run='^$' -bench=BenchmarkDeltaDB -benchmem
 
 *(Note: under `GOMAXPROCS=1` `benchtime=250ms`, single-client latencies were consistent (`RESP_GET` `204,100 ops/s`, `PG_TxBeginCommit` `100,148 ops/s`, `RESP_SET_Durable` `315.8 ops/s`), while the 16-client parallel durable benches yielded `322.5` / `316.1 ops/s` because a single `P` does not immediately fan out across concurrent `fsync` syscalls.)*
 
+## Wave 21-DB Swift/Go Kuda Migration (`kuda 0.7.0`, `emit/gopkg` + `mir_opt`)
+
+All `9` `src/*.kd` modules and `tests/deltadb_verify.kd` migrated cleanly to Wave 21 Swift/Go Kuda (`func`, unified `.`, `var`/`let` auto-zero-init, semicolon-free statements; `0` legacy `\bfn\b`, `::`, `let mut`, `= null`, or `as_bytes` hits) and rebuilt with Kuda `0.7.0` (`main @ e63426b`):
+
+- `kuda check .`: `pkg=kudadb target=c23 pkgs=2 funcs=191 diags=0 merkle=sha256:096babb2e (25.93 ms)`
+- `kuda lint --strict .`: `files=10 errors=0 warnings=0 passed=true`
+- `kuda lint --strict tests/deltadb_verify.kd`: `files=1 errors=0 warnings=0 passed=true`
+- `kuda verify --include-tests tests/deltadb_verify.kd`: `4 passed, 0 failed (11.88ms)`, `TxState` & `PgWireState` `all_verified=true`
+- `kuda test --sim --runs 1024 --seed 1 --faults crash,drop,reorder,latency,skew tests/deltadb_verify.kd`: `PASSED runs=1024 crashes=0 drops=0 reorders=0 dups=0 duration=59.364µs`
+- `kuda build --target=wasm32`: **`43,500 B` raw / `17,722 B` gzip (`0` imports, `14` pages, `22.93 ms`)**, `DELTADB_WASM_OK parity_hash=0x343ae976bc045e3`
+- `kuda build --target=gopkg -o internal/engine .`: `mir_opt=passes:2,folded:11`, **`31` Plan 9 `.s` AVX2 kernels (`3,368 B` `.text`)**, `473,153 B` total (`148.09 ms`; SipHash key XORs folded to immediates in `kudadb_mir_purego.go`; `VecScoreMipsFiltered` remains on the pure-Go Typed MIR path; restored `package engine` header after emission)
+- `GOWORK=off CGO_ENABLED=0 go vet ./...`: exit `0`
+- `GOWORK=off CGO_ENABLED=0 go build ./cmd/deltadbd`: **`5,766,068 B` (`5.50 MiB`)**, zero external Go deps
+- `GOWORK=off go test -race -count=1 -timeout 240s ./...`: **`27/27 PASS`** (`raft` `3.681s`, `server` `16.829s`, `wal` `3.011s`)
+
 ## Honest Limits & Notes
 
 - **All 3 targets verified live:** Native C23 (`ftlc -O3`), freestanding 0-import WASM32 (Node), and `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm` + `-race -tags purego` `mir-purego`). (Initial `emit/gopkg` codegen issues on void calls, `[N]T -> []T` coercion, `!T` `@fsm` results, and non-PIC switch jump tables were fixed in Kuda `emit/gopkg`.)

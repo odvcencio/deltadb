@@ -52,7 +52,7 @@ struct DbStorage {
     pub writes: [16]usize,
     pub batch: [2048]u8,
 }
-var g_db: DbStorage = null;
+var g_db: DbStorage
 
 @wire(size = 64, align = 8)
 pub struct PageHeader {
@@ -119,207 +119,207 @@ pub struct ManifestMeta {
 }
 
 cap DbTree at "/db/main" {
-    file "ctl": ctl Bytes;
-    file "query": rw Bytes;
-    file "tx": rw Bytes;
-    file "stats": ro Bytes;
+    file "ctl": ctl Bytes
+    file "query": rw Bytes
+    file "tx": rw Bytes
+    file "stats": ro Bytes
 }
 
 // Provider zero denotes the built-in, caller-supplied codebook.
-var g_wire_provider: u64 = 0;
-pub fn wire_manifest_bind(provider_hash: u64) { g_wire_provider = provider_hash; }
+var g_wire_provider: u64 = 0
+pub func wire_manifest_bind(provider_hash: u64) { g_wire_provider = provider_hash; }
 
-pub fn wire_manifest_validate(expected_schema: u16, expected_dim: u16, expected_provider: u64) -> i32 {
+pub func wire_manifest_validate(expected_schema: u16, expected_dim: u16, expected_provider: u64) -> i32 {
     if expected_schema != 1 { return -1; }
     if expected_dim != 32 { return -2; }
     if expected_provider != g_wire_provider { return -3; }
-    return 0;
+    return 0
 }
 
-pub fn wire_put_u16le(mut buf: []mut u8, off: usize, v: u16) {
+pub func wire_put_u16le(mut buf: []mut u8, off: usize, v: u16) {
     if buf.len < 2 || off > buf.len - 2 { return; }
     for i in 0..2 { buf[off+i] = (v >> ((i * 8) as u16)) as u8; }
 }
 
-pub fn wire_get_u16le(buf: []u8, off: usize) -> u16 { return wire_read16(buf, off); }
+pub func wire_get_u16le(buf: []u8, off: usize) -> u16 { return wire_read16(buf, off); }
 
-fn wire_read16(buf: []u8, off: usize) -> u16 {
+func wire_read16(buf: []u8, off: usize) -> u16 {
     if buf.len < 2 || off > buf.len - 2 { return 0; }
-    let mut v: u16 = 0;
+    var v: u16 = 0
     for i in 0..2 { v = v | ((buf[off+i] as u16) << ((i * 8) as u16)); }
-    return v;
+    return v
 }
 
-pub fn wire_put_u32le(mut buf: []mut u8, off: usize, v: u32) {
+pub func wire_put_u32le(mut buf: []mut u8, off: usize, v: u32) {
     if buf.len < 4 || off > buf.len - 4 { return; }
     for i in 0..4 { buf[off+i] = (v >> ((i * 8) as u32)) as u8; }
 }
 
-pub fn wire_get_u32le(buf: []u8, off: usize) -> u32 { return wire_read32(buf, off); }
+pub func wire_get_u32le(buf: []u8, off: usize) -> u32 { return wire_read32(buf, off); }
 
-fn wire_read32(buf: []u8, off: usize) -> u32 {
+func wire_read32(buf: []u8, off: usize) -> u32 {
     if buf.len < 4 || off > buf.len - 4 { return 0; }
-    let mut v: u32 = 0;
+    var v: u32 = 0
     for i in 0..4 { v = v | ((buf[off+i] as u32) << ((i * 8) as u32)); }
-    return v;
+    return v
 }
 
-pub fn wire_put_u64le(mut buf: []mut u8, off: usize, v: u64) {
+pub func wire_put_u64le(mut buf: []mut u8, off: usize, v: u64) {
     if buf.len < 8 || off > buf.len - 8 { return; }
     for i in 0..8 { buf[off+i] = (v >> ((i * 8) as u64)) as u8; }
 }
 
-pub fn wire_get_u64le(buf: []u8, off: usize) -> u64 {
+pub func wire_get_u64le(buf: []u8, off: usize) -> u64 {
     if buf.len < 8 || off > buf.len - 8 { return 0; }
-    let mut v: u64 = 0;
+    var v: u64 = 0
     for i in 0..8 { v = v | ((buf[off+i] as u64) << ((i * 8) as u64)); }
-    return v;
+    return v
 }
 
-pub fn wire_encode_page_hdr(mut buf: []mut u8, h: PageHeader) -> bool {
+pub func wire_encode_page_hdr(mut buf: []mut u8, h: PageHeader) -> bool {
     if buf.len < 64 { return false; }
-    wire_put_u32le(buf, 0, 0x3142444b);
-    wire_put_u16le(buf, 4, 1);
-    buf[6] = h.page_kind;
-    buf[7] = h.flags;
-    wire_put_u64le(buf, 8, h.page_id);
-    wire_put_u64le(buf, 16, h.page_lsn);
-    wire_put_u64le(buf, 24, h.generation);
-    wire_put_u64le(buf, 32, h.segment_id);
-    wire_put_u64le(buf, 40, h.right_sibling);
-    wire_put_u16le(buf, 48, h.lower);
-    wire_put_u16le(buf, 50, h.upper);
-    wire_put_u16le(buf, 52, h.slot_count);
-    wire_put_u16le(buf, 54, 0);
-    wire_put_u32le(buf, 56, h.payload_crc32c);
-    wire_put_u32le(buf, 60, wire_crc(buf[0..60]));
-    return true;
+    wire_put_u32le(buf, 0, 0x3142444b)
+    wire_put_u16le(buf, 4, 1)
+    buf[6] = h.page_kind
+    buf[7] = h.flags
+    wire_put_u64le(buf, 8, h.page_id)
+    wire_put_u64le(buf, 16, h.page_lsn)
+    wire_put_u64le(buf, 24, h.generation)
+    wire_put_u64le(buf, 32, h.segment_id)
+    wire_put_u64le(buf, 40, h.right_sibling)
+    wire_put_u16le(buf, 48, h.lower)
+    wire_put_u16le(buf, 50, h.upper)
+    wire_put_u16le(buf, 52, h.slot_count)
+    wire_put_u16le(buf, 54, 0)
+    wire_put_u32le(buf, 56, h.payload_crc32c)
+    wire_put_u32le(buf, 60, wire_crc(buf[0..60]))
+    return true
 }
 
-pub fn wire_verify_page_hdr(buf: []u8) -> bool {
+pub func wire_verify_page_hdr(buf: []u8) -> bool {
     return buf.len >= 64 && wire_read32(buf, 0) == 0x3142444b &&
-        wire_read16(buf, 4) == 1 && wire_read32(buf, 60) == wire_crc(buf[0..60]);
+        wire_read16(buf, 4) == 1 && wire_read32(buf, 60) == wire_crc(buf[0..60])
 }
 
 // Logical offsets start at zero. Reset releases the old span and advances
 // the ring head. Never overwrite live records when the ring is full.
-var g_wire_head: usize = 0;
-var g_wire_used: usize = 0;
-var g_wire_count: u32 = 0;
-var g_wire_lsn: u64 = 0;
+var g_wire_head: usize = 0
+var g_wire_used: usize = 0
+var g_wire_count: u32 = 0
+var g_wire_lsn: u64 = 0
 
-pub fn wire_wal_reset() {
-    g_wire_head = (g_wire_head + g_wire_used) & 262143;
-    g_wire_used = 0;
-    g_wire_count = 0;
-    g_wire_lsn = 0;
+pub func wire_wal_reset() {
+    g_wire_head = (g_wire_head + g_wire_used) & 262143
+    g_wire_used = 0
+    g_wire_count = 0
+    g_wire_lsn = 0
 }
 
 @assert_fact(allocates == none)
-pub fn wire_wal_append(kind: u8, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> u64 {
-    return wire_append(g_db.frame, kind, tx_id, page_id, epoch, hlc, actor_id, payload);
+pub func wire_wal_append(kind: u8, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> u64 {
+    return wire_append(g_db.frame, kind, tx_id, page_id, epoch, hlc, actor_id, payload)
 }
 
-fn wire_append(mut f: []mut u8, kind: u8, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> u64 {
+func wire_append(mut f: []mut u8, kind: u8, tx_id: u64, page_id: u64, epoch: u64, hlc: u64, actor_id: u64, payload: []u8) -> u64 {
     if payload.len > f.len - 80 || payload.len + 80 > 262144 - g_wire_used { return 0; }
-    let size: usize = 80 + payload.len;
-    let lsn: u64 = g_wire_lsn + 1;
-    wire_put_u16le(f, 0, 0x4357);
-    f[2] = 1;
-    f[3] = kind;
-    wire_put_u16le(f, 4, 0);
-    wire_put_u16le(f, 6, 80);
-    wire_put_u32le(f, 8, size as u32);
-    wire_put_u32le(f, 12, payload.len as u32);
-    wire_put_u64le(f, 16, lsn);
-    wire_put_u64le(f, 24, g_wire_lsn);
-    wire_put_u64le(f, 32, tx_id);
-    wire_put_u64le(f, 40, page_id);
-    wire_put_u64le(f, 48, epoch);
-    wire_put_u64le(f, 56, hlc);
-    wire_put_u64le(f, 64, actor_id);
-    wire_put_u32le(f, 72, wire_crc(payload));
-    wire_put_u32le(f, 76, wire_crc(f[0..76]));
+    let size: usize = 80 + payload.len
+    let lsn: u64 = g_wire_lsn + 1
+    wire_put_u16le(f, 0, 0x4357)
+    f[2] = 1
+    f[3] = kind
+    wire_put_u16le(f, 4, 0)
+    wire_put_u16le(f, 6, 80)
+    wire_put_u32le(f, 8, size as u32)
+    wire_put_u32le(f, 12, payload.len as u32)
+    wire_put_u64le(f, 16, lsn)
+    wire_put_u64le(f, 24, g_wire_lsn)
+    wire_put_u64le(f, 32, tx_id)
+    wire_put_u64le(f, 40, page_id)
+    wire_put_u64le(f, 48, epoch)
+    wire_put_u64le(f, 56, hlc)
+    wire_put_u64le(f, 64, actor_id)
+    wire_put_u32le(f, 72, wire_crc(payload))
+    wire_put_u32le(f, 76, wire_crc(f[0..76]))
     for j in 0..payload.len { f[80+j] = payload[j]; }
     for i in 0..size { g_db.wal[(g_wire_head + g_wire_used + i) & 262143] = f[i]; }
-    g_db.offsets[g_wire_count] = g_wire_used;
-    g_wire_used = g_wire_used + size;
-    g_wire_count = g_wire_count + 1;
-    g_wire_lsn = lsn;
-    return lsn;
+    g_db.offsets[g_wire_count] = g_wire_used
+    g_wire_used = g_wire_used + size
+    g_wire_count = g_wire_count + 1
+    g_wire_lsn = lsn
+    return lsn
 }
 
-pub fn wire_wal_corrupt_byte(off: usize) {
+pub func wire_wal_corrupt_byte(off: usize) {
     if off < g_wire_used {
-        let i: usize = (g_wire_head + off) & 262143;
-        g_db.wal[i] = g_db.wal[i] ^ 1;
+        let i: usize = (g_wire_head + off) & 262143
+        g_db.wal[i] = g_db.wal[i] ^ 1
     }
 }
 
-fn wire_load(mut f: []mut u8, off: usize) -> usize {
+func wire_load(mut f: []mut u8, off: usize) -> usize {
     if off > g_wire_used || g_wire_used - off < 80 { return 0; }
     for i in 0..80 { f[i] = g_db.wal[(g_wire_head + off + i) & 262143]; }
-    let size: usize = wire_get_u32le(f, 8) as usize;
+    let size: usize = wire_get_u32le(f, 8) as usize
     if size < 80 || size > f.len || size > g_wire_used - off { return 0; }
     if wire_get_u16le(f, 0) != 0x4357 || f[2] != 1 || wire_get_u16le(f, 6) != 80 { return 0; }
     if wire_get_u32le(f, 12) != (size - 80) as u32 || wire_get_u32le(f, 76) != wire_crc(f[0..76]) { return 0; }
     for j in 80..size { f[j] = g_db.wal[(g_wire_head + off + j) & 262143]; }
     if wire_get_u32le(f, 72) != wire_crc(f[80..size]) { return 0; }
-    return size;
+    return size
 }
 
 @assert_fact(allocates == none)
-pub fn wire_wal_recover() -> u32 {
-    let mut off: usize = 0;
-    g_wire_count = 0;
+pub func wire_wal_recover() -> u32 {
+    var off: usize = 0
+    g_wire_count = 0
     while off < g_wire_used {
-        let size: usize = wire_load(g_db.frame, off);
+        let size: usize = wire_load(g_db.frame, off)
         if size == 0 { break; }
-        let prev: u64 = g_wire_count as u64;
+        let prev: u64 = g_wire_count as u64
         if wire_get_u64le(g_db.frame, 24) != prev || wire_get_u64le(g_db.frame, 16) != prev + 1 { break; }
-        g_db.offsets[g_wire_count] = off;
-        g_wire_count = g_wire_count + 1;
-        off = off + size;
+        g_db.offsets[g_wire_count] = off
+        g_wire_count = g_wire_count + 1
+        off = off + size
     }
-    g_wire_used = off;
-    g_wire_lsn = g_wire_count as u64;
-    return g_wire_count;
+    g_wire_used = off
+    g_wire_lsn = g_wire_count as u64
+    return g_wire_count
 }
 
-fn wire_record(idx: u32) -> usize {
+func wire_record(idx: u32) -> usize {
     if idx >= g_wire_count { return 0; }
-    return wire_load(g_db.frame, g_db.offsets[idx]);
+    return wire_load(g_db.frame, g_db.offsets[idx])
 }
 
-pub fn wire_wal_record_lsn(idx: u32) -> u64 {
+pub func wire_wal_record_lsn(idx: u32) -> u64 {
     if wire_record(idx) == 0 { return 0; }
-    return wire_get_u64le(g_db.frame, 16);
+    return wire_get_u64le(g_db.frame, 16)
 }
 
-pub fn wire_wal_record_tx(idx: u32) -> u64 {
+pub func wire_wal_record_tx(idx: u32) -> u64 {
     if wire_record(idx) == 0 { return 0; }
-    return wire_get_u64le(g_db.frame, 32);
+    return wire_get_u64le(g_db.frame, 32)
 }
 
-pub fn wire_wal_record_kind(idx: u32) -> u8 {
+pub func wire_wal_record_kind(idx: u32) -> u8 {
     if wire_record(idx) == 0 { return 0; }
-    return g_db.frame[3];
+    return g_db.frame[3]
 }
 
-pub fn wire_wal_record_payload_u64(idx: u32) -> u64 {
+pub func wire_wal_record_payload_u64(idx: u32) -> u64 {
     if wire_record(idx) < 88 { return 0; }
-    return wire_get_u64le(g_db.frame, 80);
+    return wire_get_u64le(g_db.frame, 80)
 }
 
-// Reflected CRC-32C. Kuda 0.6's Go backend cannot link std::crypto.
-fn wire_crc(data: []u8) -> u32 {
-    let mut crc: u32 = 0xffffffff;
+// Reflected CRC-32C. Kuda 0.6's Go backend cannot link std.crypto.
+func wire_crc(data: []u8) -> u32 {
+    var crc: u32 = 0xffffffff
     for i in 0..data.len {
-        crc = crc ^ (data[i] as u32);
+        crc = crc ^ (data[i] as u32)
         for bit in 0..8 {
             if (crc & 1) == 1 { crc = (crc >> 1) ^ 0x82f63b78; }
             else { crc = crc >> 1; }
         }
     }
-    return crc ^ 0xffffffff;
+    return crc ^ 0xffffffff
 }

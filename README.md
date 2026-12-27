@@ -1,6 +1,6 @@
 # DeltaDB (`δDB`)
 
-A zero-GC caching and ACID-compliant hybrid database written in pure **Kuda (`δ&` v0.6.0)**, featuring:
+A zero-GC caching and ACID-compliant hybrid database written in pure **Kuda (`δ&` v0.7.0 Swift/Go syntax)**, featuring:
 
 - **`DeltaQL`** — typed, composable pipeline query dialect (`cache 30s | scan orders | where amount > 100 | group by region | top 10`)
 - **`DeltaSQL` (`δSQL`)** — forgiving multi-dialect SQL frontend accepting PostgreSQL, SQLite, and MySQL idioms with non-fatal `SQL_HINT_*` diagnostics and hard-fail safety guardrails

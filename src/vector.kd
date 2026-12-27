@@ -1,82 +1,82 @@
 pkg kudadb
 
-import std::turboquant
+import std.turboquant
 
-var g_vec_count: u32 = 0;
+var g_vec_count: u32 = 0
 
-pub fn vec_reset() {
+pub func vec_reset() {
     for i in 0..64 {
-        g_db.g_vec_used[i] = 0;
+        g_db.g_vec_used[i] = 0
     }
-    g_vec_count = 0;
+    g_vec_count = 0
 }
 
-pub fn vec_count() -> u32 {
-    return g_vec_count;
+pub func vec_count() -> u32 {
+    return g_vec_count
 }
 
 // Codes 8..15 represent nonnegative coordinates. Bit i holds sign i.
 @assert_fact(allocates == none)
-pub fn vec_put(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
+pub func vec_put(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
     if id >= 64 || codes.len != 32 || norm < 0.0f32 { return; }
-    let mut signs: u64 = 0;
+    var signs: u64 = 0
     for i in 0..32 {
         if codes[i] > 15 { return; }
         if codes[i] >= 8 { signs = signs | ((1 as u64) << i); }
     }
-    let off: usize = (id as usize) * 16;
-    if turboquant::pack_4bit(codes, vec_part(g_db.g_vec_codes, off)) != 16 { return; }
-    g_db.g_vec_sign[id] = signs;
-    g_db.g_vec_tags[id] = meta_tags;
-    g_db.g_vec_norm[id] = norm;
+    let off: usize = (id as usize) * 16
+    if turboquant.pack_4bit(codes, vec_part(g_db.g_vec_codes, off)) != 16 { return; }
+    g_db.g_vec_sign[id] = signs
+    g_db.g_vec_tags[id] = meta_tags
+    g_db.g_vec_norm[id] = norm
     if g_db.g_vec_used[id] == 0 {
-        g_vec_count = g_vec_count + 1;
-        g_db.g_vec_used[id] = 1;
+        g_vec_count = g_vec_count + 1
+        g_db.g_vec_used[id] = 1
     }
 }
 
 // LUT entries are inner products for unit vectors. Keep the best k in
 // descending order, breaking ties by id, even when outputs are short.
 @assert_fact(allocates == none)
-pub fn vec_score_mips_filtered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
-    let mut k: usize = out_ids.len;
+pub func vec_score_mips_filtered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
     if k == 0 || query_lut.len < 512 { return 0; }
-    let mut n: usize = 0;
+    var n: usize = 0
     for i in 0..64 {
         if g_db.g_vec_used[i] == 1 && (g_db.g_vec_tags[i] & required_mask) == required_mask {
-            let off: usize = i * 16;
-            let score: f32 = turboquant::adc_score_lut_4bit(vec_part(g_db.g_vec_codes, off), query_lut, 32) * g_db.g_vec_norm[i];
-            let mut j: usize = n;
+            let off: usize = i * 16
+            let score: f32 = turboquant.adc_score_lut_4bit(vec_part(g_db.g_vec_codes, off), query_lut, 32) * g_db.g_vec_norm[i]
+            var j: usize = n
             while j > 0 {
                 if out_scores[j-1] >= score { break; }
                 if j < k {
-                    out_scores[j] = out_scores[j-1];
-                    out_ids[j] = out_ids[j-1];
+                    out_scores[j] = out_scores[j-1]
+                    out_ids[j] = out_ids[j-1]
                 }
-                j = j - 1;
+                j = j - 1
             }
             if j < k {
-                out_ids[j] = i as u32;
-                out_scores[j] = score;
+                out_ids[j] = i as u32
+                out_scores[j] = score
                 if n < k { n = n + 1; }
             }
         }
     }
-    return n as u32;
+    return n as u32
 }
 
-pub fn vec_score_qjl_sign(id: u32, query_sign: u64) -> i64 {
+pub func vec_score_qjl_sign(id: u32, query_sign: u64) -> i64 {
     if id >= 64 || g_db.g_vec_used[id] == 0 { return 0; }
-    let q: [1]u64 = [query_sign & 0xffffffff];
-    let i: usize = id as usize;
-    return turboquant::qjl_sign_dot_u64(vec_word(g_db.g_vec_sign, i), q) - 32;
+    let q: [1]u64 = [query_sign & 0xffffffff]
+    let i: usize = id as usize
+    return turboquant.qjl_sign_dot_u64(vec_word(g_db.g_vec_sign, i), q) - 32
 }
 
-fn vec_part(mut buf: []mut u8, off: usize) -> []mut u8 {
-    return buf[off..off+16] as []mut u8;
+func vec_part(mut buf: []mut u8, off: usize) -> []mut u8 {
+    return buf[off..off+16] as []mut u8
 }
 
-fn vec_word(buf: []u64, i: usize) -> []u64 {
-    return buf[i..i+1];
+func vec_word(buf: []u64, i: usize) -> []u64 {
+    return buf[i..i+1]
 }

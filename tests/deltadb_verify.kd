@@ -78,59 +78,59 @@ pub struct RpcFrame {
 
 verify "deltadb_wal_durable_commit_and_power_cut" {
     rfork(1) {
-        let fs_srv = memfs::faulty();
-        let clk_srv = simclock::virtual(1s);
-        mount(fs_srv, "/fs/db");
-        mount(clk_srv, "/clock");
+        let fs_srv = memfs.faulty()
+        let clk_srv = simclock.virtual(1s)
+        mount(fs_srv, "/fs/db")
+        mount(clk_srv, "/clock")
 
-        clk_srv.advance(25ms);
-        let fd = plan9::open("/fs/db/active.wal", 4)?;
-        plan9::write_all(fd, b"KDB1_WAL_FRAME_1")?;
-        plan9::ctl(fd, 0);
-        plan9::clunk(fd);
+        clk_srv.advance(25ms)
+        let fd = plan9.open("/fs/db/active.wal", 4)?
+        plan9.write_all(fd, b"KDB1_WAL_FRAME_1")?
+        plan9.ctl(fd, 0)
+        plan9.clunk(fd)
 
-        let dir_ctl = plan9::open("/fs/db/ctl", 5)?;
-        plan9::ctl(dir_ctl, 1);
-        plan9::clunk(dir_ctl);
+        let dir_ctl = plan9.open("/fs/db/ctl", 5)?
+        plan9.ctl(dir_ctl, 1)
+        plan9.clunk(dir_ctl)
 
-        fs_srv.simulate_power_cut();
-        let survived = plan9::read_file("/fs/db/active.wal")?;
-        verify::invariant(survived.len == 16, "durable fsynced WAL frame must survive power cut");
+        fs_srv.simulate_power_cut()
+        let survived = plan9.read_file("/fs/db/active.wal")?
+        verify.invariant(survived.len == 16, "durable fsynced WAL frame must survive power cut")
     }
 }
 
 verify "deltadb_four_stage_lsn_monotonicity"(append_d: u8, flush_d: u8, repl_d: u8, pub_d: u8) {
-    let append_lsn: u64 = (append_d as u64) + 1;
-    let mut durable_lsn: u64 = flush_d as u64;
+    let append_lsn: u64 = (append_d as u64) + 1
+    var durable_lsn: u64 = flush_d as u64
     if durable_lsn > append_lsn { durable_lsn = append_lsn; }
-    let mut replicated_lsn: u64 = repl_d as u64;
+    var replicated_lsn: u64 = repl_d as u64
     if replicated_lsn > durable_lsn { replicated_lsn = durable_lsn; }
-    let mut published_lsn: u64 = pub_d as u64;
+    var published_lsn: u64 = pub_d as u64
     if published_lsn > replicated_lsn { published_lsn = replicated_lsn; }
-    verify::invariant(published_lsn <= replicated_lsn, "published <= replicated");
-    verify::invariant(replicated_lsn <= durable_lsn, "replicated <= durable");
-    verify::invariant(durable_lsn <= append_lsn, "durable <= append");
+    verify.invariant(published_lsn <= replicated_lsn, "published <= replicated")
+    verify.invariant(replicated_lsn <= durable_lsn, "replicated <= durable")
+    verify.invariant(durable_lsn <= append_lsn, "durable <= append")
 }
 
 verify "deltadb_tx_and_pgwire_fsm_invariants" {
-    let t0: TxState = TxState_initial();
-    verify::invariant(!TxState_can_transition(t0, TxState::Committed), "Tx must not skip Prepared");
-    let t1: TxState = TxState_transition(t0, TxState::Prepared)?;
-    let t2: TxState = TxState_transition(t1, TxState::Committed)?;
-    verify::invariant(TxState_is_terminal(t2), "Committed is terminal");
+    let t0: TxState = TxState_initial()
+    verify.invariant(!TxState_can_transition(t0, TxState.Committed), "Tx must not skip Prepared")
+    let t1: TxState = TxState_transition(t0, TxState.Prepared)?
+    let t2: TxState = TxState_transition(t1, TxState.Committed)?
+    verify.invariant(TxState_is_terminal(t2), "Committed is terminal")
 
-    let p0: PgWireState = PgWireState_initial();
-    verify::invariant(!PgWireState_can_transition(p0, PgWireState::Executing), "PGWire must pass Startup");
-    let p1: PgWireState = PgWireState_transition(p0, PgWireState::Ready)?;
-    let p2: PgWireState = PgWireState_transition(p1, PgWireState::Parsed)?;
-    let p3: PgWireState = PgWireState_transition(p2, PgWireState::Bound)?;
-    let p4: PgWireState = PgWireState_transition(p3, PgWireState::Executing)?;
-    let p5: PgWireState = PgWireState_transition(p4, PgWireState::Ready)?;
-    verify::invariant(!PgWireState_is_terminal(p5), "Ready is non-terminal");
+    let p0: PgWireState = PgWireState_initial()
+    verify.invariant(!PgWireState_can_transition(p0, PgWireState.Executing), "PGWire must pass Startup")
+    let p1: PgWireState = PgWireState_transition(p0, PgWireState.Ready)?
+    let p2: PgWireState = PgWireState_transition(p1, PgWireState.Parsed)?
+    let p3: PgWireState = PgWireState_transition(p2, PgWireState.Bound)?
+    let p4: PgWireState = PgWireState_transition(p3, PgWireState.Executing)?
+    let p5: PgWireState = PgWireState_transition(p4, PgWireState.Ready)?
+    verify.invariant(!PgWireState_is_terminal(p5), "Ready is non-terminal")
 }
 
 test "deltadb_wire_sizes" {
-    verify::invariant(@sizeof(PageHeader) == 64, "PageHeader == 64 B");
-    verify::invariant(@sizeof(WalHeader) == 80, "WalHeader == 80 B");
-    verify::invariant(@sizeof(RpcFrame) == 32, "RpcFrame == 32 B");
+    verify.invariant(@sizeof(PageHeader) == 64, "PageHeader == 64 B")
+    verify.invariant(@sizeof(WalHeader) == 80, "WalHeader == 80 B")
+    verify.invariant(@sizeof(RpcFrame) == 32, "RpcFrame == 32 B")
 }

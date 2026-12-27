@@ -467,10 +467,10 @@ func lcHelper_cache_hash(table_id uint32, key_id uint64) uint64 {
 	_ = loc_6_tail_6
 	var loc_7_r_7 uintptr
 	_ = loc_7_r_7
-	loc_2_a_2 = (uint64(0x736f6d6570736575) ^ uint64(0x706050403020100))
-	loc_3_b_3 = (uint64(0x646f72616e646f6d) ^ uint64(0xf0e0d0c0b0a0908))
-	loc_4_c_4 = (uint64(0x6c7967656e657261) ^ uint64(0x706050403020100))
-	loc_5_d_5 = (uint64(0x7465646279746573) ^ uint64(0xf0e0d0c0b0a0908))
+	loc_2_a_2 = uint64(0x7469686173716475)
+	loc_3_b_3 = uint64(0x6b617f6d656e6665)
+	loc_4_c_4 = uint64(0x6b7f62616d677361)
+	loc_5_d_5 = uint64(0x7b6b696e727e6c7b)
 	loc_6_tail_6 = (uint64(table_id) | uint64(0xc00000000000000))
 	loc_5_d_5 = (loc_5_d_5 ^ key_id)
 	for loc_7_r_7 = uintptr(0x0); loc_7_r_7 < uintptr(0x8); loc_7_r_7++ {
@@ -524,10 +524,10 @@ func PureGoCacheEvictExpired(now_ms uint64) uint32 {
 
 // PureGoCacheInvalidateTable is the zero-alloc pure-Go Typed MIR implementation of cache_invalidate_table.
 func PureGoCacheInvalidateTable(table_id uint32, new_commit_lsn uint64) {
-	if (table_id >= uint32(0x10)) || (new_commit_lsn <= ((lcGlob_35_g_db).GCacheTableEpoch)[table_id]) {
+	if (table_id >= uint32(0x10)) || (new_commit_lsn <= ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr(table_id)]) {
 		return
 	}
-	(lcGlob_35_g_db).GCacheTableEpoch[table_id] = new_commit_lsn
+	(lcGlob_35_g_db).GCacheTableEpoch[uintptr(table_id)] = new_commit_lsn
 	lcGlob_3_g_cache_invalidations = (lcGlob_3_g_cache_invalidations + uint64(0x1))
 }
 
@@ -572,7 +572,7 @@ func PureGoCachePut(table_id uint32, key_id uint64, val uint64, commit_lsn uint6
 	_ = loc_11_i_11
 	var loc_12_expiry_12 uint64
 	_ = loc_12_expiry_12
-	if (table_id >= uint32(0x10)) || (commit_lsn < ((lcGlob_35_g_db).GCacheTableEpoch)[table_id]) {
+	if (table_id >= uint32(0x10)) || (commit_lsn < ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr(table_id)]) {
 		return
 	}
 	loc_6_h_6 = lcHelper_cache_hash(table_id, key_id)
@@ -589,7 +589,7 @@ func PureGoCachePut(table_id uint32, key_id uint64, val uint64, commit_lsn uint6
 			break
 		}
 		if loc_9_slot_9 == uintptr(0x100) {
-			if ((((lcGlob_35_g_db).CacheValid)[loc_11_i_11] == byte(0x0)) || lcHelper_cache_expired(loc_11_i_11, now_ms)) || (((lcGlob_35_g_db).CacheCommitLsn)[loc_11_i_11] < ((lcGlob_35_g_db).GCacheTableEpoch)[((lcGlob_35_g_db).CacheTableID)[loc_11_i_11]]) {
+			if ((((lcGlob_35_g_db).CacheValid)[loc_11_i_11] == byte(0x0)) || lcHelper_cache_expired(loc_11_i_11, now_ms)) || (((lcGlob_35_g_db).CacheCommitLsn)[loc_11_i_11] < ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr(((lcGlob_35_g_db).CacheTableID)[loc_11_i_11])]) {
 				loc_9_slot_9 = loc_11_i_11
 			}
 		}
@@ -644,7 +644,7 @@ func PureGoCacheGetValid(table_id uint32, key_id uint64, min_epoch_lsn uint64, n
 					break
 				}
 				loc_8_lsn_8 = ((lcGlob_35_g_db).CacheCommitLsn)[loc_7_i_7]
-				if (loc_8_lsn_8 < min_epoch_lsn) || (loc_8_lsn_8 < ((lcGlob_35_g_db).GCacheTableEpoch)[table_id]) {
+				if (loc_8_lsn_8 < min_epoch_lsn) || (loc_8_lsn_8 < ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr(table_id)]) {
 					break
 				}
 				if ((lcGlob_35_g_db).CacheFreq)[loc_7_i_7] < byte(0x3) {
@@ -1014,7 +1014,7 @@ func lcHelper_dql_add_join(t uint32, q *QirQuery) bool {
 	if (t == uint32(0x0)) || ((q).JoinCount >= uint32(0x5)) {
 		return false
 	}
-	(q).JoinTables[(q).JoinCount] = t
+	(q).JoinTables[uintptr((q).JoinCount)] = t
 	(q).JoinCount = ((q).JoinCount + uint32(0x1))
 	return true
 }
@@ -1239,7 +1239,7 @@ func lcHelper_dsql_joins(s []byte, q *QirQuery) bool {
 	_ = loc_3_alias_3
 	var loc_4_duplicate_4 bool
 	_ = loc_4_duplicate_4
-	var loc_5_i_5 uintptr
+	var loc_5_i_5 uint32
 	_ = loc_5_i_5
 	var loc_6_left_6 byte
 	_ = loc_6_left_6
@@ -1257,8 +1257,8 @@ func lcHelper_dsql_joins(s []byte, q *QirQuery) bool {
 		loc_2_t_2 = lcHelper_dql_table(s)
 		loc_3_alias_3 = lcHelper_dsql_alias(s)
 		loc_4_duplicate_4 = ((q).TableID == loc_2_t_2)
-		for loc_5_i_5 = uintptr(0x0); loc_5_i_5 < uintptr((q).JoinCount); loc_5_i_5++ {
-			if loc_2_t_2 == ((q).JoinTables)[loc_5_i_5] {
+		for loc_5_i_5 = uint32(0x0); loc_5_i_5 < (q).JoinCount; loc_5_i_5++ {
+			if loc_2_t_2 == ((q).JoinTables)[uintptr(loc_5_i_5)] {
 				loc_4_duplicate_4 = true
 			}
 		}
@@ -1291,7 +1291,7 @@ func lcHelper_dsql_joins(s []byte, q *QirQuery) bool {
 			loc_9_natural_9 = byte(0x4)
 		}
 		if loc_8_key_8 != loc_9_natural_9 {
-			(q).JoinKeys[((q).JoinCount - uint32(0x1))] = loc_8_key_8
+			(q).JoinKeys[uintptr(((q).JoinCount - uint32(0x1)))] = loc_8_key_8
 		}
 	}
 	return true
@@ -1580,17 +1580,14 @@ func lcHelper_mvcc_finish(h *TxHandle) ResI32 {
 func PureGoMvccDemoLinearFsm() int32 {
 	var loc_0_h_0 TxHandle
 	_ = loc_0_h_0
-	var loc_1___drop_ret_1 int32
-	_ = loc_1___drop_ret_1
 	loc_0_h_0 = TxHandle{ID: uint64(0x1), State: PureGoTxStateInitial(), ReadHlc: uint64(0x0), ReadLsn: uint64(0x0), Active: byte(0x1)}
 	_ = lcHelper_mvcc_finish((&loc_0_h_0))
 	if ((loc_0_h_0).State == TxState(2)) && ((loc_0_h_0).Active == byte(0x1)) {
 		lcHelper_txHandle__drop((&loc_0_h_0))
 		return int32(0)
 	}
-	loc_1___drop_ret_1 = (-int32(1))
 	lcHelper_txHandle__drop((&loc_0_h_0))
-	return loc_1___drop_ret_1
+	return int32(-1)
 }
 
 // PureGoMvccCommits is the zero-alloc pure-Go Typed MIR implementation of mvcc_commits.
@@ -1657,8 +1654,8 @@ func lcHelper_mvcc_publish(t uint32, k uint32, v uint64, deleted byte, ts uint64
 	(lcGlob_35_g_db).Hlc[loc_7_i_7] = ts
 	(lcGlob_35_g_db).Lsn[loc_7_i_7] = seq
 	(lcGlob_35_g_db).TxID[loc_7_i_7] = tx
-	(lcGlob_35_g_db).PrevVer[loc_7_i_7] = ((lcGlob_35_g_db).Head)[k]
-	(lcGlob_35_g_db).Head[k] = ((uint64(((lcGlob_35_g_db).Generation)[loc_7_i_7]) << uint(uint64(0x20))) | (uint64(loc_7_i_7) + uint64(0x1)))
+	(lcGlob_35_g_db).PrevVer[loc_7_i_7] = ((lcGlob_35_g_db).Head)[uintptr(k)]
+	(lcGlob_35_g_db).Head[uintptr(k)] = ((uint64(((lcGlob_35_g_db).Generation)[loc_7_i_7]) << uint(uint64(0x20))) | (uint64(loc_7_i_7) + uint64(0x1)))
 	lcGlob_11_g_mvcc_versions = (loc_7_i_7 + uintptr(0x1))
 	PureGoCacheInvalidateTable(t, seq)
 }
@@ -1668,7 +1665,7 @@ func lcHelper_mvcc_lookup(t uint32, k uint32, ts uint64) uintptr {
 	_ = loc_3_link_3
 	var loc_4_i_4 uintptr
 	_ = loc_4_i_4
-	loc_3_link_3 = ((lcGlob_35_g_db).Head)[k]
+	loc_3_link_3 = ((lcGlob_35_g_db).Head)[uintptr(k)]
 	for loc_3_link_3 != uint64(0x0) {
 		loc_4_i_4 = uintptr(((loc_3_link_3 & uint64(0xffffffff)) - uint64(0x1)))
 		if (loc_4_i_4 >= lcGlob_11_g_mvcc_versions) || (((lcGlob_35_g_db).Generation)[loc_4_i_4] != uint32((loc_3_link_3 >> uint(uint64(0x20))))) {
@@ -1735,7 +1732,7 @@ func PureGoMvccTxBegin(now_ms uint64) int32 {
 			return int32(loc_1_s_1)
 		}
 	}
-	return (-int32(1))
+	return int32(-1)
 }
 
 func lcHelper_mvcc_cancel(s uintptr) {
@@ -1782,7 +1779,7 @@ func PureGoMvccTxGet(slot int32, table_id uint32, key_id uint64) uint64 {
 		return uint64(0x0)
 	}
 	loc_3_s_3 = uintptr(slot)
-	loc_4_key_4 = ((table_id * uint32(0x400)) + uint32(key_id))
+	loc_4_key_4 = ((table_id << uint(uint32(0xa))) + uint32(key_id))
 	loc_5_i_5 = lcHelper_mvcc_pending(loc_3_s_3, loc_4_key_4)
 	if loc_5_i_5 != uintptr(0x800) {
 		if ((lcGlob_35_g_db).WriteKeys)[loc_5_i_5] >= uint32(0x4000) {
@@ -1808,15 +1805,15 @@ func lcHelper_mvcc_stage(slot int32, t uint32, k uint64, val uint64, flag uint32
 	var loc_8_i_8 uintptr
 	_ = loc_8_i_8
 	if ((!lcHelper_mvcc_open(slot)) || (t >= uint32(0x10))) || (k >= uint64(0x400)) {
-		return (-int32(1))
+		return int32(-1)
 	}
 	loc_6_s_6 = uintptr(slot)
-	loc_7_key_7 = ((t * uint32(0x400)) + uint32(k))
+	loc_7_key_7 = ((t << uint(uint32(0xa))) + uint32(k))
 	loc_8_i_8 = lcHelper_mvcc_pending(loc_6_s_6, loc_7_key_7)
 	if loc_8_i_8 == uintptr(0x800) {
 		if ((lcGlob_35_g_db).Writes)[loc_6_s_6] == uintptr(0x80) {
 			lcHelper_mvcc_cancel(loc_6_s_6)
-			return (-int32(1))
+			return int32(-1)
 		}
 		loc_8_i_8 = ((loc_6_s_6 * uintptr(0x80)) + ((lcGlob_35_g_db).Writes)[loc_6_s_6])
 		(lcGlob_35_g_db).Writes[loc_6_s_6] = (((lcGlob_35_g_db).Writes)[loc_6_s_6] + uintptr(0x1))
@@ -1886,7 +1883,7 @@ func lcHelper_mvcc_conflicts(s uintptr, publish bool) {
 	if !publish {
 		for loc_2_j_2 = uintptr(0x0); loc_2_j_2 < ((lcGlob_35_g_db).Writes)[s]; loc_2_j_2++ {
 			loc_3_key_3 = (((lcGlob_35_g_db).WriteKeys)[((s*uintptr(0x80))+loc_2_j_2)] & uint32(0x3fff))
-			if uint64(((lcGlob_35_g_db).LastReader)[loc_3_key_3]) > ((lcGlob_35_g_db).ReadLsn)[s] {
+			if uint64(((lcGlob_35_g_db).LastReader)[uintptr(loc_3_key_3)]) > ((lcGlob_35_g_db).ReadLsn)[s] {
 				(lcGlob_35_g_db).InConflict[s] = byte(0x1)
 			}
 		}
@@ -2034,13 +2031,13 @@ func lcHelper_mvcc_replay(f []byte, size uintptr) bool {
 func PureGoMvccRecoverFromWal() uint32 {
 	var loc_0_count_0 uint32
 	_ = loc_0_count_0
-	var loc_1_i_1 uintptr
+	var loc_1_i_1 uint32
 	_ = loc_1_i_1
 	var loc_2_size_2 uintptr
 	_ = loc_2_size_2
 	PureGoMvccReset()
 	loc_0_count_0 = PureGoWireWalRecover()
-	for loc_1_i_1 = uintptr(0x0); loc_1_i_1 < uintptr(loc_0_count_0); loc_1_i_1++ {
+	for loc_1_i_1 = uint32(0x0); loc_1_i_1 < loc_0_count_0; loc_1_i_1++ {
 		loc_2_size_2 = lcHelper_wire_record(uint32(loc_1_i_1))
 		if (loc_2_size_2 == uintptr(0x0)) || (!lcHelper_mvcc_replay(((lcGlob_35_g_db).Frame)[:], loc_2_size_2)) {
 			break
@@ -2078,14 +2075,14 @@ func PureGoPgwStep(state PgWireState, msg_kind byte) int32 {
 					loc_2_next_2 = PgWireState(4)
 				} else {
 					if (msg_kind != byte(0x58)) && (msg_kind != byte(0x43)) {
-						return (-int32(1))
+						return int32(-1)
 					}
 				}
 			}
 		}
 	}
 	if !PureGoPgWireStateCanTransition(state, loc_2_next_2) {
-		return (-int32(1))
+		return int32(-1)
 	}
 	_ = lcHelper_pgw_checked(state, loc_2_next_2)
 	return int32(loc_2_next_2)
@@ -2399,7 +2396,7 @@ func PureGoQirOutID(i uint32) uint64 {
 	if i >= lcGlob_22_g_qir_count {
 		return uint64(0x0)
 	}
-	return ((lcGlob_18_g_qir).GQirOutIds)[i]
+	return ((lcGlob_18_g_qir).GQirOutIds)[uintptr(i)]
 }
 
 // PureGoQirOutVal is the zero-alloc pure-Go Typed MIR implementation of qir_out_val.
@@ -2407,18 +2404,18 @@ func PureGoQirOutVal(i uint32) int64 {
 	if i >= lcGlob_22_g_qir_count {
 		return int64(0)
 	}
-	return ((lcGlob_18_g_qir).GQirOutVals)[i]
+	return ((lcGlob_18_g_qir).GQirOutVals)[uintptr(i)]
 }
 
 // PureGoQirOutSum is the zero-alloc pure-Go Typed MIR implementation of qir_out_sum.
 func PureGoQirOutSum() int64 {
 	var loc_0_total_0 int64
 	_ = loc_0_total_0
-	var loc_1_i_1 uintptr
+	var loc_1_i_1 uint32
 	_ = loc_1_i_1
 	loc_0_total_0 = int64(0)
-	for loc_1_i_1 = uintptr(0x0); loc_1_i_1 < uintptr(lcGlob_22_g_qir_count); loc_1_i_1++ {
-		loc_0_total_0 = (loc_0_total_0 + ((lcGlob_18_g_qir).GQirOutVals)[loc_1_i_1])
+	for loc_1_i_1 = uint32(0x0); loc_1_i_1 < lcGlob_22_g_qir_count; loc_1_i_1++ {
+		loc_0_total_0 = (loc_0_total_0 + ((lcGlob_18_g_qir).GQirOutVals)[uintptr(loc_1_i_1)])
 	}
 	return loc_0_total_0
 }
@@ -2428,7 +2425,7 @@ func PureGoQirGroupCount(region uint32) uint32 {
 	if region > uint32(0x4) {
 		return uint32(0x0)
 	}
-	return ((lcGlob_18_g_qir).Counts)[region]
+	return ((lcGlob_18_g_qir).Counts)[uintptr(region)]
 }
 
 // PureGoQirPlanOp is the zero-alloc pure-Go Typed MIR implementation of qir_plan_op.
@@ -2436,7 +2433,7 @@ func PureGoQirPlanOp(i uint32) uint32 {
 	if i >= lcGlob_20_g_qir_ops {
 		return uint32(0x0)
 	}
-	return (((lcGlob_18_g_qir).Plan).GQirPlanOps)[i]
+	return (((lcGlob_18_g_qir).Plan).GQirPlanOps)[uintptr(i)]
 }
 
 // PureGoQirPlanOpCount is the zero-alloc pure-Go Typed MIR implementation of qir_plan_op_count.
@@ -2455,9 +2452,9 @@ func PureGoQirLastCacheHit() bool {
 }
 
 func lcHelper_qir_push(op QirOp, table_id uint32, cost uint64) {
-	((lcGlob_18_g_qir).Plan).GQirPlanOps[lcGlob_20_g_qir_ops] = uint32(op)
-	((lcGlob_18_g_qir).Plan).Tables[lcGlob_20_g_qir_ops] = table_id
-	((lcGlob_18_g_qir).Plan).Costs[lcGlob_20_g_qir_ops] = cost
+	((lcGlob_18_g_qir).Plan).GQirPlanOps[uintptr(lcGlob_20_g_qir_ops)] = uint32(op)
+	((lcGlob_18_g_qir).Plan).Tables[uintptr(lcGlob_20_g_qir_ops)] = table_id
+	((lcGlob_18_g_qir).Plan).Costs[uintptr(lcGlob_20_g_qir_ops)] = cost
 	lcGlob_21_g_qir_cost = (lcGlob_21_g_qir_cost + cost)
 	lcGlob_20_g_qir_ops = (lcGlob_20_g_qir_ops + uint32(0x1))
 }
@@ -2466,7 +2463,7 @@ func lcHelper_qir_scan(t uint32, rows uint64, covered bool) {
 	if covered {
 		lcHelper_qir_push(QirOp(2), t, rows)
 	} else {
-		lcHelper_qir_push(QirOp(1), t, (rows * uint64(0x2)))
+		lcHelper_qir_push(QirOp(1), t, (rows << uint(uint64(0x1))))
 	}
 }
 
@@ -2476,7 +2473,7 @@ func lcHelper_qir_join(t uint32, outer uint64, inner uint64, sorted bool) uint32
 	var loc_5_cost_5 uint64
 	_ = loc_5_cost_5
 	loc_4_op_4 = QirOp(4)
-	loc_5_cost_5 = (outer + (inner * uint64(0x2)))
+	loc_5_cost_5 = (outer + (inner << uint(uint64(0x1))))
 	if sorted && ((outer + inner) <= loc_5_cost_5) {
 		loc_4_op_4 = QirOp(5)
 		loc_5_cost_5 = (outer + inner)
@@ -2495,7 +2492,7 @@ func PureGoQirPlanJoins(n_tables uint32, sorted_mask uint32, covering_mask uint3
 	_ = loc_5_code_5
 	var loc_6_ordered_6 bool
 	_ = loc_6_ordered_6
-	var loc_7_i_7 uintptr
+	var loc_7_i_7 uint32
 	_ = loc_7_i_7
 	var loc_8_bit_8 uint32
 	_ = loc_8_bit_8
@@ -2507,7 +2504,7 @@ func PureGoQirPlanJoins(n_tables uint32, sorted_mask uint32, covering_mask uint3
 	lcHelper_qir_scan(uint32(0x1), max_rows, ((covering_mask & uint32(0x1)) != uint32(0x0)))
 	loc_5_code_5 = PureGoQirPlanOp(uint32(0x0))
 	loc_6_ordered_6 = ((sorted_mask & uint32(0x1)) != uint32(0x0))
-	for loc_7_i_7 = uintptr(0x1); loc_7_i_7 < uintptr(n_tables); loc_7_i_7++ {
+	for loc_7_i_7 = uint32(0x1); loc_7_i_7 < n_tables; loc_7_i_7++ {
 		loc_8_bit_8 = (uint32(0x1) << uint(uint32(loc_7_i_7)))
 		lcHelper_qir_scan((uint32(loc_7_i_7) + uint32(0x1)), min_rows, ((covering_mask & loc_8_bit_8) != uint32(0x0)))
 		loc_6_ordered_6 = (loc_6_ordered_6 && ((sorted_mask & loc_8_bit_8) != uint32(0x0)))
@@ -2612,7 +2609,7 @@ func PureGoQirSeedDemo() {
 				loc_5_v_5 = uint64((loc_4_i_4 * uintptr(0x5)))
 			}
 			if loc_1_t_1 == uintptr(0x6) {
-				loc_5_v_5 = uint64((int64(100) - int64(loc_4_i_4)))
+				loc_5_v_5 = uint64((uintptr(0x64) - loc_4_i_4))
 			}
 			_ = PureGoMvccTxPut(loc_3_tx_3, uint32(loc_1_t_1), uint64(loc_4_i_4), loc_5_v_5, uint64(0x0))
 			loc_6_b_6 = ((loc_1_t_1 * uintptr(0x4)) + lcHelper_qir_bucket(loc_5_v_5))
@@ -2653,9 +2650,9 @@ func PureGoQirStats(t uint32, threshold uint64, out *TableStats) bool {
 	if (t == uint32(0x0)) || (t > uint32(0x6)) {
 		return false
 	}
-	(out).Rows = ((lcGlob_18_g_qir).Rows)[t]
-	(out).Sorted = (((lcGlob_18_g_qir).Sorted)[t] != byte(0x0))
-	(out).Covering = (((lcGlob_18_g_qir).Covering)[t] != byte(0x0))
+	(out).Rows = ((lcGlob_18_g_qir).Rows)[uintptr(t)]
+	(out).Sorted = (((lcGlob_18_g_qir).Sorted)[uintptr(t)] != byte(0x0))
+	(out).Covering = (((lcGlob_18_g_qir).Covering)[uintptr(t)] != byte(0x0))
 	loc_3_estimate_3 = uint64(0x0)
 	for loc_4_i_4 = uintptr(0x0); loc_4_i_4 < uintptr(0x4); loc_4_i_4++ {
 		loc_5_n_5 = ((lcGlob_18_g_qir).Histogram)[((uintptr(t) * uintptr(0x4)) + loc_4_i_4)]
@@ -2675,8 +2672,8 @@ func PureGoQirStats(t uint32, threshold uint64, out *TableStats) bool {
 }
 
 func lcHelper_qir_emit(k uint64, v int64) {
-	(lcGlob_18_g_qir).GQirOutIds[lcGlob_22_g_qir_count] = k
-	(lcGlob_18_g_qir).GQirOutVals[lcGlob_22_g_qir_count] = v
+	(lcGlob_18_g_qir).GQirOutIds[uintptr(lcGlob_22_g_qir_count)] = k
+	(lcGlob_18_g_qir).GQirOutVals[uintptr(lcGlob_22_g_qir_count)] = v
 	lcGlob_22_g_qir_count = (lcGlob_22_g_qir_count + uint32(0x1))
 }
 
@@ -2704,7 +2701,7 @@ func lcHelper_qir_write(q *QirQuery, now uint64) int64 {
 	loc_2_t_2 = (q).TableID
 	loc_3_k_3 = (q).UpsertKey
 	if (loc_3_k_3 >= uint64(0x400)) || ((q).AsOfHlc != uint64(0x0)) {
-		return (-int64(1))
+		return int64(-1)
 	}
 	loc_4_deleting_4 = ((q).WriteOp == byte(0xd))
 	if loc_4_deleting_4 {
@@ -2718,13 +2715,13 @@ func lcHelper_qir_write(q *QirQuery, now uint64) int64 {
 	}
 	loc_5_tx_5 = PureGoMvccTxBegin(now)
 	if loc_5_tx_5 < int32(0) {
-		return (-int64(1))
+		return int64(-1)
 	}
 	loc_6_old_6 = PureGoMvccTxGet(loc_5_tx_5, loc_2_t_2, loc_3_k_3)
 	loc_7_found_7 = PureGoMvccLastFound()
 	if (loc_7_found_7 && ((q).UpsertMode == byte(0x0))) && ((q).WriteOp == byte(0xb)) {
 		PureGoMvccTxAbort(loc_5_tx_5)
-		return (-int64(1))
+		return int64(-1)
 	}
 	if (loc_7_found_7 && ((q).UpsertMode == byte(0x2))) || ((!loc_7_found_7) && (loc_4_deleting_4 || ((q).WriteOp == byte(0xc)))) {
 		PureGoMvccTxAbort(loc_5_tx_5)
@@ -2743,25 +2740,25 @@ func lcHelper_qir_write(q *QirQuery, now uint64) int64 {
 	}
 	if loc_9_rc_9 != int32(0) {
 		PureGoMvccTxAbort(loc_5_tx_5)
-		return (-int64(1))
+		return int64(-1)
 	}
 	if PureGoMvccTxCommit(loc_5_tx_5, now) == uint64(0x0) {
-		return (-int64(1))
+		return int64(-1)
 	}
 	if loc_7_found_7 {
 		loc_10_b_10 = ((uintptr(loc_2_t_2) * uintptr(0x4)) + lcHelper_qir_bucket(loc_6_old_6))
 		if ((lcGlob_18_g_qir).Histogram)[loc_10_b_10] > uint32(0x0) {
 			(lcGlob_18_g_qir).Histogram[loc_10_b_10] = (((lcGlob_18_g_qir).Histogram)[loc_10_b_10] - uint32(0x1))
 		}
-		if ((lcGlob_18_g_qir).Rows)[loc_2_t_2] > uint64(0x0) {
-			(lcGlob_18_g_qir).Rows[loc_2_t_2] = (((lcGlob_18_g_qir).Rows)[loc_2_t_2] - uint64(0x1))
+		if ((lcGlob_18_g_qir).Rows)[uintptr(loc_2_t_2)] > uint64(0x0) {
+			(lcGlob_18_g_qir).Rows[uintptr(loc_2_t_2)] = (((lcGlob_18_g_qir).Rows)[uintptr(loc_2_t_2)] - uint64(0x1))
 		}
 	}
 	if !loc_4_deleting_4 {
 		lcHelper_qir_dimensions(uintptr(loc_3_k_3))
 		loc_11_bin_11 = ((uintptr(loc_2_t_2) * uintptr(0x4)) + lcHelper_qir_bucket(loc_8_value_8))
 		(lcGlob_18_g_qir).Histogram[loc_11_bin_11] = (((lcGlob_18_g_qir).Histogram)[loc_11_bin_11] + uint32(0x1))
-		(lcGlob_18_g_qir).Rows[loc_2_t_2] = (((lcGlob_18_g_qir).Rows)[loc_2_t_2] + uint64(0x1))
+		(lcGlob_18_g_qir).Rows[uintptr(loc_2_t_2)] = (((lcGlob_18_g_qir).Rows)[uintptr(loc_2_t_2)] + uint64(0x1))
 	}
 	if loc_2_t_2 == uint32(0x1) {
 		lcHelper_qir_refresh_index()
@@ -2775,13 +2772,13 @@ func lcHelper_qir_write(q *QirQuery, now uint64) int64 {
 func lcHelper_qir_signature(q *QirQuery) bool {
 	var loc_1_h_1 uintptr
 	_ = loc_1_h_1
-	var loc_2_i_2 uintptr
+	var loc_2_i_2 uint32
 	_ = loc_2_i_2
 	var loc_3_j_3 uintptr
 	_ = loc_3_j_3
 	(lcGlob_18_g_qir).Signature[uintptr(0x0)] = uint64((q).TableID)
 	(lcGlob_18_g_qir).Signature[uintptr(0x1)] = uint64((q).FilterVal)
-	(lcGlob_18_g_qir).Signature[uintptr(0x2)] = ((uint64((q).FilterCol) * uint64(0x100)) + uint64((q).FilterOp))
+	(lcGlob_18_g_qir).Signature[uintptr(0x2)] = ((uint64((q).FilterCol) << uint(uint64(0x8))) + uint64((q).FilterOp))
 	(lcGlob_18_g_qir).Signature[uintptr(0x3)] = uint64((q).LimitN)
 	(lcGlob_18_g_qir).Signature[uintptr(0x4)] = uint64((q).OffsetN)
 	(lcGlob_18_g_qir).Signature[uintptr(0x5)] = (q).AsOfHlc
@@ -2805,14 +2802,14 @@ func lcHelper_qir_signature(q *QirQuery) bool {
 	if (q).SumOnly {
 		(lcGlob_18_g_qir).Signature[uintptr(0x7)] = (((lcGlob_18_g_qir).Signature)[uintptr(0x7)] + uint64(0x20))
 	}
-	(lcGlob_18_g_qir).Signature[uintptr(0x8)] = ((lcGlob_35_g_db).GCacheTableEpoch)[(q).TableID]
+	(lcGlob_18_g_qir).Signature[uintptr(0x8)] = ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr((q).TableID)]
 	(lcGlob_18_g_qir).Signature[uintptr(0x9)] = uint64((q).JoinCount)
 	for loc_1_h_1 = uintptr(0xa); loc_1_h_1 < uintptr(0x14); loc_1_h_1++ {
 		(lcGlob_18_g_qir).Signature[loc_1_h_1] = uint64(0x0)
 	}
-	for loc_2_i_2 = uintptr(0x0); loc_2_i_2 < uintptr((q).JoinCount); loc_2_i_2++ {
-		(lcGlob_18_g_qir).Signature[(uintptr(0xa) + loc_2_i_2)] = ((uint64(((q).JoinTables)[loc_2_i_2]) * uint64(0x100)) + uint64(((q).JoinKeys)[loc_2_i_2]))
-		(lcGlob_18_g_qir).Signature[(uintptr(0xf) + loc_2_i_2)] = ((lcGlob_35_g_db).GCacheTableEpoch)[((q).JoinTables)[loc_2_i_2]]
+	for loc_2_i_2 = uint32(0x0); loc_2_i_2 < (q).JoinCount; loc_2_i_2++ {
+		(lcGlob_18_g_qir).Signature[uintptr((uint32(0xa) + loc_2_i_2))] = ((uint64(((q).JoinTables)[uintptr(loc_2_i_2)]) << uint(uint64(0x8))) + uint64(((q).JoinKeys)[uintptr(loc_2_i_2)]))
+		(lcGlob_18_g_qir).Signature[uintptr((uint32(0xf) + loc_2_i_2))] = ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr(((q).JoinTables)[uintptr(loc_2_i_2)])]
 	}
 	for loc_3_j_3 = uintptr(0x0); loc_3_j_3 < uintptr(0x14); loc_3_j_3++ {
 		if ((lcGlob_18_g_qir).Signature)[loc_3_j_3] != ((lcGlob_18_g_qir).SavedSignature)[loc_3_j_3] {
@@ -2922,7 +2919,7 @@ func lcHelper_qir_batch(q *QirQuery, base uintptr, ts uint64) {
 	_ = loc_5_v_5
 	var loc_6_visible_6 bool
 	_ = loc_6_visible_6
-	var loc_7_j_7 uintptr
+	var loc_7_j_7 uint32
 	_ = loc_7_j_7
 	var loc_8_t_8 uint32
 	_ = loc_8_t_8
@@ -2949,14 +2946,14 @@ func lcHelper_qir_batch(q *QirQuery, base uintptr, ts uint64) {
 			(lcGlob_18_g_qir).Selected[loc_3_lane_3] = byte(0x1)
 		}
 	}
-	for loc_7_j_7 = uintptr(0x0); loc_7_j_7 < uintptr((q).JoinCount); loc_7_j_7++ {
-		loc_8_t_8 = ((q).JoinTables)[loc_7_j_7]
-		if ((q).JoinKeys)[loc_7_j_7] != byte(0x0) {
-			loc_8_t_8 = uint32(((q).JoinKeys)[loc_7_j_7])
+	for loc_7_j_7 = uint32(0x0); loc_7_j_7 < (q).JoinCount; loc_7_j_7++ {
+		loc_8_t_8 = ((q).JoinTables)[uintptr(loc_7_j_7)]
+		if ((q).JoinKeys)[uintptr(loc_7_j_7)] != byte(0x0) {
+			loc_8_t_8 = uint32(((q).JoinKeys)[uintptr(loc_7_j_7)])
 		}
 		for loc_9_i_9 = uintptr(0x0); loc_9_i_9 < uintptr(0x20); loc_9_i_9++ {
 			if ((lcGlob_18_g_qir).Selected)[loc_9_i_9] != byte(0x0) {
-				if !lcHelper_qir_probe(loc_7_j_7, uint32(lcHelper_qir_join_key(loc_8_t_8, (base+loc_9_i_9)))) {
+				if !lcHelper_qir_probe(uintptr(loc_7_j_7), uint32(lcHelper_qir_join_key(loc_8_t_8, (base+loc_9_i_9)))) {
 					(lcGlob_18_g_qir).Selected[loc_9_i_9] = byte(0x0)
 				}
 			}
@@ -2966,8 +2963,8 @@ func lcHelper_qir_batch(q *QirQuery, base uintptr, ts uint64) {
 		if ((lcGlob_18_g_qir).Selected)[loc_10_n_10] != byte(0x0) {
 			loc_11_r_11 = ((lcGlob_18_g_qir).RegionID)[(base + loc_10_n_10)]
 			if (q).GroupByRegion {
-				(lcGlob_18_g_qir).Sums[loc_11_r_11] = (((lcGlob_18_g_qir).Sums)[loc_11_r_11] + ((lcGlob_18_g_qir).Lanes)[loc_10_n_10])
-				(lcGlob_18_g_qir).Counts[loc_11_r_11] = (((lcGlob_18_g_qir).Counts)[loc_11_r_11] + uint32(0x1))
+				(lcGlob_18_g_qir).Sums[uintptr(loc_11_r_11)] = (((lcGlob_18_g_qir).Sums)[uintptr(loc_11_r_11)] + ((lcGlob_18_g_qir).Lanes)[loc_10_n_10])
+				(lcGlob_18_g_qir).Counts[uintptr(loc_11_r_11)] = (((lcGlob_18_g_qir).Counts)[uintptr(loc_11_r_11)] + uint32(0x1))
 			} else {
 				lcHelper_qir_emit(uint64((base + loc_10_n_10)), ((lcGlob_18_g_qir).Lanes)[loc_10_n_10])
 			}
@@ -2978,17 +2975,17 @@ func lcHelper_qir_batch(q *QirQuery, base uintptr, ts uint64) {
 func lcHelper_qir_window(q *QirQuery) {
 	var loc_1_n_1 uint32
 	_ = loc_1_n_1
-	var loc_2_i_2 uintptr
+	var loc_2_i_2 uint32
 	_ = loc_2_i_2
 	var loc_3_best_3 uintptr
 	_ = loc_3_best_3
-	var loc_4_j_4 uintptr
+	var loc_4_j_4 uint32
 	_ = loc_4_j_4
 	var loc_5_id_5 uint64
 	_ = loc_5_id_5
 	var loc_6_val_6 int64
 	_ = loc_6_val_6
-	var loc_7_pos_7 uintptr
+	var loc_7_pos_7 uint32
 	_ = loc_7_pos_7
 	var loc_8_source_8 uintptr
 	_ = loc_8_source_8
@@ -3001,31 +2998,31 @@ func lcHelper_qir_window(q *QirQuery) {
 		loc_1_n_1 = (q).LimitN
 	}
 	if (q).Descending {
-		for loc_2_i_2 = uintptr(0x0); loc_2_i_2 < uintptr((loc_1_n_1 + (q).OffsetN)); loc_2_i_2++ {
-			loc_3_best_3 = loc_2_i_2
-			for loc_4_j_4 = (loc_2_i_2 + uintptr(0x1)); loc_4_j_4 < uintptr(lcGlob_22_g_qir_count); loc_4_j_4++ {
+		for loc_2_i_2 = uint32(0x0); loc_2_i_2 < (loc_1_n_1 + (q).OffsetN); loc_2_i_2++ {
+			loc_3_best_3 = uintptr(loc_2_i_2)
+			for loc_4_j_4 = (loc_2_i_2 + uint32(0x1)); loc_4_j_4 < lcGlob_22_g_qir_count; loc_4_j_4++ {
 				if (q).OrderID {
-					if ((lcGlob_18_g_qir).GQirOutIds)[loc_4_j_4] > ((lcGlob_18_g_qir).GQirOutIds)[loc_3_best_3] {
-						loc_3_best_3 = loc_4_j_4
+					if ((lcGlob_18_g_qir).GQirOutIds)[uintptr(loc_4_j_4)] > ((lcGlob_18_g_qir).GQirOutIds)[loc_3_best_3] {
+						loc_3_best_3 = uintptr(loc_4_j_4)
 					}
 				} else {
-					if ((lcGlob_18_g_qir).GQirOutVals)[loc_4_j_4] > ((lcGlob_18_g_qir).GQirOutVals)[loc_3_best_3] {
-						loc_3_best_3 = loc_4_j_4
+					if ((lcGlob_18_g_qir).GQirOutVals)[uintptr(loc_4_j_4)] > ((lcGlob_18_g_qir).GQirOutVals)[loc_3_best_3] {
+						loc_3_best_3 = uintptr(loc_4_j_4)
 					}
 				}
 			}
-			loc_5_id_5 = ((lcGlob_18_g_qir).GQirOutIds)[loc_2_i_2]
-			loc_6_val_6 = ((lcGlob_18_g_qir).GQirOutVals)[loc_2_i_2]
-			(lcGlob_18_g_qir).GQirOutIds[loc_2_i_2] = ((lcGlob_18_g_qir).GQirOutIds)[loc_3_best_3]
-			(lcGlob_18_g_qir).GQirOutVals[loc_2_i_2] = ((lcGlob_18_g_qir).GQirOutVals)[loc_3_best_3]
+			loc_5_id_5 = ((lcGlob_18_g_qir).GQirOutIds)[uintptr(loc_2_i_2)]
+			loc_6_val_6 = ((lcGlob_18_g_qir).GQirOutVals)[uintptr(loc_2_i_2)]
+			(lcGlob_18_g_qir).GQirOutIds[uintptr(loc_2_i_2)] = ((lcGlob_18_g_qir).GQirOutIds)[loc_3_best_3]
+			(lcGlob_18_g_qir).GQirOutVals[uintptr(loc_2_i_2)] = ((lcGlob_18_g_qir).GQirOutVals)[loc_3_best_3]
 			(lcGlob_18_g_qir).GQirOutIds[loc_3_best_3] = loc_5_id_5
 			(lcGlob_18_g_qir).GQirOutVals[loc_3_best_3] = loc_6_val_6
 		}
 	}
-	for loc_7_pos_7 = uintptr(0x0); loc_7_pos_7 < uintptr(loc_1_n_1); loc_7_pos_7++ {
-		loc_8_source_8 = (loc_7_pos_7 + uintptr((q).OffsetN))
-		(lcGlob_18_g_qir).GQirOutIds[loc_7_pos_7] = ((lcGlob_18_g_qir).GQirOutIds)[loc_8_source_8]
-		(lcGlob_18_g_qir).GQirOutVals[loc_7_pos_7] = ((lcGlob_18_g_qir).GQirOutVals)[loc_8_source_8]
+	for loc_7_pos_7 = uint32(0x0); loc_7_pos_7 < loc_1_n_1; loc_7_pos_7++ {
+		loc_8_source_8 = uintptr((loc_7_pos_7 + uint32(uintptr((q).OffsetN))))
+		(lcGlob_18_g_qir).GQirOutIds[uintptr(loc_7_pos_7)] = ((lcGlob_18_g_qir).GQirOutIds)[loc_8_source_8]
+		(lcGlob_18_g_qir).GQirOutVals[uintptr(loc_7_pos_7)] = ((lcGlob_18_g_qir).GQirOutVals)[loc_8_source_8]
 	}
 	lcGlob_22_g_qir_count = loc_1_n_1
 }
@@ -3042,7 +3039,7 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 	_ = loc_5_rows_5
 	var loc_6_stats_6 TableStats
 	_ = loc_6_stats_6
-	var loc_7_j_7 uintptr
+	var loc_7_j_7 uint32
 	_ = loc_7_j_7
 	var loc_8_inner_8 uint32
 	_ = loc_8_inner_8
@@ -3056,11 +3053,11 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 	_ = loc_12_lookup_12
 	var loc_13_token_13 uint64
 	_ = loc_13_token_13
-	var loc_14_i_14 uintptr
+	var loc_14_i_14 uint32
 	_ = loc_14_i_14
 	var loc_15_c_15 uintptr
 	_ = loc_15_c_15
-	var loc_16_z_16 uintptr
+	var loc_16_z_16 uint32
 	_ = loc_16_z_16
 	var loc_17_block_17 uintptr
 	_ = loc_17_block_17
@@ -3076,7 +3073,7 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 	_ = loc_22_a_22
 	var loc_23_b_23 uintptr
 	_ = loc_23_b_23
-	var loc_24_h_24 uintptr
+	var loc_24_h_24 uint32
 	_ = loc_24_h_24
 	lcGlob_23_g_qir_hit = false
 	lcGlob_22_g_qir_count = uint32(0x0)
@@ -3088,7 +3085,7 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 	}
 	loc_3_t_3 = (q).TableID
 	if ((((q).ErrCode != uint32(0x0)) || (loc_3_t_3 == uint32(0x0))) || (loc_3_t_3 > uint32(0x6))) || ((q).JoinCount > uint32(0x5)) {
-		return (-int64(1))
+		return int64(-1)
 	}
 	if (q).IsWrite {
 		return lcHelper_qir_write(q, now_ms)
@@ -3098,7 +3095,7 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 		loc_4_ts_4 = (q).AsOfHlc
 		lcHelper_qir_push(QirOp(10), loc_3_t_3, uint64(0x0))
 	}
-	loc_5_rows_5 = ((lcGlob_18_g_qir).Rows)[loc_3_t_3]
+	loc_5_rows_5 = ((lcGlob_18_g_qir).Rows)[uintptr(loc_3_t_3)]
 	lcHelper_qir_scan(loc_3_t_3, loc_5_rows_5, (((q).Covering && (loc_3_t_3 == uint32(0x1))) && ((q).AsOfHlc == uint64(0x0))))
 	if (q).FilterOp != byte(0x0) {
 		lcHelper_qir_push(QirOp(3), loc_3_t_3, loc_5_rows_5)
@@ -3107,13 +3104,13 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 			loc_5_rows_5 = ((loc_5_rows_5 * uint64((loc_6_stats_6).SelectivityPct)) / uint64(0x64))
 		}
 	}
-	for loc_7_j_7 = uintptr(0x0); loc_7_j_7 < uintptr((q).JoinCount); loc_7_j_7++ {
-		loc_8_inner_8 = ((q).JoinTables)[loc_7_j_7]
+	for loc_7_j_7 = uint32(0x0); loc_7_j_7 < (q).JoinCount; loc_7_j_7++ {
+		loc_8_inner_8 = ((q).JoinTables)[uintptr(loc_7_j_7)]
 		if (loc_8_inner_8 == uint32(0x0)) || (loc_8_inner_8 > uint32(0x6)) {
-			return (-int64(1))
+			return int64(-1)
 		}
-		lcHelper_qir_scan(loc_8_inner_8, ((lcGlob_18_g_qir).Rows)[loc_8_inner_8], (((lcGlob_18_g_qir).Covering)[loc_8_inner_8] != byte(0x0)))
-		(lcGlob_18_g_qir).JoinOps[loc_7_j_7] = lcHelper_qir_join(loc_8_inner_8, loc_5_rows_5, ((lcGlob_18_g_qir).Rows)[loc_8_inner_8], (((loc_8_inner_8 == uint32(0x5)) && (((q).JoinKeys)[loc_7_j_7] <= byte(0x1))) && (((lcGlob_18_g_qir).Sorted)[loc_3_t_3] != byte(0x0))))
+		lcHelper_qir_scan(loc_8_inner_8, ((lcGlob_18_g_qir).Rows)[uintptr(loc_8_inner_8)], (((lcGlob_18_g_qir).Covering)[uintptr(loc_8_inner_8)] != byte(0x0)))
+		(lcGlob_18_g_qir).JoinOps[uintptr(loc_7_j_7)] = lcHelper_qir_join(loc_8_inner_8, loc_5_rows_5, ((lcGlob_18_g_qir).Rows)[uintptr(loc_8_inner_8)], (((loc_8_inner_8 == uint32(0x5)) && (((q).JoinKeys)[uintptr(loc_7_j_7)] <= byte(0x1))) && (((lcGlob_18_g_qir).Sorted)[uintptr(loc_3_t_3)] != byte(0x0))))
 	}
 	if (q).GroupByRegion {
 		lcHelper_qir_push(QirOp(7), loc_3_t_3, loc_5_rows_5)
@@ -3121,7 +3118,7 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 	if ((q).HasLimit || ((q).LimitN > uint32(0x0))) || (q).Descending {
 		lcHelper_qir_push(QirOp(8), loc_3_t_3, loc_5_rows_5)
 	}
-	loc_9_epoch_9 = ((lcGlob_35_g_db).GCacheTableEpoch)[loc_3_t_3]
+	loc_9_epoch_9 = ((lcGlob_35_g_db).GCacheTableEpoch)[uintptr(loc_3_t_3)]
 	loc_10_key_10 = (uint64(0x5149520000000000) + lcGlob_25_g_qir_token)
 	if (q).CacheTtlMs > uint64(0x0) {
 		lcHelper_qir_push(QirOp(9), loc_3_t_3, uint64(0x1))
@@ -3133,8 +3130,8 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 		loc_13_token_13 = PureGoCacheGetValid(loc_3_t_3, loc_12_lookup_12, loc_9_epoch_9, now_ms)
 		if ((loc_11_same_11 && PureGoCacheLastHit()) && (loc_13_token_13 == lcGlob_25_g_qir_token)) && (loc_13_token_13 != uint64(0x0)) {
 			lcGlob_23_g_qir_hit = true
-			for loc_14_i_14 = uintptr(0x0); loc_14_i_14 < uintptr(lcGlob_24_g_qir_saved); loc_14_i_14++ {
-				lcHelper_qir_emit(((lcGlob_18_g_qir).SavedIds)[loc_14_i_14], ((lcGlob_18_g_qir).SavedVals)[loc_14_i_14])
+			for loc_14_i_14 = uint32(0x0); loc_14_i_14 < lcGlob_24_g_qir_saved; loc_14_i_14++ {
+				lcHelper_qir_emit(((lcGlob_18_g_qir).SavedIds)[uintptr(loc_14_i_14)], ((lcGlob_18_g_qir).SavedVals)[uintptr(loc_14_i_14)])
 			}
 			for loc_15_c_15 = uintptr(0x0); loc_15_c_15 < uintptr(0x5); loc_15_c_15++ {
 				(lcGlob_18_g_qir).Counts[loc_15_c_15] = ((lcGlob_18_g_qir).SavedCounts)[loc_15_c_15]
@@ -3145,8 +3142,8 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 	if ((q).Covering && (loc_3_t_3 == uint32(0x1))) && (lcGlob_19_g_qir_index_epoch != loc_9_epoch_9) {
 		lcHelper_qir_refresh_index()
 	}
-	for loc_16_z_16 = uintptr(0x0); loc_16_z_16 < uintptr((q).JoinCount); loc_16_z_16++ {
-		lcHelper_qir_build_inner(loc_16_z_16, ((q).JoinTables)[loc_16_z_16], loc_4_ts_4)
+	for loc_16_z_16 = uint32(0x0); loc_16_z_16 < (q).JoinCount; loc_16_z_16++ {
+		lcHelper_qir_build_inner(uintptr(loc_16_z_16), ((q).JoinTables)[uintptr(loc_16_z_16)], loc_4_ts_4)
 	}
 	for loc_17_block_17 = uintptr(0x0); loc_17_block_17 < uintptr(0x20); loc_17_block_17++ {
 		lcHelper_qir_batch(q, (loc_17_block_17 * uintptr(0x20)), loc_4_ts_4)
@@ -3182,9 +3179,9 @@ func PureGoQirExec(q *QirQuery, now_ms uint64) int64 {
 		for loc_23_b_23 = uintptr(0x0); loc_23_b_23 < uintptr(0x5); loc_23_b_23++ {
 			(lcGlob_18_g_qir).SavedCounts[loc_23_b_23] = ((lcGlob_18_g_qir).Counts)[loc_23_b_23]
 		}
-		for loc_24_h_24 = uintptr(0x0); loc_24_h_24 < uintptr(lcGlob_22_g_qir_count); loc_24_h_24++ {
-			(lcGlob_18_g_qir).SavedIds[loc_24_h_24] = ((lcGlob_18_g_qir).GQirOutIds)[loc_24_h_24]
-			(lcGlob_18_g_qir).SavedVals[loc_24_h_24] = ((lcGlob_18_g_qir).GQirOutVals)[loc_24_h_24]
+		for loc_24_h_24 = uint32(0x0); loc_24_h_24 < lcGlob_22_g_qir_count; loc_24_h_24++ {
+			(lcGlob_18_g_qir).SavedIds[uintptr(loc_24_h_24)] = ((lcGlob_18_g_qir).GQirOutIds)[uintptr(loc_24_h_24)]
+			(lcGlob_18_g_qir).SavedVals[uintptr(loc_24_h_24)] = ((lcGlob_18_g_qir).GQirOutVals)[uintptr(loc_24_h_24)]
 		}
 		PureGoCachePut(loc_3_t_3, (loc_10_key_10 + uint64(0x1)), lcGlob_25_g_qir_token, loc_9_epoch_9, now_ms, (q).CacheTtlMs)
 	}
@@ -3216,9 +3213,9 @@ func PureGoReplReset(leader_id uint64, term uint64) {
 // PureGoReplSetPartition is the zero-alloc pure-Go Typed MIR implementation of repl_set_partition.
 func PureGoReplSetPartition(peer_idx uint32, partitioned bool) {
 	if (peer_idx > uint32(0x0)) && (peer_idx < uint32(0x5)) {
-		(lcGlob_26_g_repl).Partitioned[peer_idx] = byte(0x0)
+		(lcGlob_26_g_repl).Partitioned[uintptr(peer_idx)] = byte(0x0)
 		if partitioned {
-			(lcGlob_26_g_repl).Partitioned[peer_idx] = byte(0x1)
+			(lcGlob_26_g_repl).Partitioned[uintptr(peer_idx)] = byte(0x1)
 		}
 	}
 }
@@ -3263,11 +3260,11 @@ func lcHelper_repl_encode(i uintptr, f []byte) uint32 {
 func PureGoReplFrameCrcOk(idx uint32) bool {
 	var loc_1_crc_1 uint32
 	_ = loc_1_crc_1
-	if (idx >= uint32(0x100)) || (((lcGlob_26_g_repl).Lsns)[idx] == uint64(0x0)) {
+	if (idx >= uint32(0x100)) || (((lcGlob_26_g_repl).Lsns)[uintptr(idx)] == uint64(0x0)) {
 		return false
 	}
 	loc_1_crc_1 = lcHelper_repl_encode(uintptr(idx), ((lcGlob_26_g_repl).Frame)[:])
-	return ((loc_1_crc_1 == ((lcGlob_26_g_repl).Crc)[idx]) && (PureGoWireGetU32le(((lcGlob_26_g_repl).Frame)[:], uintptr(0x4c)) == ((lcGlob_26_g_repl).Headers)[idx]))
+	return ((loc_1_crc_1 == ((lcGlob_26_g_repl).Crc)[uintptr(idx)]) && (PureGoWireGetU32le(((lcGlob_26_g_repl).Frame)[:], uintptr(0x4c)) == ((lcGlob_26_g_repl).Headers)[uintptr(idx)]))
 }
 
 // PureGoReplAppend is the zero-alloc pure-Go Typed MIR implementation of repl_append.
@@ -3302,13 +3299,13 @@ func PureGoReplFlushDurable(up_to_lsn uint64) uint64 {
 func lcHelper_repl_validate(p uint32, term uint64) int32 {
 	if term < lcGlob_28_g_repl_term {
 		lcGlob_33_g_repl_stale = (lcGlob_33_g_repl_stale + uint64(0x1))
-		return (-int32(1))
+		return int32(-1)
 	}
 	if ((p == uint32(0x0)) || (p >= uint32(0x5))) || (term > lcGlob_28_g_repl_term) {
-		return (-int32(3))
+		return int32(-3)
 	}
-	if ((lcGlob_26_g_repl).Partitioned)[p] != byte(0x0) {
-		return (-int32(2))
+	if ((lcGlob_26_g_repl).Partitioned)[uintptr(p)] != byte(0x0) {
+		return int32(-2)
 	}
 	return int32(0)
 }
@@ -3335,8 +3332,8 @@ func PureGoReplAckPeer(peer_idx uint32, term uint64, match_lsn uint64) int32 {
 	if loc_4_pos_4 > lcGlob_30_g_repl_disk {
 		loc_4_pos_4 = lcGlob_30_g_repl_disk
 	}
-	if loc_4_pos_4 > ((lcGlob_26_g_repl).Matches)[peer_idx] {
-		(lcGlob_26_g_repl).Matches[peer_idx] = loc_4_pos_4
+	if loc_4_pos_4 > ((lcGlob_26_g_repl).Matches)[uintptr(peer_idx)] {
+		(lcGlob_26_g_repl).Matches[uintptr(peer_idx)] = loc_4_pos_4
 	}
 	for loc_5_i_5 = uintptr(0x1); loc_5_i_5 < uintptr(0x5); loc_5_i_5++ {
 		loc_6_candidate_6 = ((lcGlob_26_g_repl).Matches)[loc_5_i_5]
@@ -3365,11 +3362,11 @@ func PureGoReplCatchupPeer(peer_idx uint32, term uint64) uint32 {
 	if lcHelper_repl_validate(peer_idx, term) != int32(0) {
 		return uint32(0x0)
 	}
-	loc_2_start_2 = ((lcGlob_26_g_repl).Matches)[peer_idx]
+	loc_2_start_2 = ((lcGlob_26_g_repl).Matches)[uintptr(peer_idx)]
 	loc_3_pos_3 = loc_2_start_2
 	for loc_3_pos_3 < lcGlob_30_g_repl_disk {
 		loc_4_i_4 = uint32((loc_3_pos_3 & uint64(0xff)))
-		if ((((lcGlob_26_g_repl).Prev)[loc_4_i_4] != loc_3_pos_3) || (((lcGlob_26_g_repl).Lsns)[loc_4_i_4] != (loc_3_pos_3 + uint64(0x1)))) || (!PureGoReplFrameCrcOk(loc_4_i_4)) {
+		if ((((lcGlob_26_g_repl).Prev)[uintptr(loc_4_i_4)] != loc_3_pos_3) || (((lcGlob_26_g_repl).Lsns)[uintptr(loc_4_i_4)] != (loc_3_pos_3 + uint64(0x1)))) || (!PureGoReplFrameCrcOk(loc_4_i_4)) {
 			break
 		}
 		loc_3_pos_3 = (loc_3_pos_3 + uint64(0x1))
@@ -3455,19 +3452,19 @@ func PureGoVecPut(id uint32, codes []byte, norm float32, meta_tags uint64) {
 			return
 		}
 		if (codes)[loc_5_i_5] >= byte(0x8) {
-			loc_4_signs_4 = (loc_4_signs_4 | (uint64(int64(1)) << uint(loc_5_i_5)))
+			loc_4_signs_4 = (loc_4_signs_4 | (uint64(0x1) << uint(loc_5_i_5)))
 		}
 	}
 	loc_6_off_6 = (uintptr(id) * uintptr(0x10))
 	if PureGoPack4bit(codes, lcHelper_vec_part(((lcGlob_35_g_db).GVecCodes)[:], loc_6_off_6)) != uintptr(0x10) {
 		return
 	}
-	(lcGlob_35_g_db).GVecSign[id] = loc_4_signs_4
-	(lcGlob_35_g_db).GVecTags[id] = meta_tags
-	(lcGlob_35_g_db).GVecNorm[id] = norm
-	if ((lcGlob_35_g_db).GVecUsed)[id] == byte(0x0) {
+	(lcGlob_35_g_db).GVecSign[uintptr(id)] = loc_4_signs_4
+	(lcGlob_35_g_db).GVecTags[uintptr(id)] = meta_tags
+	(lcGlob_35_g_db).GVecNorm[uintptr(id)] = norm
+	if ((lcGlob_35_g_db).GVecUsed)[uintptr(id)] == byte(0x0) {
 		lcGlob_34_g_vec_count = (lcGlob_34_g_vec_count + uint32(0x1))
-		(lcGlob_35_g_db).GVecUsed[id] = byte(0x1)
+		(lcGlob_35_g_db).GVecUsed[uintptr(id)] = byte(0x1)
 	}
 }
 
@@ -3526,7 +3523,7 @@ func PureGoVecScoreQjlSign(id uint32, query_sign uint64) int64 {
 	_ = loc_2_q_2
 	var loc_3_i_3 uintptr
 	_ = loc_3_i_3
-	if (id >= uint32(0x40)) || (((lcGlob_35_g_db).GVecUsed)[id] == byte(0x0)) {
+	if (id >= uint32(0x40)) || (((lcGlob_35_g_db).GVecUsed)[uintptr(id)] == byte(0x0)) {
 		return int64(0)
 	}
 	loc_2_q_2 = [1]uint64{(query_sign & uint64(0xffffffff))}
@@ -3550,13 +3547,13 @@ func PureGoWireManifestBind(provider_hash uint64) {
 // PureGoWireManifestValidate is the zero-alloc pure-Go Typed MIR implementation of wire_manifest_validate.
 func PureGoWireManifestValidate(expected_schema uint16, expected_dim uint16, expected_provider uint64) int32 {
 	if expected_schema != uint16(0x1) {
-		return (-int32(1))
+		return int32(-1)
 	}
 	if expected_dim != uint16(0x20) {
-		return (-int32(2))
+		return int32(-2)
 	}
 	if expected_provider != lcGlob_36_g_wire_provider {
-		return (-int32(3))
+		return int32(-3)
 	}
 	return int32(0)
 }
@@ -3730,7 +3727,7 @@ func lcHelper_wire_append(f []byte, kind byte, tx_id uint64, page_id uint64, epo
 	for loc_11_i_11 = uintptr(0x0); loc_11_i_11 < loc_8_size_8; loc_11_i_11++ {
 		(lcGlob_35_g_db).Wal[(((lcGlob_37_g_wire_head + lcGlob_38_g_wire_used) + loc_11_i_11) & uintptr(0x3ffff))] = (f)[loc_11_i_11]
 	}
-	(lcGlob_35_g_db).Offsets[lcGlob_39_g_wire_count] = lcGlob_38_g_wire_used
+	(lcGlob_35_g_db).Offsets[uintptr(lcGlob_39_g_wire_count)] = lcGlob_38_g_wire_used
 	lcGlob_38_g_wire_used = (lcGlob_38_g_wire_used + loc_8_size_8)
 	lcGlob_39_g_wire_count = (lcGlob_39_g_wire_count + uint32(0x1))
 	lcGlob_40_g_wire_lsn = loc_9_lsn_9
@@ -3798,7 +3795,7 @@ func PureGoWireWalRecover() uint32 {
 		if (PureGoWireGetU64le(((lcGlob_35_g_db).Frame)[:], uintptr(0x18)) != loc_2_prev_2) || (PureGoWireGetU64le(((lcGlob_35_g_db).Frame)[:], uintptr(0x10)) != (loc_2_prev_2 + uint64(0x1))) {
 			break
 		}
-		(lcGlob_35_g_db).Offsets[lcGlob_39_g_wire_count] = loc_0_off_0
+		(lcGlob_35_g_db).Offsets[uintptr(lcGlob_39_g_wire_count)] = loc_0_off_0
 		lcGlob_39_g_wire_count = (lcGlob_39_g_wire_count + uint32(0x1))
 		loc_0_off_0 = (loc_0_off_0 + loc_1_size_1)
 	}
@@ -3811,7 +3808,7 @@ func lcHelper_wire_record(idx uint32) uintptr {
 	if idx >= lcGlob_39_g_wire_count {
 		return uintptr(0x0)
 	}
-	return lcHelper_wire_load(((lcGlob_35_g_db).Frame)[:], ((lcGlob_35_g_db).Offsets)[idx])
+	return lcHelper_wire_load(((lcGlob_35_g_db).Frame)[:], ((lcGlob_35_g_db).Offsets)[uintptr(idx)])
 }
 
 // PureGoWireWalRecordLsn is the zero-alloc pure-Go Typed MIR implementation of wire_wal_record_lsn.
