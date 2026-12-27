@@ -11,6 +11,11 @@ const (
     RespSave: u8 = 8
     RespCheckpoint: u8 = 9
     RespQuit: u8 = 10
+    RespPExpire: u8 = 12
+    RespTTL: u8 = 13
+    RespPTTL: u8 = 14
+    RespMGet: u8 = 15
+    RespAuth: u8 = 11
 )
 
 // Offsets borrow the input. Consumed stops before the next pipelined command.
@@ -18,18 +23,23 @@ struct RespCommand {
     Kind: u8,
     Count: usize,
     Consumed: usize,
-    Start: [5]usize,
-    End: [5]usize,
-    Seconds: u64,
+    Start: [17]usize,
+    End: [17]usize,
+    Millis: u64,
 }
 
 func respKind(s: []u8) -> u8 {
     if PgwEq(s, b"ping") { return RespPing; }
+    if PgwEq(s, b"auth") { return RespAuth; }
     if PgwEq(s, b"quit") { return RespQuit; }
     if PgwEq(s, b"get") { return RespGet; }
     if PgwEq(s, b"set") { return RespSet; }
     if PgwEq(s, b"del") { return RespDel; }
     if PgwEq(s, b"expire") { return RespExpire; }
+    if PgwEq(s,b"pexpire") { return RespPExpire; }
+    if PgwEq(s,b"ttl") { return RespTTL; }
+    if PgwEq(s,b"pttl") { return RespPTTL; }
+    if PgwEq(s,b"mget") { return RespMGet; }
     if PgwEq(s, b"incr") { return RespIncr; }
     if PgwEq(s, b"info") { return RespInfo; }
     if PgwEq(s, b"save") { return RespSave; }
@@ -37,7 +47,7 @@ func respKind(s: []u8) -> u8 {
     return 0
 }
 
-func respSeconds(s: []u8) -> u64 {
+func respMillis(s: []u8) -> u64 {
     var n: u64 = 0
     for i in 0..s.len {
         if s[i] < 48 || s[i] > 57 { return 0; }
@@ -65,7 +75,7 @@ func respArray(s: []u8, mut cmd: &mut RespCommand) -> usize {
         if p == start || s.len - p < 2 || s[p] != 13 || s[p+1] != 10 { return 0; }
         p = p + 2
         if arg == 0 {
-            if n == 0 || n > 5 { return 0; }
+            if n == 0 || n > 17 { return 0; }
             count = n
         } else {
             if n > s.len - p || s.len - p - n < 2 { return 0; }
@@ -92,7 +102,7 @@ func respInline(s: []u8, mut cmd: &mut RespCommand) -> usize {
         }
         if s[p] == 10 { p = p + 1; break; }
         if s[p] == 32 || s[p] == 9 { p = p + 1; continue; }
-        if count == 5 || s[p] < 32 { return 0; }
+        if count == 17 || s[p] < 32 { return 0; }
         cmd.Start[count] = p
         while p < s.len && s[p] > 32 { p = p + 1; }
         cmd.End[count] = p
@@ -104,7 +114,7 @@ func respInline(s: []u8, mut cmd: &mut RespCommand) -> usize {
 
 func RespParse(s: []u8, mut cmd: &mut RespCommand) -> u8 {
     cmd.Kind = 0
-    cmd.Seconds = 0
+    cmd.Millis = 0
     cmd.Consumed = 0
     if s.len == 0 { return 0; }
     var n: usize = 0
@@ -113,20 +123,31 @@ func RespParse(s: []u8, mut cmd: &mut RespCommand) -> u8 {
     if n == 0 { return 0; }
     let k: u8 = respKind(s[cmd.Start[0]..cmd.End[0]])
     cmd.Count = n
-    if k == RespPing {
+    if k == RespAuth {
+        if n != 2 && n != 3 { return 0; }
+    } else if k == RespPing {
         if n > 2 { return 0; }
-    } else if k == RespSet && n == 5 {
-        if !PgwEq(s[cmd.Start[3]..cmd.End[3]], b"ex") { return 0; }
-        cmd.Seconds = respSeconds(s[cmd.Start[4]..cmd.End[4]])
-        if cmd.Seconds == 0 { return 0; }
-    } else if k == RespExpire && n == 3 {
-        cmd.Seconds = respSeconds(s[cmd.Start[2]..cmd.End[2]])
-        if cmd.Seconds == 0 { return 0; }
+    } else if (k == RespSet && n == 5) || k == RespExpire || k == RespPExpire {
+        var ms = k == RespPExpire
+        if k == RespSet {
+            let unit = s[cmd.Start[3]..cmd.End[3]]
+            ms = PgwEq(unit,b"px")
+            if !ms && !PgwEq(unit,b"ex") { return 0; }
+        } else if n != 3 { return 0; }
+        let amount = respMillis(s[cmd.Start[n-1]..cmd.End[n-1]])
+        if amount == 0 { return 0; }
+        cmd.Millis = amount
+        if !ms {
+            if amount > 0x7fffffffffffffffu64/1000 { return 0; }
+            cmd.Millis = amount*1000
+        }
     } else if k == RespSet {
         if n != 3 { return 0; }
-    } else if k == RespGet || k == RespDel || k == RespIncr {
+    } else if k == RespMGet {
+        if n < 2 { return 0; }
+    } else if k == RespGet || k == RespDel || k == RespIncr || k == RespTTL || k == RespPTTL {
         if n != 2 { return 0; }
-    } else if n != 1 || k == RespExpire { return 0; }
+    } else if n != 1 { return 0; }
     cmd.Kind = k
     return k
 }

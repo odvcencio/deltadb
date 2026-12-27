@@ -2,6 +2,21 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- Expanded concurrency to `36` simultaneous client workers (`16` RESP3 + `20` PGWire v3) and `40` SSI transaction slots (`cmd/deltadbd/main.kd`, `storage/tx.kd`).
+- Added SQL `UPDATE <table> SET <col>=<val> [WHERE <col>=<val>]` and `DELETE FROM <table> [WHERE <col>=<val>]` with targeted row-level before-image undo (`RowUndo`), primary-key rekeying (`23505` duplicate check), `LEFT JOIN` emitting SQL `NULL`, numeric/text `ORDER BY <col> [ASC|DESC]`, and `LIMIT <n>` (`storage/tables.kd`, `cmd/deltadbd/main.kd`).
+- Added PGWire v3 extended-query prepared statements (`cmd/deltadbd/extended.kd`, `wire/pgwire.kd`): `Parse`, `Bind`, `Describe`, `Execute` (with `PortalSuspended` pagination), `Close`, and `Sync`, with `$1`..`$16` parameter substitution, `22P02` integer validation, error-skip-until-`Sync`, and bounded per-connection slots (`4` statements + `4` portals).
+- Added persistent Redis expiry and batching (`wire/resp3.kd`, `cmd/deltadbd/main.kd`): `SET key val [EX sec | PX ms]`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, deterministic capacity-eviction batching, and `MGET` (up to `16` keys), replicated and persisted via WAL record kinds `10`/`11` and snapshot format `0x33564444`.
+- Extended `tests/e2e_live_test.py` with `36`-client concurrent R/W hammer, SQL DML/`LEFT JOIN`/`ORDER BY`/`LIMIT`, PGWire extended-query protocol checks, live Redis expiry/`MGET`, Raft DML/expiry replication, and `raft_meta.dat` restart double-vote prevention.
+
+### Changed
+
+- Rebuilt and verified on `kuda 0.10.2` (Linux `epoll` + `eventfd` M:N fibers: `319,424 B`, `614/614` `allocates: null`, `9,312 KiB` peak RSS, `9,763.2 ops/s` `GET`, `12,013.2 ops/s` 2-client indexed `SELECT`, `229.2 ops/s` durable `SET`; `--runtime=pthread`: `269,568 B`, `588/588` `allocates: null`, `8,988 KiB` peak RSS, `13,230.8 ops/s` `GET`, `18,051.0 ops/s` 2-client indexed `SELECT`, `267.4 ops/s` durable `SET`).
+- Fixed `tests/e2e_live_test.py` to loop `recv` for the `89`-byte HMAC-authenticated Raft reply on timed sockets (avoiding partial `MSG_WAITALL` reads) and wait for follower `VEC_SEARCH` convergence in `test_raft_cluster`.
+
 ## [0.2.0] - 2026-12-26
 
 ### Changed

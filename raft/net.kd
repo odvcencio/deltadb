@@ -2,6 +2,276 @@ pkg raft
 
 import deltadb.wire
 
+// FIPS 180-4 SHA-256 adapted from Kuda std.crypto. Keep the byte
+// position separate from the digest for Kuda's constant-time checks.
+struct Sha256Digest {
+    bytes: [32]u8,
+}
+
+struct Sha256State {
+    h: [8]u32,
+    buf: [64]u8,
+    w: [64]u32,
+    buf_len: u32,
+    total_bytes: u64,
+}
+
+func rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32u32 - n))
+}
+
+func sha256_k(idx: u32) -> u32 {
+    return match idx {
+        0u32 => 0x428a2f98u32,
+        1u32 => 0x71374491u32,
+        2u32 => 0xb5c0fbcfu32,
+        3u32 => 0xe9b5dba5u32,
+        4u32 => 0x3956c25bu32,
+        5u32 => 0x59f111f1u32,
+        6u32 => 0x923f82a4u32,
+        7u32 => 0xab1c5ed5u32,
+        8u32 => 0xd807aa98u32,
+        9u32 => 0x12835b01u32,
+        10u32 => 0x243185beu32,
+        11u32 => 0x550c7dc3u32,
+        12u32 => 0x72be5d74u32,
+        13u32 => 0x80deb1feu32,
+        14u32 => 0x9bdc06a7u32,
+        15u32 => 0xc19bf174u32,
+        16u32 => 0xe49b69c1u32,
+        17u32 => 0xefbe4786u32,
+        18u32 => 0x0fc19dc6u32,
+        19u32 => 0x240ca1ccu32,
+        20u32 => 0x2de92c6fu32,
+        21u32 => 0x4a7484aau32,
+        22u32 => 0x5cb0a9dcu32,
+        23u32 => 0x76f988dau32,
+        24u32 => 0x983e5152u32,
+        25u32 => 0xa831c66du32,
+        26u32 => 0xb00327c8u32,
+        27u32 => 0xbf597fc7u32,
+        28u32 => 0xc6e00bf3u32,
+        29u32 => 0xd5a79147u32,
+        30u32 => 0x06ca6351u32,
+        31u32 => 0x14292967u32,
+        32u32 => 0x27b70a85u32,
+        33u32 => 0x2e1b2138u32,
+        34u32 => 0x4d2c6dfcu32,
+        35u32 => 0x53380d13u32,
+        36u32 => 0x650a7354u32,
+        37u32 => 0x766a0abbu32,
+        38u32 => 0x81c2c92eu32,
+        39u32 => 0x92722c85u32,
+        40u32 => 0xa2bfe8a1u32,
+        41u32 => 0xa81a664bu32,
+        42u32 => 0xc24b8b70u32,
+        43u32 => 0xc76c51a3u32,
+        44u32 => 0xd192e819u32,
+        45u32 => 0xd6990624u32,
+        46u32 => 0xf40e3585u32,
+        47u32 => 0x106aa070u32,
+        48u32 => 0x19a4c116u32,
+        49u32 => 0x1e376c08u32,
+        50u32 => 0x2748774cu32,
+        51u32 => 0x34b0bcb5u32,
+        52u32 => 0x391c0cb3u32,
+        53u32 => 0x4ed8aa4au32,
+        54u32 => 0x5b9cca4fu32,
+        55u32 => 0x682e6ff3u32,
+        56u32 => 0x748f82eeu32,
+        57u32 => 0x78a5636fu32,
+        58u32 => 0x84c87814u32,
+        59u32 => 0x8cc70208u32,
+        60u32 => 0x90befffau32,
+        61u32 => 0xa4506cebu32,
+        62u32 => 0xbef9a3f7u32,
+        _ => 0xc67178f2u32,
+    }
+}
+
+func sha256_compress(st: &mut Sha256State) {
+    for i in 0..16 {
+        let j: usize = i * 4
+        let b0: u32 = st.buf[j] as u32
+        let b1: u32 = st.buf[j + 1] as u32
+        let b2: u32 = st.buf[j + 2] as u32
+        let b3: u32 = st.buf[j + 3] as u32
+        st.w[i] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    }
+    for i in 16..64 {
+        let wm15: u32 = st.w[i - 15]
+        let wm2: u32 = st.w[i - 2]
+        let s0: u32 = rotr32(wm15, 7u32) ^ rotr32(wm15, 18u32) ^ (wm15 >> 3u32)
+        let s1: u32 = rotr32(wm2, 17u32) ^ rotr32(wm2, 19u32) ^ (wm2 >> 10u32)
+        st.w[i] = st.w[i - 16] + s0 + st.w[i - 7] + s1
+    }
+
+    var a: u32 = st.h[0]
+    var b: u32 = st.h[1]
+    var c: u32 = st.h[2]
+    var d: u32 = st.h[3]
+    var e: u32 = st.h[4]
+    var f: u32 = st.h[5]
+    var g: u32 = st.h[6]
+    var h: u32 = st.h[7]
+
+    for i in 0..64 {
+        let big_s1: u32 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch: u32 = (e & f) ^ ((~e) & g)
+        let temp1: u32 = h + big_s1 + ch + sha256_k(i as u32) + st.w[i]
+        let big_s0: u32 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let temp2: u32 = big_s0 + maj
+
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+
+    st.h[0] = st.h[0] + a
+    st.h[1] = st.h[1] + b
+    st.h[2] = st.h[2] + c
+    st.h[3] = st.h[3] + d
+    st.h[4] = st.h[4] + e
+    st.h[5] = st.h[5] + f
+    st.h[6] = st.h[6] + g
+    st.h[7] = st.h[7] + h
+}
+
+func Sha256Init(st: &mut Sha256State) {
+    st.h[0] = 0x6a09e667u32
+    st.h[1] = 0xbb67ae85u32
+    st.h[2] = 0x3c6ef372u32
+    st.h[3] = 0xa54ff53au32
+    st.h[4] = 0x510e527fu32
+    st.h[5] = 0x9b05688cu32
+    st.h[6] = 0x1f83d9abu32
+    st.h[7] = 0x5be0cd19u32
+    for i in 0..64 {
+        st.buf[i] = 0u8
+        st.w[i] = 0u32
+    }
+    st.buf_len = 0u32
+    st.total_bytes = 0u64
+}
+
+func Sha256Final(st: &mut Sha256State, out: &mut Sha256Digest) {
+    let bit_len: u64 = st.total_bytes << 3u64
+    let first_idx: usize = st.buf_len as usize
+    st.buf[first_idx] = 0x80u8
+    st.buf_len = st.buf_len + 1u32
+
+    if st.buf_len > 56u32 {
+        let start: usize = st.buf_len as usize
+        for i in start..64 {
+            st.buf[i] = 0u8
+        }
+        sha256_compress(st)
+        st.buf_len = 0u32
+    }
+
+    let zstart: usize = st.buf_len as usize
+    for i in zstart..56 {
+        st.buf[i] = 0u8
+    }
+    for i in 0..8 {
+        let shift: u64 = ((7 - i) * 8) as u64
+        st.buf[56 + i] = ((bit_len >> shift) & 0xffu64) as u8
+    }
+    sha256_compress(st)
+
+    for i in 0..8 {
+        let word: u32 = st.h[i]
+        let o: usize = i * 4
+        out.bytes[o] = ((word >> 24u32) & 0xffu32) as u8
+        out.bytes[o + 1] = ((word >> 16u32) & 0xffu32) as u8
+        out.bytes[o + 2] = ((word >> 8u32) & 0xffu32) as u8
+        out.bytes[o + 3] = (word & 0xffu32) as u8
+    }
+}
+
+// Configured once before starting workers. Version 2 authenticates the
+// entire transmitted header (including CRC) and payload with a 32-byte trailer.
+var (
+    authenticated: bool = false
+    innerPad: [64]u8
+    outerPad: [64]u8
+)
+
+func RaftSetSecret(secret: []u8) {
+    authenticated = secret.len > 0
+    var digest: Sha256Digest
+    if secret.len > 64 {
+        var state: Sha256State
+        Sha256Init(&mut state)
+        shaUpdate(&mut state,0,secret)
+        Sha256Final(&mut state,&mut digest)
+    }
+    for i in 0..64 {
+        var key: u8 = 0
+        if secret.len > 64 {
+            if i < 32 { key = digest.bytes[i]; }
+        } else if i < secret.len { key = secret[i]; }
+        innerPad[i] = key ^ 0x36
+        outerPad[i] = key ^ 0x5c
+    }
+}
+
+// Use the public byte count for indexing, independent of digest data.
+func shaUpdate(st: &mut Sha256State, start: usize, data: []u8) {
+    for i in 0..data.len {
+        let offset = (start+i) & 63
+        st.buf[offset] = data[i]
+        if offset == 63 { sha256_compress(st); }
+    }
+    st.total_bytes = st.total_bytes + (data.len as u64)
+    st.buf_len = ((start+data.len) & 63) as u32
+}
+
+func frameMAC(h: []u8, payload: []u8, out: &mut Sha256Digest) {
+    var state: Sha256State
+    var inner: Sha256Digest
+    Sha256Init(&mut state)
+    shaUpdate(&mut state,0,innerPad)
+    shaUpdate(&mut state,64,h)
+    shaUpdate(&mut state,64+h.len,payload)
+    Sha256Final(&mut state,&mut inner)
+    Sha256Init(&mut state)
+    shaUpdate(&mut state,0,outerPad)
+    shaUpdate(&mut state,64,inner.bytes)
+    Sha256Final(&mut state,out)
+}
+
+// RFC 4231 cases 2 and 6, exercised only by the offline self-check.
+func RaftCheckMAC() -> bool {
+    var mac: Sha256Digest
+    RaftSetSecret(b"Jefe")
+    frameMAC(b"what do ya want ",b"for nothing?",&mut mac)
+    if !constTimeEq(mac.bytes,b"\x5b\xdc\xc1\x46\xbf\x60\x75\x4e\x6a\x04\x24\x26\x08\x95\x75\xc7\x5a\x00\x3f\x08\x9d\x27\x39\x83\x9d\xec\x58\xb9\x64\xec\x38\x43") { return false; }
+    var key: [131]u8
+    for i in 0..131 { key[i] = 0xaa; }
+    RaftSetSecret(key)
+    frameMAC(b"Test Using Larger Than Block-Size Key - ",b"Hash Key First",&mut mac)
+    RaftSetSecret(b"")
+    return constTimeEq(mac.bytes,b"\x60\xe4\x31\x59\x1e\xe0\xb6\x7f\x0d\x8a\x26\xaa\xcb\xf5\xb7\x7f\x8e\x0b\xc6\x21\x37\x28\xc5\x14\x05\x46\x04\x0f\x0e\xe3\x7f\x54")
+}
+
+func frameVersion() -> u8 {
+    if authenticated { return 2; }
+    return 1
+}
+
+func constTimeEq(a: []u8, b: []u8) -> bool {
+    var diff: u8 = 0
+    for i in 0..32 { diff = diff | (a[i] ^ b[i]); }
+    return diff == 0
+}
+
 const (
     RaftMagic: u32 = 0x52414654
     RequestVote: u8 = 1
@@ -64,7 +334,7 @@ func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u6
     h[1] = (RaftMagic >> 16) as u8
     h[2] = (RaftMagic >> 8) as u8
     h[3] = RaftMagic as u8
-    h[4] = 1
+    h[4] = frameVersion()
     h[5] = kind
     wire.WirePutU16LE(h, 6, 24)
     wire.WirePutU32LE(h, 8, payload.len as u32)
@@ -87,29 +357,49 @@ func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_t
         let rp = sendAll(fd, payload)
         if rp.err != 0 { fail rp.err; }
     }
+    if authenticated {
+        var mac: Sha256Digest
+        frameMAC(h,payload,&mut mac)
+        sendAll(fd,mac.bytes)?
+    }
 }
 
 // Close the stream after a framing error. Only successful receives publish
 // metadata. Consume the getters before yielding to another receiver.
 func RaftNetRecvFrame(fd: i32, timeout_ms: u32, mut out_payload: []mut u8) -> !i32 uses /net/tcp:rw, /clock:ro {
     var h: [56]u8
+    let n = RaftReceive(fd,timeout_ms,h,out_payload)?
+    return RaftDecodeFrame(h,out_payload[0..n as usize])?
+}
+
+// The daemon has concurrent inbound and outbound sockets. Keep each
+// verified header in caller-owned memory across yields.
+func RaftReceive(fd: i32, timeout_ms: u32, mut h: []mut u8, mut out_payload: []mut u8) -> !i32 uses /net/tcp:rw, /clock:ro {
+    if h.len != 56 { fail 22; }
     let deadline = (clock.mono_ns() as u64) + (timeout_ms as u64) * 1000000
     recvAll(fd, deadline, h)?
     let size = frameSize(h)?
     if size > out_payload.len { fail 22; }
     recvAll(fd, deadline, out_payload[0..size])?
-    return RaftDecodeFrame(h, out_payload[0..size])?
+    if authenticated {
+        var tag: [32]u8
+        recvAll(fd,deadline,tag)?
+        var mac: Sha256Digest
+        frameMAC(h,out_payload[0..size],&mut mac)
+        if !constTimeEq(mac.bytes,tag) { fail 13; }
+    }
+    return verifyFrame(h,out_payload[0..size])?
 }
 
 func frameSize(h: []u8) -> !usize {
     if h.len != 56 { fail 22; }
-    if wire.WireGetU32LE(h, 0) != 0x54464152 || h[4] != 1 || h[5] < 1 || h[5] > 5 || wire.WireGetU16LE(h, 6) != 24 { fail 22; }
+    if wire.WireGetU32LE(h, 0) != 0x54464152 || h[4] != frameVersion() || h[5] < 1 || h[5] > 5 || wire.WireGetU16LE(h, 6) != 24 { fail 22; }
     let size = wire.WireGetU32LE(h, 8) as usize
     if size > 0x7fffffff { fail 22; }
     return size
 }
 
-func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> !i32 {
+func verifyFrame(mut h: []mut u8, payload: []u8) -> !i32 {
     let size = frameSize(h)?
     if payload.len != size { fail 22; }
     let expected = wire.WireGetU32LE(h, 12)
@@ -117,6 +407,11 @@ func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> !i32 {
     let crc = wire.WireCrcExtend(wire.WireCrc(h), payload)
     wire.WirePutU32LE(h, 12, expected)
     if crc != expected { fail 74; }
+    return size as i32
+}
+
+func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> !i32 {
+    let size = verifyFrame(h,payload)?
     lastRPC.kind = h[5]
     lastRPC.term = wire.WireGetU64LE(h, 16)
     lastRPC.sender = wire.WireGetU64LE(h, 24)

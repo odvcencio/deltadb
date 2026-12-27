@@ -1,7 +1,7 @@
 pkg wire
 
 @fsm(initial = Startup, terminal = "Closed")
-@transition("Startup -> Ready | Closed", "Ready -> Parsed | Executing | Closed", "Parsed -> Bound | FailedTx | Ready | Closed", "Bound -> Executing | FailedTx | Ready | Closed", "Executing -> Ready | FailedTx | Closed", "FailedTx -> Ready | Closed")
+@transition("Startup -> Ready | Closed", "Ready -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "Parsed -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "Bound -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "Executing -> Ready | Parsed | Bound | Executing | FailedTx | Closed", "FailedTx -> Ready | Closed")
 enum PgWireState : u8 { Startup = 0, Ready = 1, Parsed = 2, Bound = 3, Executing = 4, FailedTx = 5, Closed = 6, }
 
 func pgw_checked(state: PgWireState, next: PgWireState) -> !i32 {
@@ -11,11 +11,13 @@ func pgw_checked(state: PgWireState, next: PgWireState) -> !i32 {
 
 func PgwStep(state: PgWireState, msg_kind: u8) -> i32 {
     var next: PgWireState = PgWireState.Closed
-    if msg_kind == 83 { next = PgWireState.Ready; }
+    if msg_kind == 68 || msg_kind == 67 || msg_kind == 72 { return state as i32; }
+    if msg_kind == 0 { next = PgWireState.FailedTx; }
+    else if msg_kind == 83 { next = PgWireState.Ready; }
     else if msg_kind == 80 { next = PgWireState.Parsed; }
     else if msg_kind == 66 { next = PgWireState.Bound; }
-    else if msg_kind == 69 { next = PgWireState.Executing; }
-    else if msg_kind != 88 && msg_kind != 67 { return -1; }
+    else if msg_kind == 69 || msg_kind == 81 { next = PgWireState.Executing; }
+    else if msg_kind != 88 { return -1; }
     if !PgWireState_can_transition(state, next) { return -1; }
     pgw_checked(state, next)
     return next as i32
@@ -133,4 +135,34 @@ func PgwCatalogAttrCount(table_oid: u32) -> u32 {
 
 func PgwCatalogHasIndex(table_oid: u32) -> bool {
     return PgwCatalogAttrCount(table_oid) > 0
+}
+
+// Extended messages use big-endian counts and NUL-terminated names.
+func PgwCount(s: []u8, p: usize) -> !usize {
+    if p+2 > s.len { fail 8; }
+    return (s[p] as usize)*256+(s[p+1] as usize)
+}
+
+func PgwEnd(s: []u8, start: usize) -> !usize {
+    for i in start..s.len { if s[i] == 0 { return i; } }
+    fail 8
+}
+
+func PgwTextFormats(s: []u8, p: usize, max: usize) -> !usize {
+    let n = PgwCount(s,p)?
+    if n > max || p+2+n*2 > s.len { fail 8; }
+    for i in 0..n {
+        let fmt = PgwCount(s,p+2+i*2)?
+        if fmt != 0 { fail 8; }
+    }
+    return p+2+n*2
+}
+
+func PgwComplete(kind: u8, mut out: []mut u8) -> usize {
+    pgw_header(out,kind,5)
+    return 5
+}
+
+func PgwAdvance(state: i32, kind: u8) -> i32 {
+    return PgwStep(state as PgWireState,kind)
 }

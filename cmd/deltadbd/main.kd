@@ -8,29 +8,36 @@ import (
     deltadb.sql
 )
 
+const (
+    KV_CAP: usize = 8192
+    PASSWORD_CAP: usize = 16384
+    KV_EMPTY: u8 = 0
+    KV_LIVE: u8 = 1
+    KV_TOMB: u8 = 2
+)
+
 struct ServerState {
     commit_lsn: u64,
-    wal_bytes: u64,
-    fsync_count: u64,
     replicated_lsn: u64,
     published_lsn: u64,
     leader: u64,
     term: u64,
     last_log_term: u64,
     follower: bool,
-    keys: [32768]u8,
-    values: [131072]u8,
-    keySize: [512]usize,
-    valSize: [512]usize,
-    used: [512]bool,
+    keys: [524288]u8,
+    values: [2097152]u8,
+    keySize: [8192]usize,
+    valSize: [8192]usize,
+    state: [8192]u8,
+    expiresMs: [8192]u64,
     vectors: [65536]u8,
     vecSize: [64]usize,
 }
 
 struct Session {
     input: [16384]u8,
-    output: [655360]u8,
-    batch: [65000]u8,
+    output: [131072]u8,
+    batch: [32768]u8,
     pending: usize,
     tx: i32,
     failed: bool,
@@ -38,14 +45,21 @@ struct Session {
 
 var (
     db: ServerState
-    clients: [4]Session
-    snapshot: [1048576]u8
-    rpc: [65536]u8
-    outBuf: [65536]u8
+    lut: [512]f32
+    scratchPath: [4096]u8
+    queryRows: [8192]u32
+    joinRight: [8192]i32
+    joinLeft: [8192]u32
+    clients: [40]Session
+    // Worst case is under 7.1 MB including 8192 KV pairs, 8192 rows and vectors.
+    snapshot: [8388608]u8
+    rpc: [8388608]u8
+    replay: [65536]u8
+    halted: bool = false
+    outBuf: [8388608]u8
     peerAddrData: [256]u8
     peerAddrLen: [4]usize
     peerNext: [4]u64
-    peerMatch: [4]u64
     peerCount: usize = 0
     votedFor: u64 = 0
     electionDeadline: u64 = 0
@@ -53,6 +67,8 @@ var (
     dataDir: str = "./deltadb-data"
     node: u64 = 1
     peers: str = ""
+    passwordSet: bool = false
+    password: [16384]u8
 )
 
 func copyAt(mut dst: []mut u8, p: usize, s: []u8) -> usize {
@@ -100,13 +116,19 @@ func digits(mut dst: []mut u8, pos: usize, value: u64) -> usize {
 func keyAt(i: usize) -> []u8 { return db.keys[i*64..i*64+db.keySize[i]]; }
 func valueAt(i: usize) -> []u8 { return db.values[i*256..i*256+db.valSize[i]]; }
 
-// Return the first vacant slot on a miss, or 512 when full.
+// Keep probing past tombstones so an existing key wins over a free slot.
 func lookup(key: []u8) -> usize {
-    var free: usize = 512
-    for i in 0..512 {
-        if db.used[i] {
-            if storage.TblEqual(keyAt(i), key) { return i; }
-        } else if free == 512 { free = i; }
+    let start = storage.TxHashBytes(key) as usize
+    var free: usize = KV_CAP
+    for j in 0..KV_CAP {
+        let i = (start+j) & (KV_CAP-1)
+        if db.state[i] == KV_EMPTY {
+            if free < KV_CAP { return free; }
+            return i
+        }
+        if db.state[i] == KV_TOMB {
+            if free == KV_CAP { free = i; }
+        } else if storage.TblEqual(keyAt(i),key) { return i; }
     }
     return free
 }
@@ -116,14 +138,46 @@ func put(i: usize, key: []u8, val: []u8) {
     copyAt(db.values, i*256, val)
     db.keySize[i] = key.len
     db.valSize[i] = val.len
-    db.used[i] = true
+    db.expiresMs[i] = 0
+    db.state[i] = KV_LIVE
 }
 
 func appendRecord(kind: u8, payload: []u8) -> !void uses /fs:rw {
-    let _lsn = storage.WalAppendDurable(kind, 0, payload)?
-    db.commit_lsn = storage.WalDurableLSN()
-    db.wal_bytes = storage.WalBytes()
-    db.fsync_count = storage.WalFsyncCount()
+    if halted { fail 5; }
+    if peerCount > 0 && db.commit_lsn != storage.WalDurableLSN() { fail 113; }
+    let seq = storage.WalAppendDurable(kind,db.term,payload)?
+    if peerCount == 0 { markCommitted(seq); }
+    refreshLog()?
+}
+
+func refreshLog() -> !void uses /fs:rw {
+    db.last_log_term = storage.WalTermAt(storage.WalDurableLSN())?
+}
+
+func markCommitted(index: u64) {
+    db.commit_lsn = index
+    db.replicated_lsn = index
+    db.published_lsn = index
+}
+
+func applyEntry(kind: u8, data: []u8) -> !void {
+    if kind == 9 { applyBatch(data)?; }
+    else if kind != 10 || data.len != 0 { applyRecord(kind,data)?; }
+}
+
+func publishThrough(index: u64) -> !void uses /fs:rw {
+    if index <= db.commit_lsn { return; }
+    if index > storage.WalDurableLSN() { fail 5; }
+    storage.RaftSaveCommit(index)?
+    var kind: u8 = 0
+    var seq = db.commit_lsn
+    while seq < index {
+        seq = seq+1
+        let n = storage.WalReadSeq(seq,&mut kind,replay)?
+        if n < 0 { fail 5; }
+        applyEntry(kind,replay[0..n as usize])?
+    }
+    markCommitted(index)
 }
 
 // KV records start with one byte of key length. The WAL supplies the end.
@@ -142,27 +196,65 @@ func certify(tx: i32) -> !void {
     }
 }
 
-func writeKV(kind: u8, key: []u8, val: []u8) -> !void uses /fs:rw {
-    var buf: [321]u8
-    let n = packKV(buf, key, val)?
+func writeKV(kind: u8, key: []u8, val: []u8) -> !void uses /fs:rw, /clock:ro {
+    writeTimedKV(kind,key,val,0)?
+}
+
+// At capacity log the victim key in the same batch as the replacement.
+// Followers and recovery never use their local clock to decide what to evict.
+func reclaimBatch(kind: u8, payload: []u8, now: u64, mut dst: []mut u8) -> !usize {
+    for i in 0..KV_CAP {
+        if db.state[i] == KV_LIVE && db.expiresMs[i] != 0 && db.expiresMs[i] <= now {
+            dst[0] = 6
+            let n = packKV(dst[3..dst.len],keyAt(i),b"")?
+            wire.WirePutU16LE(dst,1,n as u16)
+            dst[3+n] = kind
+            wire.WirePutU16LE(dst,4+n,payload.len as u16)
+            return copyAt(dst,6+n,payload)
+        }
+    }
+    fail 28
+}
+
+func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> !void uses /fs:rw, /clock:ro {
+    var buf: [329]u8
+    var start: usize = 0
+    if kind == 10 || kind == 11 {
+        wire.WirePutU64LE(buf,0,deadline)
+        start = 8
+    }
+    let n = start+packKV(buf[start..329],key,val)?
     let i = lookup(key)
-    if i == 512 && kind == 5 { fail 28; }
+    var batch: [400]u8
+    var size: usize = 0
+    if i == KV_CAP && (kind == 5 || kind == 10) {
+        size = reclaimBatch(kind,buf[0..n],nowMs(),batch)?
+    }
     let tx = storage.TxBegin()
     if tx < 0 { fail 28; }
     storage.TxStagePut(tx, 1, 0, storage.TxHashBytes(key), b"")
+    if size > 0 {
+        storage.TxStageDel(tx,1,0,storage.TxHashBytes(batch[4..4+(batch[3] as usize)]))
+        certify(tx)?
+        appendRecord(9,batch[0..size])?
+        if peerCount == 0 { applyBatch(batch[0..size])?; }
+        return
+    }
     certify(tx)?
     appendRecord(kind, buf[0..n])?
-    if kind == 5 { put(i, key, val); }
-    else if i < 512 { db.used[i] = false; }
+    if peerCount > 0 { return; }
+    applyRecord(kind,buf[0..n])?
 }
 
 // A snapshot contains length-prefixed KV pairs, original vector commands,
 // and the table engine's checksummed image.
 func encode() -> !usize {
-    var p: usize = 4
-    for i in 0..512 {
-        if db.used[i] {
-            let size = packKV(snapshot[p+2..1048576], keyAt(i), valueAt(i))?
+    wire.WirePutU32LE(snapshot,4,0x33564444)
+    var p: usize = 8
+    for i in 0..KV_CAP {
+        if db.state[i] == KV_LIVE {
+            wire.WirePutU64LE(snapshot,p+2,db.expiresMs[i])
+            let size = 8+packKV(snapshot[p+10..8388608], keyAt(i), valueAt(i))?
             wire.WirePutU16LE(snapshot, p, size as u16)
             p = p+2+size
         }
@@ -173,24 +265,24 @@ func encode() -> !usize {
         wire.WirePutU16LE(snapshot, p, n as u16)
         p = copyAt(snapshot, p+2, db.vectors[j*1024..j*1024+n])
     }
-    let size = storage.TblSnapshotEncode(snapshot[p..1048576])
+    let size = storage.TblSnapshotEncode(snapshot[p..8388608])
     if size == 0 { fail 28; }
     return p+size
 }
 
 func decode(s: []u8) -> !void {
-    if s.len < 4 { fail 22; }
+    if s.len < 8 || wire.WireGetU32LE(s,4) != 0x33564444 { fail 22; }
     let end = wire.WireGetU32LE(s, 0) as usize
-    if end < 4 || end > s.len { fail 22; }
-    for i in 0..512 { db.used[i] = false; }
+    if end < 8 || end > s.len { fail 22; }
+    for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
     vector.VecReset()
-    var p: usize = 4
+    var p: usize = 8
     while p < end {
         if p+2 > end { fail 22; }
         let size = wire.WireGetU16LE(s, p) as usize
         p = p+2
         if p+size > end { fail 22; }
-        applyRecord(5, s[p..p+size])?
+        applyRecord(10, s[p..p+size])?
         p = p+size
     }
     for j in 0..64 {
@@ -208,18 +300,19 @@ func decode(s: []u8) -> !void {
 func checkpoint() -> !void uses /fs:rw {
     let n = encode()?
     storage.WalCompactCheckpoint(dataDir, "state.snap", db.commit_lsn, snapshot[0..n])?
-    db.commit_lsn = storage.WalDurableLSN()
-    db.wal_bytes = storage.WalBytes()
-    db.fsync_count = storage.WalFsyncCount()
 }
 
 func recover() -> !void uses /fs:rw {
-    let _fd = storage.WalOpen(dataDir)?
+    let _fd = storage.WalOpenMode(dataDir,peerCount > 0)?
+    if peerCount > 0 && storage.WalCorruptSkipped() > 0 { storage.WalClose(); fail 7101; }
+    db.term = storage.RaftLoadMeta(&mut votedFor)?
+    var committed = storage.WalDurableLSN()
+    if peerCount > 0 { committed = storage.RaftLoadCommit()?; }
     let n = storage.WalLoadCheckpoint(dataDir, snapshot)?
     storage.TblReset()
     storage.TxReset()
     vector.VecReset()
-    for i in 0..512 { db.used[i] = false; }
+    for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
     for j in 0..64 { db.vecSize[j] = 0; }
     if n > 0 { decode(snapshot[0..n as usize])?; }
     var off: u64 = 0
@@ -229,18 +322,26 @@ func recover() -> !void uses /fs:rw {
     while true {
         let next = storage.WalReadNext(off, &mut kind, &mut seq, &mut tx, rpc)?
         if next == 0 { break; }
-        let size = ((next as u64)-off-80) as usize
-        if kind == 9 { applyBatch(rpc[0..size])?; }
-        else { applyRecord(kind, rpc[0..size])?; }
+        let payload = rpc[0..storage.WalPayloadLen()]
+        // Check even an unpublished first record without applying it. Some
+        // binary keys also fit the old layout, so prefer a valid current KV.
+        if kind == 5 && storage.WalBaseLSN() == 0 && seq == 1 && n == 0 && payload.len >= 9 && !validKV(payload) {
+            let k = wire.WireGetU32LE(payload,0) as u64
+            let v = wire.WireGetU32LE(payload,4) as u64
+            if k > 0 && k+v+8 == (payload.len as u64) { fail 7103; }
+        }
+        if seq > committed { break; }
+        applyEntry(kind,payload)?
         off = next as u64
     }
-    db.commit_lsn = storage.WalDurableLSN()
-    db.wal_bytes = storage.WalBytes()
-    db.fsync_count = storage.WalFsyncCount()
+    markCommitted(committed)
+    refreshLog()?
 }
 
 // Only the lock holder uses the SQL cursor. Empty literals differ from EOF.
 var (
+    literals: [65536]u8
+    affected: usize = 0
     cursor: usize = 0
     quoted: bool = false
     eof: bool = false
@@ -260,10 +361,20 @@ func nextToken(s: []u8) -> []u8 {
     cursor = cursor+1
     if c == 39 || c == 34 {
         quoted = true
-        while cursor < s.len && s[cursor] != c { cursor = cursor+1; }
-        let end = cursor
+        var end = start
+        while cursor < s.len {
+            let ch = s[cursor]
+            cursor = cursor+1
+            if ch == c {
+                if cursor == s.len || s[cursor] != c { return literals[start..end]; }
+                cursor = cursor+1
+            }
+            literals[end] = ch
+            end = end+1
+        }
+        eof = true
         cursor = cursor+1
-        return s[start+1..end]
+        return b""
     }
     if !punctuation(c) {
         while cursor < s.len && s[cursor] > 32 && !punctuation(s[cursor]) { cursor = cursor+1; }
@@ -306,6 +417,15 @@ func defineTable(s: []u8) -> !void {
     if !take(s,b")") || !done(s) { fail 22; }
 }
 
+func checkValue(tid: i32, cid: i32, v: []u8) -> !i64 {
+    let oid = storage.TblColPgOid(tid,cid)
+    var integer: i64 = 0
+    if oid == 20 { integer = signed(v)?; }
+    if oid == 700 { let _float = decimal(v)?; }
+    if oid == 16 && !wire.PgwEq(v,b"true") && !wire.PgwEq(v,b"false") && !storage.TblEqual(v,b"0") && !storage.TblEqual(v,b"1") { fail 22; }
+    return integer
+}
+
 func insertRow(s: []u8) -> !void {
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail 22; }
@@ -337,19 +457,76 @@ func insertRow(s: []u8) -> !void {
         if i > 0 && !take(s,b",") { fail 22; }
         let v = nextToken(s)
         if eof || v.len > 64 || (!quoted && punctuation(v[0])) { fail 22; }
+        let integer = checkValue(tid,cols[i],v)?
         if cols[i] == primary {
             found = true
-            if storage.TblColPgOid(tid,primary) == 20 { pk = signed(v)?; }
+            if storage.TblColPgOid(tid,cols[i]) == 20 { pk = integer; }
             else { pk = storage.TxHashBytes(v) as i64; }
         }
     }
     if (primary >= 0 && !found) || !take(s,b")") || !done(s) { fail 22; }
-    let row = storage.TblInsert(tid,pk)
+    var row: i32 = -1
+    if primary < 0 { row = storage.TblInsertAuto(tid); }
+    else { row = storage.TblInsert(tid,pk); }
     if row < 0 { fail 22; }
     cursor = start
     for i in 0..count {
         if i > 0 { take(s,b","); }
         if storage.TblSetCell(row,cols[i],nextToken(s)) != 0 { fail 22; }
+    }
+}
+
+// Resolve all assignments and collect matches before moving any index entry.
+func editRows(s: []u8, deleting: bool) -> !void {
+    if deleting && !take(s,b"from") { fail 22; }
+    let tid = storage.TblFind(nextToken(s))
+    if tid < 0 { fail 22; }
+    var cols: [8]i32
+    var sizes: [8]usize
+    var values: [512]u8
+    var count: usize = 0
+    var rekey = false
+    var pk: i64 = 0
+    if !deleting {
+        if !take(s,b"set") { fail 22; }
+        while true {
+            let cid = storage.TblFindCol(tid,nextToken(s))
+            if count == 8 || cid < 0 || !take(s,b"=") { fail 22; }
+            for i in 0..count { if cols[i] == cid { fail 22; } }
+            let v = nextToken(s)
+            if eof || v.len > 64 || (!quoted && punctuation(v[0])) { fail 22; }
+            let integer = checkValue(tid,cid,v)?
+            if cid == storage.TblPrimaryColumn(tid) {
+                rekey = true
+                pk = integer
+                if storage.TblColPgOid(tid,cid) != 20 { pk = storage.TxHashBytes(v) as i64; }
+            }
+            cols[count] = cid
+            sizes[count] = v.len
+            copyAt(values,count*64,v)
+            count = count+1
+            if !take(s,b",") { break; }
+        }
+    }
+    if take(s,b"where") {
+        let filter = storage.TblFindCol(tid,nextToken(s))
+        if filter < 0 || !take(s,b"=") { fail 22; }
+        let val = nextToken(s)
+        if eof || (!quoted && punctuation(val[0])) { fail 22; }
+        affected = storage.TblSelectEq(tid,filter,val,queryRows) as usize
+    } else { affected = storage.TblScan(tid,queryRows); }
+    if !done(s) { fail 22; }
+    if rekey && affected > 1 { fail 23505; }
+    for j in 0..affected {
+        let row = queryRows[j] as usize
+        if deleting { storage.TblDeleteRow(row); }
+        else {
+            if rekey && storage.TblRekey(row,pk) != 0 { fail 23505; }
+            for k in 0..count {
+                let start = k*64
+                if storage.TblSetCell(row as i32,cols[k],values[start..start+sizes[k]]) != 0 { fail 22; }
+            }
+        }
     }
 }
 
@@ -365,7 +542,9 @@ func mutateTable(s: []u8) -> !void {
             let c = storage.TblFindCol(t,nextToken(s))
             if !take(s,b")") || !done(s) || storage.TblCreateIndex(name,t,c,false) < 0 { fail 22; }
         } else { fail 22; }
-    } else if take(s,b"insert") && take(s,b"into") { insertRow(s)?; }
+    } else if take(s,b"update") { editRows(s,false)?; }
+    else if take(s,b"delete") { editRows(s,true)?; }
+    else if take(s,b"insert") && take(s,b"into") { insertRow(s)?; }
     else { fail 22; }
 }
 
@@ -390,7 +569,7 @@ func decimal(s: []u8) -> !f32 {
     return v/scale
 }
 
-func upsert(s: []u8) -> !void {
+func upsert(s: []u8, validateOnly: bool) -> !void {
     cursor = 0
     take(s,b"select")
     if s.len > 1024 || !take(s,b"vec_upsert") || !take(s,b"(") { fail 22; }
@@ -408,24 +587,53 @@ func upsert(s: []u8) -> !void {
         codes[i] = c as u8
     }
     if !take(s,b"]") || !take(s,b")") || !done(s) { fail 22; }
+    if validateOnly { return; }
     vector.VecPut(id as u32,codes,norm,meta)
+    if preview {
+        stagedVectors = true
+        return
+    }
     db.vecSize[id] = s.len
     for j in 0..s.len { db.vectors[(id as usize)*1024+j] = s[j]; }
 }
 
+func validKV(s: []u8) -> bool {
+    if s.len == 0 { return false; }
+    let p = 1+(s[0] as usize)
+    return p <= 65 && p <= s.len && s.len-p <= 256
+}
+
 func applyRecord(kind: u8, s: []u8) -> !void {
     if kind == 7 { mutateTable(s)?; }
-    else if kind == 8 { upsert(s)?; }
+    else if kind == 8 { upsert(s,false)?; }
     else {
-        if (kind != 5 && kind != 6) || s.len == 0 { fail 22; }
-        let p = 1+(s[0] as usize)
-        if p > 65 || p > s.len || s.len-p > 256 { fail 22; }
-        let key = s[1..p]
+        var start: usize = 0
+        if kind == 10 || kind == 11 { start = 8; }
+        else if kind != 5 && kind != 6 { fail 22; }
+        if s.len <= start || !validKV(s[start..s.len]) { fail 22; }
+        let p = start+1+(s[start] as usize)
+        let key = s[start+1..p]
         let i = lookup(key)
-        if kind == 5 {
-            if i >= 512 { fail 28; }
+        if kind == 5 || kind == 10 {
+            if i >= KV_CAP { fail 28; }
+            if preview { rememberKV(i)?; }
             put(i,key,s[p..s.len])
-        } else if i < 512 { db.used[i] = false; }
+            if kind == 10 { db.expiresMs[i] = wire.WireGetU64LE(s,0); }
+        } else if i < KV_CAP && db.state[i] == KV_LIVE {
+            if preview { rememberKV(i)?; }
+            if kind == 11 { db.expiresMs[i] = wire.WireGetU64LE(s,0); }
+            else { db.state[i] = KV_TOMB; }
+        }
+    }
+}
+
+// This batch was validated under the same lock before its WAL append.
+func persistVectors(s: []u8) -> !void {
+    var p: usize = 0
+    while p < s.len {
+        let end = p+3+(wire.WireGetU16LE(s,p+1) as usize)
+        if s[p] == 8 { upsert(s[p+3..end],false)?; }
+        p = end
     }
 }
 
@@ -451,24 +659,34 @@ func metric(i: usize) -> []u8 {
     if i == 7 { return b"published_lsn"; }
     if i == 8 { return b"base_lsn"; }
     if i == 9 { return b"leader"; }
+    if i == 11 { return b"wal_corrupt_skipped"; }
     return b"term"
 }
 
 func reading(i: usize) -> u64 {
     if i == 0 { return storage.WalAppendLSN(); }
-    if i == 1 { return db.commit_lsn; }
-    if i == 2 { return db.wal_bytes; }
-    if i == 3 { return db.fsync_count; }
+    if i == 1 { return storage.WalDurableLSN(); }
+    if i == 2 { return storage.WalBytes(); }
+    if i == 3 { return storage.WalFsyncCount(); }
     if i == 4 { return storage.TblCount() as u64; }
     if i == 5 { return vector.VecCount() as u64; }
     if i == 6 { return db.replicated_lsn; }
     if i == 7 { return db.published_lsn; }
     if i == 8 { return storage.WalBaseLSN(); }
     if i == 9 { return db.leader; }
+    if i == 11 { return storage.WalCorruptSkipped(); }
     return db.term
 }
 
-func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:rw {
+func liveKV(i: usize, now: u64) -> bool {
+    return i < KV_CAP && db.state[i] == KV_LIVE && (db.expiresMs[i] == 0 || db.expiresMs[i] > now)
+}
+
+func nowMs() -> u64 uses /clock:ro {
+    return (clock.wall_ns() as u64)/1000000
+}
+
+func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
     let k = cmd.Kind
     if k == 1 {
         if cmd.Count == 2 { return wire.RespBulk(out,s[cmd.Start[1]..cmd.End[1]]); }
@@ -478,7 +696,7 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
     if k == 7 {
         var info: [1024]u8
         var p: usize = 0
-        for j in 0..11 {
+        for j in 0..12 {
             p = copyAt(info,p,metric(j))
             info[p] = 58
             p = digits(info,p+1,reading(j))
@@ -491,17 +709,47 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
         if saved.err != 0 { return wire.RespError(out,b"checkpoint failed"); }
         return wire.RespOK(out)
     }
-    if k == 0 || k == 5 || cmd.Seconds != 0 { return wire.RespError(out,b"unsupported command or arguments"); }
+    if k == 0 { return wire.RespError(out,b"unsupported command or arguments"); }
+    let now = nowMs()
+    if k == wire.RespMGet {
+        let count = cmd.Count-1
+        out[0] = 42
+        var p = copyAt(out,digits(out,1,count as u64),b"\r\n")
+        for j in 1..cmd.Count {
+            let slot = lookup(s[cmd.Start[j]..cmd.End[j]])
+            if liveKV(slot,now) { p = p+wire.RespBulk(out[p..out.len],valueAt(slot)); }
+            else { p = p+wire.RespNull(out[p..out.len]); }
+        }
+        return p
+    }
     let key = s[cmd.Start[1]..cmd.End[1]]
     let i = lookup(key)
-    let hit = i < 512 && db.used[i]
+    let hit = liveKV(i,now)
+    if k == wire.RespTTL || k == wire.RespPTTL {
+        if !hit { return wire.RespInteger(out,-2); }
+        if db.expiresMs[i] == 0 { return wire.RespInteger(out,-1); }
+        let remaining = db.expiresMs[i]-now
+        if k == wire.RespTTL { return wire.RespInteger(out,(remaining/1000) as i64); }
+        return wire.RespInteger(out,remaining as i64)
+    }
     if k == 2 {
         if hit { return wire.RespBulk(out,valueAt(i)); }
         return wire.RespNull(out)
     }
     if db.follower { return wire.RespReadonly(out,b"write requires leader"); }
+    if cmd.Millis > 0x7fffffffffffffffu64-now { return wire.RespError(out,b"invalid expiry"); }
+    if k == wire.RespExpire || k == wire.RespPExpire {
+        if !hit { return wire.RespInteger(out,0); }
+        let changed = writeTimedKV(11,key,b"",now+cmd.Millis)
+        if changed.err == 113 { return wire.RespError(out,b"no quorum"); }
+        if changed.err != 0 { return wire.RespError(out,b"expire failed"); }
+        return wire.RespInteger(out,1)
+    }
+    var kind: u8 = 5
+    var deadline: u64 = 0
     if k == 4 {
         let removed = writeKV(6,key,b"")
+        if removed.err == 113 { return wire.RespError(out,b"no quorum"); }
         if removed.err != 0 { return wire.RespError(out,b"delete failed"); }
         if hit { return wire.RespInteger(out,1); }
         return wire.RespInteger(out,0)
@@ -514,11 +762,15 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
             n = v.val+1
         }
         let end = wire.RespInteger(out,n)
-        let added = writeKV(5,key,out[1..end-2])
+        if hit && db.expiresMs[i] != 0 { kind = 10; deadline = db.expiresMs[i]; }
+        let added = writeTimedKV(kind,key,out[1..end-2],deadline)
+        if added.err == 113 { return wire.RespError(out,b"no quorum"); }
         if added.err != 0 { return wire.RespError(out,b"increment failed"); }
         return end
     }
-    let saved = writeKV(5,key,s[cmd.Start[2]..cmd.End[2]])
+    if cmd.Millis > 0 { kind = 10; deadline = now+cmd.Millis; }
+    let saved = writeTimedKV(kind,key,s[cmd.Start[2]..cmd.End[2]],deadline)
+    if saved.err == 113 { return wire.RespError(out,b"no quorum"); }
     if saved.err != 0 { return wire.RespError(out,b"write failed"); }
     return wire.RespOK(out)
 }
@@ -598,14 +850,14 @@ func pairHeader(mut out: []mut u8, a: []u8, b: []u8) -> usize {
 
 func status(mut out: []mut u8) -> usize {
     var p = pairHeader(out,b"name",b"value")
-    for i in 0..11 {
+    for i in 0..12 {
         let start = p
         p = beginRow(out,p,68,2)
         p = field(out,p,metric(i))
         p = numeric(out,p,reading(i))
         be(out,start+1,p-start-1)
     }
-    return selected(out,p,11)
+    return selected(out,p,12)
 }
 
 func search(s: []u8, mut out: []mut u8) -> !usize {
@@ -614,7 +866,6 @@ func search(s: []u8, mut out: []mut u8) -> !usize {
     if !take(s,b",") { fail 22; }
     let k = number(nextToken(s))?
     if k == 0 || k > 64 || !take(s,b",") || !take(s,b"[") { fail 22; }
-    var lut: [512]f32
     var n: usize = 0
     while true {
         if n >= 512 { fail 22; }
@@ -667,14 +918,124 @@ func stripQual(s: []u8) -> []u8 {
     return s
 }
 
-func selectJoin(s: []u8, leftTid: i32, explain: bool, mut out: []mut u8) -> !usize {
+// Sort positions rather than moving table rows or separating join pairs.
+var (
+    positions: [8192]u32
+    sortScratch: [8192]u32
+    sortCol: i32
+    sortJoin: bool
+    sortRight: bool
+    sortNumber: bool
+    sortDesc: bool
+    describing: bool
+)
+
+func compareCell(a: i32, b: i32) -> i32 {
+    if a == b { return 0; }
+    if a < 0 { return 1; }
+    if b < 0 { return -1; }
+    var x: [64]u8
+    var y: [64]u8
+    let nx = storage.TblGetCell(a,sortCol,x)
+    let ny = storage.TblGetCell(b,sortCol,y)
+    if sortNumber && nx > 0 && ny > 0 {
+        let ax = signed(x[0..nx])
+        let by = signed(y[0..ny])
+        if ax.val < by.val { return -1; }
+        if ax.val > by.val { return 1; }
+        return 0
+    }
+    for i in 0..nx {
+        if i == ny || x[i] > y[i] { return 1; }
+        if x[i] < y[i] { return -1; }
+    }
+    if nx < ny { return -1; }
+    return 0
+}
+
+func beforeRow(a: u32, b: u32) -> bool {
+    var x = queryRows[a] as i32
+    var y = queryRows[b] as i32
+    if sortJoin {
+        x = joinLeft[a] as i32
+        y = joinLeft[b] as i32
+        if sortRight { x = joinRight[a]; y = joinRight[b]; }
+    }
+    let cmp = compareCell(x,y)
+    if cmp != 0 {
+        if sortDesc { return cmp > 0; }
+        return cmp < 0
+    }
+    if !sortJoin { return x < y; }
+    if joinLeft[a] != joinLeft[b] { return joinLeft[a] < joinLeft[b]; }
+    return joinRight[a] < joinRight[b]
+}
+
+func sortRows(n: usize) {
+    var width: usize = 1
+    while width < n {
+        var start: usize = 0
+        while start < n {
+            var mid = start+width
+            if mid > n { mid = n; }
+            var end = mid+width
+            if end > n { end = n; }
+            var a = start
+            var b = mid
+            for i in start..end {
+                if b == end || (a < mid && beforeRow(positions[a],positions[b])) {
+                    sortScratch[i] = positions[a]
+                    a = a+1
+                } else {
+                    sortScratch[i] = positions[b]
+                    b = b+1
+                }
+            }
+            start = end
+        }
+        for j in 0..n { positions[j] = sortScratch[j]; }
+        width = width*2
+    }
+}
+
+func orderRows(s: []u8, left: i32, right: i32, n: usize) -> !usize {
+    let ordered = take(s,b"order")
+    if ordered {
+        if !take(s,b"by") { fail 22; }
+        let token = nextToken(s)
+        let name = stripQual(token)
+        var tid = left
+        if token.len != name.len {
+            tid = storage.TblFind(token[0..token.len-name.len-1])
+            if tid < 0 || (tid != left && tid != right) { fail 22; }
+        } else if storage.TblFindCol(left,name) < 0 { tid = right; }
+        sortCol = storage.TblFindCol(tid,name)
+        if sortCol < 0 { fail 22; }
+        sortJoin = right >= 0
+        sortRight = tid == right
+        sortNumber = storage.TblColPgOid(tid,sortCol) == 20
+        sortDesc = take(s,b"desc")
+        if !sortDesc { take(s,b"asc"); }
+    }
+    var count = n
+    if take(s,b"limit") {
+        let limit = number(nextToken(s))?
+        if limit < (n as u64) { count = limit as usize; }
+    }
+    if !done(s) { fail 22; }
+    if describing { return 0; }
+    for i in 0..n { positions[i] = i as u32; }
+    if ordered && count > 0 { sortRows(n); }
+    return count
+}
+
+func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mut u8) -> !usize {
     let rightName = nextToken(s)
     let rightTid = storage.TblFind(rightName)
     if rightTid < 0 || !take(s,b"on") { fail 22; }
     let ltok = stripQual(nextToken(s))
     if !take(s,b"=") { fail 22; }
     let rtok = stripQual(nextToken(s))
-    if !done(s) { fail 22; }
     var lcid = storage.TblFindCol(leftTid,ltok)
     var rcid = storage.TblFindCol(rightTid,rtok)
     if lcid < 0 || rcid < 0 {
@@ -682,14 +1043,16 @@ func selectJoin(s: []u8, leftTid: i32, explain: bool, mut out: []mut u8) -> !usi
         rcid = storage.TblFindCol(rightTid,ltok)
     }
     if lcid < 0 || rcid < 0 { fail 22; }
+    var matches: usize = 0
+    if !explain && !describing {
+        matches = storage.TblSelectJoin(leftTid,lcid,rightTid,rcid,outer,joinLeft,joinRight) as usize
+    }
+    let n = orderRows(s,leftTid,rightTid,matches)?
     if explain {
         var plan: [256]u8
-        let size = storage.TblExplainJoin(leftTid,lcid,rightTid,rcid,false,plan)
+        let size = storage.TblExplainJoin(leftTid,lcid,rightTid,rcid,outer,plan)
         return single(out,b"QUERY PLAN",plan[0..size],true)
     }
-    var outL: [1024]u32
-    var outR: [1024]i32
-    let n = storage.TblSelectJoin(leftTid,lcid,rightTid,rcid,false,outL,outR) as usize
     var lcols: usize = 0
     var rcols: usize = 0
     while lcols < 8 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
@@ -700,18 +1063,19 @@ func selectJoin(s: []u8, leftTid: i32, explain: bool, mut out: []mut u8) -> !usi
     for j in 0..rcols { p = column(out,p,storage.TblColumnName(rightTid,j as i32),storage.TblColPgOid(rightTid,j as i32)); }
     be(out,1,p-1)
     var cell: [64]u8
-    for r in 0..n {
+    for pos in 0..n {
+        let r = positions[pos]
         if p + 7 + (lcols+rcols)*68 + 64 > out.len { fail 28; }
         let base = p
         p = beginRow(out,p,68,lcols+rcols)
         for i in 0..lcols {
-            let size = storage.TblGetCell(outL[r] as i32,i as i32,cell)
+            let size = storage.TblGetCell(joinLeft[r] as i32,i as i32,cell)
             p = field(out,p,cell[0..size])
         }
         for j in 0..rcols {
-            if outR[r] < 0 { p = field(out,p,b""); }
+            if joinRight[r] < 0 { be(out,p,0xffffffff); p = p+4; }
             else {
-                let size = storage.TblGetCell(outR[r],j as i32,cell)
+                let size = storage.TblGetCell(joinRight[r],j as i32,cell)
                 p = field(out,p,cell[0..size])
             }
         }
@@ -720,7 +1084,7 @@ func selectJoin(s: []u8, leftTid: i32, explain: bool, mut out: []mut u8) -> !usi
     return selected(out,p,n)
 }
 
-func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
+func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize uses /clock:ro {
     let start = cursor
     let star = take(s,b"*")
     var count: usize = 0
@@ -741,15 +1105,18 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
         if !star && (count != 1 || !take(s,b"v")) { fail 22; }
         track(tx,1,storage.TxHashBytes(key))?
         let slot = lookup(key)
-        if slot < 512 && db.used[slot] { return single(out,b"v",valueAt(slot),true); }
+        if liveKV(slot,nowMs()) { return single(out,b"v",valueAt(slot),true); }
         return single(out,b"v",b"",false)
     }
     let tid = storage.TblFind(name)
     if tid < 0 { fail 22; }
     track(tx,2,0)?
     let suffix = cursor
-    if take(s,b"join") || (take(s,b"inner") && take(s,b"join")) {
-        return selectJoin(s,tid,explain,out)?
+    let outer = take(s,b"left")
+    if outer { take(s,b"outer"); }
+    else { take(s,b"inner"); }
+    if take(s,b"join") {
+        return selectJoin(s,tid,outer,explain,out)?
     }
     cursor = suffix
     var cols: [8]i32
@@ -767,7 +1134,6 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
         }
     }
     cursor = suffix
-    var rows: [1024]u32
     var n: usize = 0
     var filter: i32 = -1
     if take(s,b"where") {
@@ -775,9 +1141,9 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
         if filter < 0 || !take(s,b"=") { fail 22; }
         let val = nextToken(s)
         if eof { fail 22; }
-        n = storage.TblSelectEq(tid,filter,val,rows) as usize
-    } else { n = storage.TblScan(tid,rows); }
-    if !done(s) { fail 22; }
+        n = storage.TblSelectEq(tid,filter,val,queryRows) as usize
+    } else { n = storage.TblScan(tid,queryRows); }
+    n = orderRows(s,tid,-1,n)?
     if explain {
         var plan: [256]u8
         if filter < 0 { return single(out,b"QUERY PLAN",b"Seq Scan",true); }
@@ -791,12 +1157,13 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
     }
     be(out,1,p-1)
     var cell: [64]u8
-    for r in 0..n {
+    for pos in 0..n {
+        let r = positions[pos]
         if p + 7 + count*68 + 64 > out.len { fail 28; }
         let base = p
         p = beginRow(out,p,68,count)
         for j in 0..count {
-            let size = storage.TblGetCell(rows[r] as i32,cols[j],cell)
+            let size = storage.TblGetCell(queryRows[r] as i32,cols[j],cell)
             p = field(out,p,cell[0..size])
         }
         be(out,base+1,p-base-1)
@@ -823,23 +1190,86 @@ func qirRead(s: []u8, mut out: []mut u8) -> !usize uses /clock:ro {
     return selected(out,p,count as usize)
 }
 
-// Writes are applied under the lock. The caller restores the saved image
-// after a staged statement or any error. A batch is a single WAL record.
+// The lock covers the whole preview. Keep the first value of each
+// touched slot, including a possible 33rd write before SSI rejects it.
+struct SavedKV {
+    slot: usize,
+    deadline: u64,
+    keyLen: usize,
+    key: [64]u8,
+    state: u8,
+    size: usize,
+    value: [256]u8,
+}
+var (
+    savedKV: [33]SavedKV
+    savedCount: usize = 0
+    preview: bool = false
+    stagedVectors: bool = false
+)
+
+func rememberKV(i: usize) -> !void {
+    for j in 0..savedCount { if savedKV[j].slot == i { return; } }
+    if savedCount == 33 { fail 28; }
+    savedKV[savedCount].slot = i
+    savedKV[savedCount].deadline = db.expiresMs[i]
+    savedKV[savedCount].state = db.state[i]
+    if db.state[i] == KV_LIVE {
+        savedKV[savedCount].keyLen = copyAt(savedKV[savedCount].key,0,keyAt(i))
+        savedKV[savedCount].size = copyAt(savedKV[savedCount].value,0,valueAt(i))
+    }
+    savedCount = savedCount+1
+}
+
+func undoPreview() -> !void {
+    storage.TblUndo()
+    for j in 0..savedCount {
+        let i = savedKV[j].slot
+        db.state[i] = savedKV[j].state
+        if db.state[i] == KV_LIVE {
+            put(i,savedKV[j].key[0..savedKV[j].keyLen],savedKV[j].value[0..savedKV[j].size])
+            db.expiresMs[i] = savedKV[j].deadline
+        }
+    }
+    // Only staged reads materialize vector changes. The durable commands
+    // stay untouched, including when a transaction adds a new vector.
+    if stagedVectors {
+        vector.VecReset()
+        for i in 0..64 {
+            let n = db.vecSize[i]
+            if n > 0 { upsert(db.vectors[i*1024..i*1024+n],false)?; }
+        }
+    }
+}
+
 func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> !void uses /fs:rw {
     if db.follower { fail 30; }
+    if describing { fail 22; }
     let p = clients[id].pending
-    if p+3+payload.len > 65000 { fail 28; }
-    applyRecord(kind,payload)?
+    if p+3+payload.len > 32768 { fail 28; }
+    if kind == 8 { upsert(payload,true)?; }
+    else { applyEntry(kind,payload)?; }
     var tx = clients[id].tx
     if tx < 0 { tx = storage.TxBegin(); }
     if tx < 0 { fail 28; }
-    if storage.TxStagePut(tx,keyKind,0,hash,b"") != 0 {
+    var staged: i32 = 0
+    if kind == 9 {
+        let victim = payload[4..4+(payload[3] as usize)]
+        staged = storage.TxStageDel(tx,1,0,storage.TxHashBytes(victim))
+    }
+    if staged != 0 || storage.TxStagePut(tx,keyKind,0,hash,b"") != 0 {
         if clients[id].tx < 0 { storage.TxRollback(tx); }
         fail 28
     }
     if clients[id].tx < 0 {
         certify(tx)?
         appendRecord(kind,payload)?
+        if peerCount == 0 && kind == 8 {
+            preview = false
+            upsert(payload,false)?
+        }
+    } else if kind == 9 {
+        clients[id].pending = copyAt(clients[id].batch,p,payload)
     } else {
         clients[id].batch[p] = kind
         wire.WirePutU16LE(clients[id].batch,p+1,payload.len as u16)
@@ -859,8 +1289,21 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /cl
         if eof || !done(s) { fail 22; }
         var buf: [321]u8
         let n = packKV(buf,key,val)?
-        change(id,5,buf[0..n],1,storage.TxHashBytes(key))?
+        if lookup(key) == KV_CAP {
+            var batch: [400]u8
+            let size = reclaimBatch(5,buf[0..n],nowMs(),batch)?
+            change(id,9,batch[0..size],1,storage.TxHashBytes(key))?
+        } else { change(id,5,buf[0..n],1,storage.TxHashBytes(key))?; }
         return complete(out,0,b"SET")
+    }
+    let update = take(s,b"update")
+    if update || take(s,b"delete") {
+        change(id,7,s,2,0)?
+        var tag: [32]u8
+        if update { copyAt(tag,0,b"UPDATE "); }
+        else { copyAt(tag,0,b"DELETE "); }
+        let end = digits(tag,7,affected as u64)
+        return complete(out,0,tag[0..end])
     }
     let create = take(s,b"create")
     if create || take(s,b"insert") {
@@ -883,7 +1326,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /cl
     if select {
         if take(s,b"version") {
             if !take(s,b"(") || !take(s,b")") || !done(s) { fail 22; }
-            return single(out,b"version",b"DeltaDB 0.2.0 (pure Kuda)",true)
+            return single(out,b"version",b"DeltaDB 0.3.0 (pure Kuda)",true)
         }
         let result = selectTable(s,tx,explain,out)
         if result.err == 0 { return result.val; }
@@ -922,8 +1365,13 @@ func runQuery(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clo
             if pending > 0 && db.follower { storage.TxRollback(tx); fail 30; }
             certify(tx)?
             if pending > 0 {
-                applyBatch(clients[id].batch[0..pending])?
-                appendRecord(9,clients[id].batch[0..pending])?
+                let batch = clients[id].batch[0..pending]
+                applyBatch(batch)?
+                appendRecord(9,batch)?
+                if peerCount == 0 && stagedVectors {
+                    preview = false
+                    persistVectors(batch)?
+                }
             }
         }
         return complete(out,0,b"COMMIT")
@@ -941,27 +1389,25 @@ func runQuery(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clo
 }
 
 func pgQuery(id: usize, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
-    // Ordinary SELECTs need no undo image unless staged changes are visible.
-    cursor = 0
-    if clients[id].pending == 0 && take(s,b"select") && !take(s,b"vec_upsert") {
-        let read = runQuery(id,s,out)
-        if read.err == 0 { return read.val; }
-        return queryError(id,read.err,out)
-    }
-    let image = encode()
-    if image.err != 0 { return pgError(out,b"53100",b"snapshot full"); }
+    storage.TblSavepoint()
+    savedCount = 0
+    stagedVectors = false
+    preview = true
     let res = runQuery(id,s,out)
-    if res.err != 0 || (clients[id].tx >= 0 && clients[id].pending > 0) {
-        let restored = decode(snapshot[0..image.val])
-        if restored.err != 0 { return pgError(out,b"XX000",b"restore failed"); }
-    }
+    preview = false
+    if peerCount > 0 || res.err != 0 || clients[id].tx >= 0 {
+        let restored = undoPreview()
+        if restored.err != 0 { halted = true; return pgError(out,b"XX000",b"restore failed"); }
+    } else { storage.TblRelease(); }
     if res.err == 0 { return res.val; }
     return queryError(id,res.err,out)
 }
 
 func queryError(id: usize, err: i32, mut out: []mut u8) -> usize {
     clients[id].failed = clients[id].tx >= 0
+    if err == 23505 { return pgError(out,b"23505",b"duplicate primary key"); }
     if err == 40001 { return pgError(out,b"40001",b"serialization failure"); }
+    if err == 113 { return pgError(out,b"58030",b"no quorum"); }
     if err == 30 { return pgError(out,b"25006",b"write requires leader"); }
     if err == 25 { return pgError(out,b"25P02",b"transaction aborted"); }
     if err == 28 { return pgError(out,b"53100",b"capacity exceeded"); }
@@ -987,7 +1433,37 @@ func receive(fd: i32, mut dst: []mut u8) -> !void uses /net/tcp:rw, /clock:ro {
     }
 }
 
-func pgSession(fd: i32, id: usize, lock: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+// Both wire protocols compare fixed-width buffers. The marker distinguishes
+// trailing zero bytes from padding. Only startup reads the secret length.
+func constTimeEq(a: []u8, b: []u8) -> bool {
+    var diff: u8 = 0
+    if a.len != b.len { diff = 1; }
+    var n = a.len
+    if b.len > n { n = b.len; }
+    for i in 0..n {
+        var x: u8 = 0
+        var y: u8 = 0
+        if i < a.len { x = a[i]; }
+        if i < b.len { y = b[i]; }
+        diff = diff | (x ^ y)
+    }
+    return diff == 0
+}
+
+func passwordMatches(candidate: []u8, mut scratch: []mut u8) -> bool {
+    if candidate.len >= PASSWORD_CAP { return false; }
+    for i in 0..PASSWORD_CAP { scratch[i] = 0; }
+    copyAt(scratch,0,candidate)
+    scratch[candidate.len] = 1
+    return constTimeEq(password,scratch[0..PASSWORD_CAP])
+}
+
+func pgPasswordValid(frame: []u8, mut scratch: []mut u8) -> bool {
+    if frame.len < 6 || frame[0] != 112 || frame[frame.len-1] != 0 { return false; }
+    return passwordMatches(frame[5..frame.len-1],scratch)
+}
+
+func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
     while true {
         receive(fd,buf[0..4])?
         let n = readBE(buf,0)
@@ -998,6 +1474,22 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, mut buf: []mut u8, mut out: [
         if code != 80877103 || n != 8 { fail 22; }
         send(fd,b"N")?
     }
+    if passwordSet {
+        send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x03")?
+        receive(fd,buf[0..5])?
+        let length = readBE(buf,1)
+        var valid = false
+        if length >= 5 && length < buf.len {
+            receive(fd,buf[5..length+1])?
+            valid = pgPasswordValid(buf[0..length+1],out)
+        }
+        if !valid {
+            let err = pgError(out,b"28P01",b"invalid password")
+            send(fd,out[0..err])?
+            return
+        }
+    }
+    resetPrepared(id-16)
     send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I")?
     while true {
         receive(fd,buf[0..5])?
@@ -1006,20 +1498,24 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, mut buf: []mut u8, mut out: [
         if buf[0] == 88 { break; }
         receive(fd,buf[5..n+1])?
         var size: usize = 0
+        var permit: u8 = 0
+        if peerCount > 0 { permit = <-gate; }
         let token = <-lock
-        if buf[0] == 81 && n >= 5 && buf[n] == 0 {
-            size = pgQuery(id,buf[5..n],out)
-        } else { size = pgError(out,b"42601",b"expected simple query"); }
-        var state: u8 = 73
-        if clients[id].tx >= 0 { state = 84; }
-        if clients[id].failed { state = 69; }
+        let before = storage.WalDurableLSN()
+        size = pgMessage(id,buf[0],buf[5..n+1],out)
+        if peerCount > 0 && storage.WalDurableLSN() > before {
+            let err = confirmWrite(lock)
+            if err != 0 { size = queryError(id,err,out); }
+        }
+        if peerCount > 0 { gate <- permit; }
+        size = pgFinish(id,buf[0],size,out)
         lock <- token
-        let ready = wire.PgwEncodeReady(state,out[size..out.len])
-        send(fd,out[0..size+ready])?
+        if size > 0 { send(fd,out[0..size])?; }
     }
 }
 
-func respSession(fd: i32, lock: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+    var authed = !passwordSet
     var size: usize = 0
     while true {
         if size == buf.len {
@@ -1040,11 +1536,37 @@ func respSession(fd: i32, lock: chan<u8>, mut buf: []mut u8, mut out: []mut u8) 
             var cmd: wire.RespCommand
             let kind = wire.RespParse(buf[p..size],&mut cmd)
             if cmd.Consumed == 0 { break; }
+            if kind == wire.RespQuit { send(fd,b"+OK\r\n")?; return; }
+            if kind == wire.RespAuth {
+                let last = cmd.Count-1
+                if passwordMatches(buf[p+cmd.Start[last]..p+cmd.End[last]],out) {
+                    authed = true
+                    send(fd,b"+OK\r\n")?
+                } else { send(fd,b"-WRONGPASS invalid username-password pair\r\n")?; }
+                p = p+cmd.Consumed
+                continue
+            }
+            if !authed {
+                send(fd,b"-NOAUTH Authentication required.\r\n")?
+                p = p+cmd.Consumed
+                continue
+            }
+            var permit: u8 = 0
+            if peerCount > 0 { permit = <-gate; }
             let token = <-lock
-            let len = resp(buf[p..size],&cmd,out)
+            let before = storage.WalDurableLSN()
+            var len: usize = 0
+            if halted { len = wire.RespError(out,b"storage failure"); }
+            else { len = resp(buf[p..size],&cmd,out); }
+            if peerCount > 0 && storage.WalDurableLSN() > before {
+                let err = confirmWrite(lock)
+                if err == 30 { len = wire.RespReadonly(out,b"write requires leader"); }
+                else if err == 113 { len = wire.RespError(out,b"no quorum"); }
+                else if err != 0 { len = wire.RespError(out,b"storage failure"); }
+            }
+            if peerCount > 0 { gate <- permit; }
             lock <- token
             send(fd,out[0..len])?
-            if kind == 10 { return; }
             p = p+cmd.Consumed
         }
         size = size-p
@@ -1060,314 +1582,284 @@ func peerAddr(p: usize) -> str {
     return peerAddrData[p*64..p*64+peerAddrLen[p]].as_str()
 }
 
-func updateQuorum() {
-    let total = peerCount + 1
-    var best = db.replicated_lsn
-    for i in 0..peerCount {
-        let cand = peerMatch[i]
-        if cand > db.commit_lsn || cand <= best { continue; }
-        var acks: usize = 1
-        for j in 0..peerCount {
-            if peerMatch[j] >= cand { acks = acks + 1; }
-        }
-        if acks * 2 > total { best = cand; }
-    }
-    if best > db.replicated_lsn { db.replicated_lsn = best; }
-    if db.replicated_lsn > db.published_lsn { db.published_lsn = db.replicated_lsn; }
+// Term and vote transitions become visible only after directory sync.
+func stepDown(term: u64) -> !void uses /fs:rw, /clock:ro {
+    storage.RaftSaveMeta(term,0)?
+    db.term = term
+    votedFor = 0
+    db.leader = 0
+    db.follower = true
+    electionDeadline = (clock.mono_ns() as u64)+electionTimeoutNs()
 }
 
-func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> u8 uses /fs:rw, /clock:ro {
-    let now = clock.mono_ns() as u64
+func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, commit: u64, payload: []u8) -> !u8 uses /fs:rw, /clock:ro {
     if term < db.term { return 0; }
-    if term > db.term {
-        db.term = term
-        db.leader = 0
-        db.follower = true
-        votedFor = 0
-    }
+    if term > db.term { stepDown(term)?; }
+    if from == 0 || from == node || logTerm > term { return 0; }
+    let deadline = (clock.mono_ns() as u64)+electionTimeoutNs()+250000000
+    let last = storage.WalDurableLSN()
     if k == 1 {
-        if (votedFor != 0 && votedFor != from) { return 0; }
-        if log_term < db.last_log_term || (log_term == db.last_log_term && index < db.commit_lsn) { return 0; }
+        if votedFor != 0 && votedFor != from { return 0; }
+        if logTerm < db.last_log_term || (logTerm == db.last_log_term && index < last) { return 0; }
+        storage.RaftSaveMeta(term,from)?
         votedFor = from
-        electionDeadline = now + electionTimeoutNs() + 250000000
+        electionDeadline = deadline
         return 1
     }
-    if k == 2 || k == 5 {
-        db.leader = from
-        db.follower = from != node
-        electionDeadline = now + electionTimeoutNs() + 250000000
-        if k == 2 && payload.len == 0 {
-            if index > db.commit_lsn { return 0; }
-            var c = commit
-            if c > db.commit_lsn { c = db.commit_lsn; }
-            if c > db.published_lsn { db.published_lsn = c; }
+    if k != 2 && k != 3 { return 0; }
+    if db.leader != 0 && db.leader != from { return 0; }
+    db.leader = from
+    db.follower = true
+    electionDeadline = deadline
+    if k == 3 {
+        if index > commit || index < db.commit_lsn { return 0; }
+        if index == db.commit_lsn {
+            let local = storage.WalTermAt(index)?
+            if local != logTerm { return 0; }
             return 1
         }
-        if k == 5 && payload.len >= 1 {
-            if index <= db.commit_lsn { return 1; }
-            if index != db.commit_lsn + 1 { return 0; }
-            let undo = encode()
-            if undo.err != 0 { return 0; }
-            let rkind = payload[0]
-            let rbody = payload[1..payload.len]
-            var appErr: i32 = 0
-            if rkind == 9 {
-                let res = applyBatch(rbody)
-                appErr = res.err
-            } else {
-                let res = applyRecord(rkind, rbody)
-                appErr = res.err
-            }
-            if appErr != 0 {
-                let _rest = decode(snapshot[0..undo.val])
-                return 0
-            }
-            let wr = appendRecord(rkind, rbody)
-            if wr.err != 0 {
-                let _rest = decode(snapshot[0..undo.val])
-                return 0
-            }
-            db.last_log_term = log_term
-            var c = commit
-            if c > db.commit_lsn { c = db.commit_lsn; }
-            if c > db.published_lsn { db.published_lsn = c; }
-            return 1
+        let undo = encode()?
+        let decoded = decode(payload)
+        if decoded.err != 0 {
+            decode(snapshot[0..undo])?
+            return 0
         }
+        if last > db.commit_lsn { storage.WalTruncateFrom(db.commit_lsn+1)?; }
+        storage.WalInstallSnapshot(dataDir,"state.snap",index,logTerm,payload)?
+        markCommitted(index)
+        refreshLog()?
+        return 1
+    }
+
+    // AppendEntries carries prev_index and prev_term in the header.
+    // A nonempty body starts with entry_term (u64 LE) and WAL kind.
+    if index > last || index < storage.WalBaseLSN() { return 0; }
+    let prev = storage.WalTermAt(index)?
+    if logTerm != prev { return 0; }
+    var matched = index
+    if payload.len > 0 {
+        if payload.len < 9 || payload.len > 65465 || index == 0xffffffffffffffffu64 { return 0; }
+        let entryTerm = wire.WireGetU64LE(payload,0)
+        let kind = payload[8]
+        if entryTerm > term || entryTerm < prev || kind < 5 || kind > 11 { return 0; }
+        matched = index+1
+        if matched <= last {
+            let existing = storage.WalTermAt(matched)?
+            if existing != entryTerm {
+                if matched <= db.commit_lsn { return 0; }
+                storage.WalTruncateFrom(matched)?
+            }
+        }
+        if matched > storage.WalDurableLSN() {
+            let _seq = storage.WalAppendDurable(kind,entryTerm,payload[9..payload.len])?
+            refreshLog()?
+        }
+    }
+    if commit < matched { matched = commit; }
+    publishThrough(matched)?
+    return 1
+}
+
+func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+    var h: [56]u8
+    let n = raft.RaftReceive(fd,5000,h,rpc)?
+    if h[5] == 4 { return; }
+    let index = wire.WireGetU64LE(h,32)
+    let logTerm = wire.WireGetU64LE(h,40)
+    let token = <-lock
+    if halted { lock <- token; fail 5; }
+    let res = applyRaftRequest(h[5],wire.WireGetU64LE(h,16),wire.WireGetU64LE(h,24),index,logTerm,wire.WireGetU64LE(h,48),rpc[0..n as usize])
+    if res.err != 0 {
+        halted = true
+        lock <- token
+        fail res.err
+    }
+    var reply: [1]u8
+    reply[0] = res.val
+    var matched = index
+    var matchedTerm = logTerm
+    if res.val == 1 && h[5] == 2 && n > 0 {
+        matched = index+1
+        matchedTerm = wire.WireGetU64LE(rpc,0)
+    }
+    let current = db.term
+    let committed = db.commit_lsn
+    lock <- token
+    raft.RaftNetSendFrame(fd,4,current,node,matched,matchedTerm,committed,reply)?
+}
+
+func exchange(p: usize, kind: u8, term: u64, index: u64, logTerm: u64, commit: u64, data: []u8, mut h: []mut u8) -> !u8 uses /net/tcp:rw, /clock:ro {
+    let fd = raft.RaftNetDial(peerAddr(p))?
+    defer net.close(fd)
+    raft.RaftNetSendFrame(fd,kind,term,node,index,logTerm,commit,data)?
+    var reply: [1]u8
+    let n = raft.RaftReceive(fd,200,h,reply)?
+    if h[5] != 4 || n != 1 { fail 22; }
+    return reply[0]
+}
+
+// The outbound gate protects outBuf and serializes proposals. Inbound
+// requests take only lock. Always reacquire it before inspecting the reply.
+func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, size: usize) -> !u64 uses /net/tcp:rw, /clock:ro, /fs:rw {
+    let term = db.term
+    let commit = db.commit_lsn
+    var h: [56]u8
+    lock <- 1
+    let res = exchange(p,kind,term,index,logTerm,commit,outBuf[0..size],h)
+    let _token = <-lock
+    if halted { fail 5; }
+    if res.err == 0 {
+        let remote = wire.WireGetU64LE(h,16)
+        if remote > db.term { stepDown(remote)?; }
+    }
+    if db.term != term || (kind != 1 && db.follower) || (kind == 1 && db.leader != 0) { fail 30; }
+    if res.err != 0 || wire.WireGetU64LE(h,16) != term { return 0; }
+    let id = wire.WireGetU64LE(h,24)
+    if id == 0 || id == node { return 0; }
+    if res.val != 1 {
+        if kind == 2 && peerNext[p] > 1 { peerNext[p] = peerNext[p]-1; }
         return 0
     }
-    if k == 3 {
-        db.leader = from
-        db.follower = from != node
-        electionDeadline = now + electionTimeoutNs() + 250000000
-        if index <= db.commit_lsn { return 1; }
-        let undo = encode()
-        if undo.err != 0 { return 0; }
-        let dec = decode(payload)
-        if dec.err != 0 {
-            let _rest = decode(snapshot[0..undo.val])
-            return 0
-        }
-        let inst = storage.WalInstallSnapshot(dataDir, "state.snap", index, payload)
-        if inst.err != 0 {
-            let _rest = decode(snapshot[0..undo.val])
-            return 0
-        }
-        db.commit_lsn = storage.WalDurableLSN()
-        db.wal_bytes = storage.WalBytes()
-        db.fsync_count = storage.WalFsyncCount()
-        db.last_log_term = log_term
-        db.replicated_lsn = index
-        var c = commit
-        if c > index { c = index; }
-        db.published_lsn = c
-        return 1
+    if kind == 1 { return id; }
+    var matched = index
+    var expected = logTerm
+    if kind == 2 && size > 0 {
+        matched = index+1
+        expected = wire.WireGetU64LE(outBuf,0)
     }
-    return 0
+    if wire.WireGetU64LE(h,32) != matched || wire.WireGetU64LE(h,40) != expected { return 0; }
+    peerNext[p] = matched+1
+    return id
 }
 
-// Inbound Raft RPC listener. Handles RequestVote (1), heartbeat (2),
-// InstallSnapshot (3), and AppendWalEntry (5).
-func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
-    while true {
-        let n = raft.RaftNetRecvFrame(fd,5000,rpc)?
-        let k = raft.RaftNetKind()
-        if k == 4 { break; }
-        let term = raft.RaftNetTerm()
-        let from = raft.RaftNetFrom()
-        let index = raft.RaftNetIndex()
-        let log_term = raft.RaftNetLogTerm()
-        let commit = raft.RaftNetCommit()
-        let token = <-lock
-        var reply: [1]u8
-        reply[0] = applyRaftRequest(k,term,from,index,log_term,commit,rpc[0..n as usize])
-        let current = db.term
-        let curIdx = db.commit_lsn
-        let curLogTerm = db.last_log_term
-        let curCommit = db.published_lsn
-        lock <- token
-        raft.RaftNetSendFrame(fd,4,current,node,curIdx,curLogTerm,curCommit,reply)?
+func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> !u64 uses /net/tcp:rw, /clock:ro, /fs:rw {
+    let next = peerNext[p]
+    let base = storage.WalBaseLSN()
+    if next <= base {
+        let n = storage.WalLoadCheckpoint(dataDir,outBuf)?
+        if n <= 0 { fail 5; }
+        let term = storage.WalTermAt(base)?
+        return requestPeer(lock,p,3,base,term,n as usize)?
+    }
+    let prev = storage.WalTermAt(next-1)?
+    var size: usize = 0
+    if next <= target {
+        let term = storage.WalTermAt(next)?
+        var kind: u8 = 0
+        let n = storage.WalReadSeq(next,&mut kind,outBuf[9..65536])?
+        if n < 0 { fail 5; }
+        wire.WirePutU64LE(outBuf,0,term)
+        outBuf[8] = kind
+        size = 9+(n as usize)
+    }
+    return requestPeer(lock,p,2,next-1,prev,size)?
+}
+
+func replicate(lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+    let target = storage.WalDurableLSN()
+    var seen: [5]u64
+    seen[0] = node
+    var acks: usize = 1
+    for p in 0..peerCount {
+        let id = replicatePeer(lock,p,target)?
+        if id != 0 && peerNext[p] == target+1 {
+            acks = raft.ReplCountVote(seen,acks,id)
+        }
+    }
+    heartbeatAt = (clock.mono_ns() as u64)+50000000
+    finishRound(target,acks)?
+}
+
+func finishRound(target: u64, acks: usize) -> !void uses /fs:rw {
+    if db.follower { fail 30; }
+    if target > db.commit_lsn {
+        if acks < (peerCount+1)/2+1 || db.last_log_term != db.term { fail 113; }
+        publishThrough(target)?
+        heartbeatAt = 0
     }
 }
 
-func sendPeerRPC(addr: str, kind: u8, term: u64, index: u64, log_term: u64, commit: u64, payload: []u8, timeout_ms: u32, mut replyTerm: &mut u64, mut okOut: &mut u8) -> bool uses /net/tcp:rw, /clock:ro {
-    let conn = raft.RaftNetDial(addr)
-    if conn.err != 0 { return false; }
-    let fd = conn.val
-    defer net.close(fd)
-    let sent = raft.RaftNetSendFrame(fd,kind,term,node,index,log_term,commit,payload)
-    if sent.err != 0 { return false; }
-    var rb: [64]u8
-    let got = raft.RaftNetRecvFrame(fd,timeout_ms,rb)
-    if got.err != 0 || raft.RaftNetKind() != 4 || got.val < 1 { return false; }
-    let rt = replyTerm as *mut u64
-    let okp = okOut as *mut u8
-    rt[0] = raft.RaftNetTerm()
-    okp[0] = rb[0]
-    return true
+func confirmWrite(lock: chan<u8>) -> i32 uses /net/tcp:rw, /clock:ro, /fs:rw {
+    let result = replicate(lock)
+    if result.err != 0 && result.err != 30 && result.err != 113 { halted = true; }
+    return result.err
 }
 
-func raftTick(lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
-    if peerCount == 0 { return; }
+func raftTick(lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
     let now = clock.mono_ns() as u64
-    let tok0 = <-lock
-    let isLeader = !db.follower && db.leader == node
-    let needHB = isLeader && now >= heartbeatAt
-    var needCatchup = false
-    if isLeader {
-        for q in 0..peerCount {
-            if peerNext[q] <= db.commit_lsn { needCatchup = true; }
-        }
-    }
-    let needElect = !isLeader && now >= electionDeadline
-    lock <- tok0
-
-    if isLeader && (needHB || needCatchup) {
+    if !db.follower {
+        var due = now >= heartbeatAt
         for p in 0..peerCount {
-            let t1 = <-lock
-            if db.follower || db.leader != node {
-                lock <- t1
-                return
-            }
-            let curTerm = db.term
-            let curCommit = db.commit_lsn
-            let curPub = db.published_lsn
-            let curLogTerm = db.last_log_term
-            let baseLSN = storage.WalBaseLSN()
-            let nextIdx = peerNext[p]
-            var sendKind: u8 = 2
-            var sendIdx: u64 = curCommit
-            var sendLen: usize = 0
-            var ready = true
-            if nextIdx <= baseLSN && baseLSN > 0 {
-                let enc = encode()
-                if enc.err == 0 && enc.val <= 65536 {
-                    sendKind = 3
-                    sendIdx = curCommit
-                    sendLen = enc.val
-                    for j in 0..sendLen { outBuf[j] = snapshot[j]; }
-                } else { ready = false; }
-            } else if nextIdx <= curCommit {
-                var rkind: u8 = 0
-                let rn = storage.WalReadSeq(nextIdx, &mut rkind, outBuf[1..65536])
-                if rn.err == 0 && rn.val >= 0 {
-                    outBuf[0] = rkind
-                    sendKind = 5
-                    sendIdx = nextIdx
-                    sendLen = 1 + (rn.val as usize)
-                } else if rn.err == 0 && rn.val == -1 {
-                    let enc = encode()
-                    if enc.err == 0 && enc.val <= 65536 {
-                        sendKind = 3
-                        sendIdx = curCommit
-                        sendLen = enc.val
-                        for j in 0..sendLen { outBuf[j] = snapshot[j]; }
-                    } else { ready = false; }
-                } else { ready = false; }
-            }
-            let addr = peerAddr(p)
-            lock <- t1
-            if !ready { continue; }
-            var rt: u64 = 0
-            var okb: u8 = 0
-            let reached = sendPeerRPC(addr,sendKind,curTerm,sendIdx,curLogTerm,curPub,outBuf[0..sendLen],200,&mut rt,&mut okb)
-            if !reached { continue; }
-            let t2 = <-lock
-            if rt > db.term {
-                db.term = rt
-                db.leader = 0
-                db.follower = true
-                votedFor = 0
-                electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
-                lock <- t2
-                return
-            }
-            if !db.follower && db.leader == node && db.term == curTerm {
-                if okb == 1 {
-                    if (sendKind == 3 || sendKind == 5) && sendIdx > peerMatch[p] {
-                        peerMatch[p] = sendIdx
-                    }
-                    if sendKind == 3 || sendKind == 5 {
-                        peerNext[p] = peerMatch[p] + 1
-                    }
-                    updateQuorum()
-                } else if sendKind == 5 || sendKind == 2 {
-                    if peerNext[p] > 1 { peerNext[p] = peerNext[p] - 1; }
-                    else { peerNext[p] = 0; }
-                }
-            }
-            lock <- t2
+            if peerNext[p] <= storage.WalDurableLSN() { due = true; }
         }
-        heartbeatAt = (clock.mono_ns() as u64) + 50000000
+        if due { replicate(lock)?; }
         return
     }
+    if now < electionDeadline || db.term == 0xffffffffffffffffu64 { return; }
+    let term = db.term+1
+    storage.RaftSaveMeta(term,node)?
+    db.term = term
+    db.leader = 0
+    votedFor = node
+    electionDeadline = now+electionTimeoutNs()
+    var seen: [5]u64
+    seen[0] = node
+    var votes: usize = 1
+    let last = storage.WalDurableLSN()
+    for p in 0..peerCount {
+        let id = requestPeer(lock,p,1,last,db.last_log_term,0)?
+        votes = raft.ReplCountVote(seen,votes,id)
+    }
+    if votes < (peerCount+1)/2+1 { return; }
+    db.leader = node
+    db.follower = false
+    for p in 0..peerCount { peerNext[p] = last+1; }
+    // A majority can commit inherited entries only through a current-term entry.
+    if last > db.commit_lsn {
+        let _seq = storage.WalAppendDurable(10,term,b"")?
+        refreshLog()?
+    }
+    heartbeatAt = 0
+    replicate(lock)?
+}
 
-    if needElect {
-        let t1 = <-lock
-        db.term = db.term + 1
-        let curTerm = db.term
-        votedFor = node
-        let myIdx = db.commit_lsn
-        let myLogTerm = db.last_log_term
-        electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
-        lock <- t1
-        var votes: usize = 1
-        for p in 0..peerCount {
-            var rt: u64 = 0
-            var okb: u8 = 0
-            if sendPeerRPC(peerAddr(p),1,curTerm,myIdx,myLogTerm,0,b"",150,&mut rt,&mut okb) {
-                let t2 = <-lock
-                if rt > db.term {
-                    db.term = rt
-                    db.leader = 0
-                    db.follower = true
-                    votedFor = 0
-                    electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
-                    lock <- t2
-                    return
-                }
-                lock <- t2
-                if okb == 1 { votes = votes + 1; }
-            }
+func ticker(lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    if peerCount == 0 { return; }
+    while true {
+        alt {
+            timeout(20ms) => {},
         }
-        let t3 = <-lock
-        if db.term == curTerm && votes * 2 > (peerCount + 1) {
-            db.leader = node
-            db.follower = false
-            db.last_log_term = curTerm
-            for p in 0..peerCount {
-                peerNext[p] = db.commit_lsn + 1
-                peerMatch[p] = 0
-            }
-            heartbeatAt = 0
+        let permit = <-gate
+        let token = <-lock
+        if !halted {
+            let tick = raftTick(lock)
+            if tick.err != 0 && tick.err != 30 && tick.err != 113 { halted = true; }
         }
-        lock <- t3
+        lock <- token
+        gate <- permit
     }
 }
 
-func worker(listener: i32, id: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     if listener < 0 { return; }
     clients[id].tx = -1
-    var waitMs: u32 = 1000
-    if id == 3 && peerCount > 0 { waitMs = 25; }
+    let waitMs: u32 = 1000
     while true {
         let conn = net.accept_timeout(listener,waitMs)
         if conn.err == 0 {
             let fd = conn.val
-            if id == 3 {
+            if id == 36 {
                 let _rpc = raftSession(fd,lock)
-            } else if id == 0 {
-                let _resp = respSession(fd,lock,clients[id].input,clients[id].output)
+            } else if id < 16 {
+                let _resp = respSession(fd,lock,gate,clients[id].input,clients[id].output)
             } else {
-                let _pg = pgSession(fd,id,lock,clients[id].input,clients[id].output)
+                let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
                 let token = <-lock
                 rollback(id)
                 lock <- token
             }
             net.close(fd)
         } else if conn.err != 110 && conn.err != 11 && conn.err != 4 { break; }
-        if id == 3 && peerCount > 0 {
-            raftTick(lock)
-        }
     }
 }
 
@@ -1376,25 +1868,281 @@ func listen(addr: str) -> !i32 uses /net/tcp:rw {
     return net.listen(addr)?
 }
 
+func fourWorkers(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    par {
+        worker(listener,first+0,lock,gate)
+        worker(listener,first+1,lock,gate)
+        worker(listener,first+2,lock,gate)
+        worker(listener,first+3,lock,gate)
+    }
+}
+
+func respPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    par {
+        fourWorkers(listener,lock,gate,0)
+        fourWorkers(listener,lock,gate,4)
+        fourWorkers(listener,lock,gate,8)
+        fourWorkers(listener,lock,gate,12)
+    }
+}
+
+func pgPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    par {
+        fourWorkers(listener,lock,gate,16)
+        fourWorkers(listener,lock,gate,20)
+        fourWorkers(listener,lock,gate,24)
+        fourWorkers(listener,lock,gate,28)
+        fourWorkers(listener,lock,gate,32)
+    }
+}
+
 func serve(pg_addr: str, resp_addr: str, raft_addr: str) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw, /io/stdout:wo {
     let pg = listen(pg_addr)?
     let redis = listen(resp_addr)?
     let peer = listen(raft_addr)?
     let _lsn = db.commit_lsn
     let _data_dir = dataDir
-    println("DeltaDB v0.2.0 (pure Kuda) listening pg={pg_addr} resp={resp_addr} data={_data_dir} lsn={_lsn}")
+    println("DeltaDB 0.3.0 (pure Kuda) listening pg={pg_addr} resp={resp_addr} data={_data_dir} lsn={_lsn}")
     let lock = chan<u8>(1)
     lock <- 1
+    let gate = chan<u8>(1)
+    gate <- 1
     par {
-        worker(redis,0,lock)
-        worker(pg,1,lock)
-        worker(pg,2,lock)
-        worker(peer,3,lock)
+        respPool(redis,lock,gate)
+        pgPool(pg,lock,gate)
+        worker(peer,36,lock,gate)
+        ticker(lock,gate)
     }
 }
 
+func checkCapacity() -> !void uses /fs:rw, /clock:ro {
+    var key: [280]u8
+    // Exercise certification beyond the old 1024-version limit.
+    for i in 0..2500 {
+        let n = digits(key,0,i as u64)
+        writeKV(5,key[0..n],b"v")?
+        writeKV(6,key[0..n],b"")?
+    }
+    for i in 0..KV_CAP {
+        let end = digits(key,1,i as u64)
+        key[0] = (end-1) as u8
+        applyRecord(5,key[0..end+256])?
+    }
+    if lookup(b"extra") != KV_CAP { fail 135; }
+    let victim = lookup(b"0")
+    db.expiresMs[victim] = 1
+    writeKV(5,b"extra",b"ok")?
+    if lookup(b"0") != KV_CAP || !liveKV(lookup(b"extra"),nowMs()) { fail 210; }
+    writeKV(6,b"extra",b"")?
+    writeKV(5,b"0",b"ok")?
+    let tid = storage.TblCreate(b"capacity",false)
+    if storage.TblAddCol(tid,b"v",2,false) != 0 { fail 141; }
+    for r in 0..8192 {
+        let n = digits(key,0,r as u64)
+        let row = storage.TblInsert(tid,r as i64)
+        if row != r as i32 || storage.TblSetCell(row,0,key[0..n]) != 0 { fail 142; }
+    }
+    if storage.TblCreateIndex(b"idx",tid,0,false) != 0 { fail 143; }
+    let image = encode()?
+    decode(snapshot[0..image])?
+    var rows: [1]u32
+    if storage.TblRowCount(tid) != 8192 || storage.IdxLookup(0,b"8191",rows) != 1 || rows[0] != 8191 { fail 144; }
+    storage.TblReset()
+    for i in 0..KV_CAP {
+        let end = digits(key,1,i as u64)
+        key[0] = (end-1) as u8
+        let slot = lookup(key[1..end])
+        if slot >= KV_CAP || db.state[slot] != KV_LIVE { fail 136; }
+        applyRecord(6,key[0..end])?
+        if db.state[slot] != KV_TOMB { fail 137; }
+    }
+    // With no empty slots, even misses must find a reusable tombstone.
+    applyRecord(5,b"\x05extra")?
+    applyRecord(6,b"\x05extra")?
+    for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
+}
+
+func damageMiddle(offset: u64) -> !void uses /fs:rw {
+    let n = copyAt(scratchPath,copyAt(scratchPath,0,str.as_bytes(dataDir)),b"/active.wal")
+    let fd = fs.open_rw(scratchPath[0..n].as_str())?
+    defer fs.close(fd)
+    let wrote = fs.pwrite(fd,offset+80,b"\xff")?
+    if wrote != 1 { fail 5; }
+    fs.fsync(fd)?
+}
+
+func checkRecovery() -> !void uses /fs:rw, /clock:ro {
+    storage.RaftSaveMeta(17,42)?
+    let offset = storage.WalBytes()
+    writeKV(5,b"damaged",b"lost")?
+    writeKV(5,b"later",b"ok")?
+    storage.WalClose()
+    damageMiddle(offset)?
+    recover()?
+    if db.term != 17 || votedFor != 42 || storage.WalCorruptSkipped() != 1 { fail 138; }
+    if !expectResp(b"GET damaged\r\n",b"$-1\r\n") || !expectResp(b"GET later\r\n",b"$2\r\nok\r\n") { fail 139; }
+    checkpoint()?
+    writeKV(5,b"after",b"ok")?
+    recover()?
+    let term = storage.WalTermAt(storage.WalDurableLSN())?
+    if term != 17 { fail 140; }
+}
+
+func checkFollower() -> !void uses /fs:rw, /clock:ro {
+    checkpoint()?
+    let base = db.commit_lsn
+    peerCount = 2
+    let vote = applyRaftRequest(1,18,2,base,17,0,b"")?
+    recover()?
+    let other = applyRaftRequest(1,18,3,base,17,0,b"")?
+    if vote != 1 || other != 0 || votedFor != 2 { fail 145; }
+    var entry: [12]u8
+    wire.WirePutU64LE(entry,0,18)
+    entry[8] = 5
+    entry[9] = 1
+    entry[10] = 120
+    entry[11] = 49
+    let mismatch = applyRaftRequest(2,18,2,base,16,base,entry)?
+    let pending = applyRaftRequest(2,18,2,base,17,base,entry)?
+    let suffix = applyRaftRequest(2,18,2,base+1,18,base,entry)?
+    recover()?
+    if mismatch != 0 || pending != 1 || suffix != 1 || db.commit_lsn != base || storage.WalDurableLSN() != base+2 { fail 146; }
+    if !expectResp(b"GET x\r\n",b"$-1\r\n") { fail 147; }
+    wire.WirePutU64LE(entry,0,19)
+    entry[11] = 50
+    let replaced = applyRaftRequest(2,19,3,base,17,base+1,entry)?
+    if replaced != 1 || storage.WalDurableLSN() != base+1 || votedFor != 0 { fail 148; }
+    wire.WirePutU64LE(entry,0,20)
+    let rejected = applyRaftRequest(2,20,2,base,17,base+1,entry)?
+    recover()?
+    if rejected != 0 || db.term != 20 || db.last_log_term != 19 || db.commit_lsn != base+1 { fail 149; }
+    if !expectResp(b"GET x\r\n",b"$1\r\n2\r\n") { fail 150; }
+    db.follower = false
+    db.leader = node
+    writeKV(5,b"proposal",b"ok")?
+    let target = storage.WalDurableLSN()
+    var seen: [5]u64
+    seen[0] = node
+    let denied = finishRound(target,raft.ReplCountVote(seen,1,node))
+    if denied.err != 113 || db.published_lsn == target || !expectResp(b"GET proposal\r\n",b"$-1\r\n") { fail 151; }
+    let count = raft.ReplCountVote(seen,1,3)
+    if raft.ReplCountVote(seen,count,3) != 2 { fail 152; }
+    finishRound(target,count)?
+    if db.replicated_lsn != target || !expectResp(b"GET proposal\r\n",b"$2\r\nok\r\n") { fail 153; }
+    if !expectPG(1,b"INSERT INTO items VALUES (3,'new')",67) || storage.TblRowCount(0) != 2 { fail 175; }
+    if !expectPG(1,b"INSERT INTO items VALUES (4,'blocked')",69) || storage.TblRowCount(0) != 2 { fail 176; }
+    finishRound(storage.WalDurableLSN(),count)?
+    if storage.TblRowCount(0) != 3 { fail 177; }
+    if !expectPG(1,b"UPDATE items SET name='pending' WHERE id=3",67) { fail 211; }
+    let deniedUpdate = finishRound(storage.WalDurableLSN(),1)
+    if deniedUpdate.err != 113 || storage.IdxLookup(0,b"new",queryRows) != 1 || storage.IdxLookup(0,b"pending",queryRows) != 0 { fail 212; }
+    finishRound(storage.WalDurableLSN(),count)?
+    if storage.IdxLookup(0,b"pending",queryRows) != 1 { fail 213; }
+    if !expectPG(1,b"DELETE FROM items WHERE name='pending'",67) || storage.TblRowCount(0) != 3 { fail 214; }
+    finishRound(storage.WalDurableLSN(),count)?
+    if storage.TblRowCount(0) != 2 { fail 215; }
+    if !expectResp(b"SET leader 9 EX 60\r\n",b"+OK\r\n") || !expectResp(b"GET leader\r\n",b"$-1\r\n") { fail 216; }
+    finishRound(storage.WalDurableLSN(),count)?
+    let deadline = db.expiresMs[lookup(b"leader")]
+    if !expectResp(b"PEXPIRE leader 120000\r\n",b":1\r\n") || db.expiresMs[lookup(b"leader")] != deadline { fail 217; }
+    finishRound(storage.WalDurableLSN(),count)?
+    recover()?
+    if db.expiresMs[lookup(b"leader")] <= deadline || storage.TblRowCount(0) != 2 { fail 218; }
+    peerCount = 0
+}
+
+func checkSQLUndo() -> !void uses /fs:rw, /clock:ro {
+    let before = storage.WalDurableLSN()
+    if !expectPG(1,b"CREATE TABLE tmp (id INT, invalid UNKNOWN)",69) || storage.TblFind(b"tmp") >= 0 { fail 165; }
+    if !expectPG(1,b"INSERT INTO items VALUES (1,'duplicate')",69) { fail 166; }
+    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"CREATE TABLE tmp (id INT PRIMARY KEY)",67) { fail 167; }
+    if !expectPG(1,b"CREATE INDEX by_id ON tmp (id)",67) || !expectPG(1,b"INSERT INTO tmp VALUES (1)",67) { fail 168; }
+    if !expectPG(1,b"SELECT * FROM items JOIN tmp ON items.id = tmp.id",84) || storage.TblFind(b"tmp") >= 0 { fail 169; }
+    if !expectPG(1,b"ROLLBACK",67) || storage.WalDurableLSN() != before { fail 170; }
+    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"INSERT INTO items VALUES (2,'blue')",67) { fail 171; }
+    if storage.TblRowCount(0) != 1 || !expectPG(1,b"COMMIT",67) || storage.TblRowCount(0) != 2 { fail 172; }
+    if storage.TblUpdateWhere(0,1,b"blue",1,b"green") != 1 || storage.TblDeleteWhere(0,1,b"green") != 1 { fail 173; }
+    recover()?
+    if storage.TblRowCount(0) != 2 || storage.TblInsert(0,2) != -23505 { fail 174; }
+}
+
+func checkEdits() -> !void uses /fs:rw, /clock:ro {
+    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"UPDATE items SET id=10,name='lime' WHERE name='blue'",67) { fail 175; }
+    if !storage.TblEqual(clients[1].output[5..13],b"UPDATE 1") { fail 176; }
+    if !expectPG(1,b"DELETE FROM items WHERE name='lime'",67) || !storage.TblEqual(clients[1].output[5..13],b"DELETE 1") { fail 177; }
+    if !expectPG(1,b"INSERT INTO items VALUES (10,'new')",67) || !expectPG(1,b"ROLLBACK",67) { fail 178; }
+    if storage.IdxLookup(0,b"blue",queryRows) != 1 || storage.IdxLookup(0,b"new",queryRows) != 0 { fail 179; }
+    if !expectPG(1,b"UPDATE items SET id=1 WHERE id=2",69) { fail 180; }
+    if !expectPG(1,b"UPDATE items SET name='lime',id=10 WHERE name='blue'",67) { fail 181; }
+    if !expectPG(1,b"INSERT INTO items VALUES (2,'yellow')",67) { fail 182; }
+    if !expectPG(1,b"SELECT id FROM items ORDER BY id DESC LIMIT 1",84) { fail 183; }
+    let row = readBE(clients[1].output,1)+1
+    if !storage.TblEqual(clients[1].output[row+11..row+13],b"10") || clients[1].output[row+13] != 67 { fail 184; }
+    if !expectPG(1,b"CREATE TABLE tags (id INT PRIMARY KEY)",67) || !expectPG(1,b"INSERT INTO tags VALUES (1)",67) { fail 185; }
+    if !expectPG(1,b"SELECT * FROM items LEFT JOIN tags ON items.id=tags.id ORDER BY items.name ASC LIMIT 1",84) { fail 186; }
+    let joined = readBE(clients[1].output,1)+1
+    if readBE(clients[1].output,joined+21) != 0xffffffff { fail 187; }
+    if !expectPG(1,b"DELETE FROM items WHERE id=2",67) { fail 188; }
+    recover()?
+    if storage.TblRowCount(0) != 2 || storage.IdxLookup(0,b"lime",queryRows) != 1 || storage.IdxLookup(0,b"yellow",queryRows) != 0 { fail 189; }
+}
+
+func checkExpiry() -> !void uses /fs:rw, /clock:ro {
+    if nowMs() < 1600000000000u64 { fail 190; }
+    if !expectResp(b"SET e 1 pX 60000\r\n",b"+OK\r\n") || !expectResp(b"INCR e\r\n",b":2\r\n") { fail 191; }
+    let deadline = db.expiresMs[lookup(b"e")]
+    recover()?
+    if deadline <= nowMs() || db.expiresMs[lookup(b"e")] != deadline { fail 192; }
+    if !expectResp(b"EXPIRE e 120\r\n",b":1\r\n") || !expectResp(b"PEXPIRE e 180000\r\n",b":1\r\n") { fail 193; }
+    let later = db.expiresMs[lookup(b"e")]
+    checkpoint()?
+    recover()?
+    if later <= deadline || db.expiresMs[lookup(b"e")] != later { fail 194; }
+    writeTimedKV(11,b"e",b"",nowMs()-1)?
+    recover()?
+    if !expectResp(b"PTTL e\r\n",b":-2\r\n") || !expectResp(b"TTL counter\r\n",b":-1\r\n") { fail 195; }
+    if !expectResp(b"MGET e counter absent\r\n",b"*3\r\n$-1\r\n$2\r\n99\r\n$-1\r\n") { fail 196; }
+    if !expectPG(1,b"SELECT v FROM kv WHERE k='e'",84) || clients[1].output[readBE(clients[1].output,1)+1] != 67 { fail 197; }
+    if !expectResp(b"DEL e\r\n",b":0\r\n") || !expectResp(b"INCR e\r\n",b":1\r\n") { fail 198; }
+    if wire.RespParseCmd(b"SET e 1 EX 0\r\n") != 0 { fail 199; }
+}
+
+func checkMessage(kind: u8, data: []u8, expected: u8) -> bool uses /fs:rw, /clock:ro {
+    let n = pgMessage(16,kind,data,clients[16].output)
+    let size = pgFinish(16,kind,n,clients[16].output)
+    if size == 0 { return expected == 0; }
+    return clients[16].output[0] == expected
+}
+
+func checkPrepared() -> !void uses /fs:rw, /clock:ro {
+    clients[16].tx = -1
+    resetPrepared(0)
+    if !checkMessage(81,b"BEGIN\x00",67) || !checkMessage(66,b"",69) { fail 219; }
+    if !checkMessage(83,b"",90) || clients[16].output[5] != 69 || !checkMessage(81,b"ROLLBACK\x00",67) { fail 220; }
+    if !checkMessage(80,b"s\x00UPDATE items SET name=$1 WHERE id=$2\x00\x00\x00",49) { fail 200; }
+    if !checkMessage(68,b"Ss\x00",116) || clients[16].output[15] != 110 { fail 201; }
+    if !checkMessage(66,b"p\x00s\x00\x00\x00\x00\x02\x00\x00\x00\x03a'b\x00\x00\x00\x011\x00\x00",50) { fail 202; }
+    if !checkMessage(69,b"p\x00\x00\x00\x00\x00",67) || storage.IdxLookup(0,b"a'b",queryRows) != 1 { fail 203; }
+    if !checkMessage(67,b"Pp\x00",51) || !checkMessage(67,b"Ss\x00",51) { fail 204; }
+    if !checkMessage(66,b"\x00s\x00",69) || !checkMessage(80,b"",0) || !checkMessage(83,b"",90) { fail 205; }
+    if !checkMessage(80,b"\x00SELECT name FROM items ORDER BY id\x00\x00\x00",49) { fail 206; }
+    if !checkMessage(66,b"\x00\x00\x00\x00\x00\x00\x00\x00",50) || !checkMessage(68,b"P\x00",84) { fail 207; }
+    if !checkMessage(69,b"\x00\x00\x00\x00\x01",68) || clients[16].output[14] != 115 { fail 208; }
+    if !checkMessage(69,b"\x00\x00\x00\x00\x00",68) || clients[16].output[15] != 67 || !checkMessage(83,b"",90) { fail 209; }
+}
+
 func selfCheck() -> !void uses /fs:rw, /clock:ro {
-    if db.commit_lsn != 0 { fail 17; }
+    if db.commit_lsn != 0 || peerCount != 0 { fail 17; }
+    node = 1
+    checkCapacity()?
+    if !constTimeEq(b"abc",b"abc") || constTimeEq(b"abc",b"ab") ||
+        constTimeEq(b"abc",b"xbc") || constTimeEq(b"abc",b"abx") { fail 160; }
+    if wire.RespParseCmd(b"AUTH abc\r\n") != wire.RespAuth ||
+        wire.RespParseCmd(b"*3\r\n$4\r\naUtH\r\n$1\r\nu\r\n$3\r\nabc\r\n") != wire.RespAuth ||
+        wire.RespParseCmd(b"AUTH\r\n") != 0 { fail 161; }
+    if !passwordSet && !pgPasswordValid(b"p\x00\x00\x00\x05\x00",clients[0].output) { fail 163; }
+    if pgPasswordValid(b"Q\x00\x00\x00\x05\x00",clients[0].output) ||
+        pgPasswordValid(b"p\x00\x00\x00\x05x",clients[0].output) { fail 162; }
     clients[0].tx = -1
     var cmd: wire.RespCommand
     let request = b"SET counter 41\r\n"
@@ -1410,11 +2158,16 @@ func selfCheck() -> !void uses /fs:rw, /clock:ro {
     writeKV(5,b"counter",b"42")?
     recover()?
     let i = lookup(b"counter")
-    if i >= 512 || !storage.TblEqual(valueAt(i),b"42") || vector.VecCount() != 1 { fail 106; }
+    if i >= KV_CAP || !storage.TblEqual(valueAt(i),b"42") || vector.VecCount() != 1 { fail 106; }
     pgQuery(0,b"SELECT id FROM items WHERE name = 'red'",clients[0].output)
     if clients[0].output[0] != 84 || !storage.TblLastUsedIndex() || storage.TblRowCount(0) != 1 { fail 107; }
     checkSessions()?
+    checkSQLUndo()?
+    checkEdits()?
+    checkExpiry()?
+    checkPrepared()?
     checkRaft()?
+    if !raft.RaftCheckMAC() { fail 164; }
     let lock = chan<u8>(1)
     lock <- 1
     par {
@@ -1424,9 +2177,11 @@ func selfCheck() -> !void uses /fs:rw, /clock:ro {
         checkWorker(lock,3)
     }
     if !expectResp(b"GET counter\r\n",b"$3\r\n103\r\n") { fail 129; }
+    checkRecovery()?
+    checkFollower()?
 }
 
-func checkWorker(lock: chan<u8>, id: usize) uses /fs:rw {
+func checkWorker(lock: chan<u8>, id: usize) uses /fs:rw, /clock:ro {
     let token = <-lock
     var cmd: wire.RespCommand
     let s = b"INCR counter\r\n"
@@ -1448,7 +2203,7 @@ func expectPG(id: usize, s: []u8, kind: u8) -> bool uses /fs:rw, /clock:ro {
     return p == n
 }
 
-func expectResp(s: []u8, expected: []u8) -> bool uses /fs:rw {
+func expectResp(s: []u8, expected: []u8) -> bool uses /fs:rw, /clock:ro {
     var cmd: wire.RespCommand
     wire.RespParse(s,&mut cmd)
     let n = resp(s,&cmd,clients[0].output)
@@ -1514,13 +2269,16 @@ func validateAndLoadPeers(s: []u8) -> !void {
         for i in 0..plen { peerAddrData[p*64+i] = s[start+i]; }
         peerAddrLen[p] = plen
         peerNext[p] = 1
-        peerMatch[p] = 0
         peerCount = peerCount + 1
         start = end+1
     }
 }
 
-func run() -> !void uses /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo {
+func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let envPassword = os.env("DELTADB_PASSWORD")
+    var raftSecret: str = ""
+    var secret: str = ""
+    if envPassword.has_val { secret = envPassword.val; }
     var pg: str = "127.0.0.1:5432"
     var redis: str = "127.0.0.1:6379"
     var peer: str = ""
@@ -1544,29 +2302,36 @@ func run() -> !void uses /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo {
         else if storage.TblEqual(flag,b"--resp") { redis = value; }
         else if storage.TblEqual(flag,b"--raft") { peer = value; }
         else if storage.TblEqual(flag,b"--data") { dataDir = value; }
+        else if storage.TblEqual(flag,b"--raft-secret") { raftSecret = value; }
+        else if storage.TblEqual(flag,b"--password") { secret = value; }
         else if storage.TblEqual(flag,b"--peers") { peers = value; }
         else if storage.TblEqual(flag,b"--raft-id") {
             node = number(str.as_bytes(value))?
             if node == 0 { fail 22; }
         } else { fail 22; }
     }
+    let raw = str.as_bytes(secret)
+    if raw.len >= PASSWORD_CAP { fail 22; }
+    if str.as_bytes(raftSecret).len == 0 { raftSecret = secret; }
+    raft.RaftSetSecret(str.as_bytes(raftSecret))
+    passwordSet = raw.len > 0
+    copyAt(password,0,raw)
+    password[raw.len] = 1
     validateAndLoadPeers(str.as_bytes(peers))?
     recover()?
     defer storage.WalClose()
+    if storage.WalCorruptSkipped() > 0 { eprintln("WARNING skipped damaged WAL regions during recovery"); }
     if check {
         selfCheck()?
         println("DELTADB_SELF_CHECK_OK")
     } else if peerCount > 0 {
-        db.term = 0
         db.leader = 0
         db.follower = true
-        db.last_log_term = 0
-        votedFor = 0
         electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
-        raft.ReplReset(node,0)
+        raft.ReplReset(node,db.term)
         serve(pg,redis,peer)?
     } else {
-        db.term = 1
+        if db.term == 0 { db.term = 1; }
         db.leader = node
         db.follower = false
         raft.ReplReset(node,db.term)
@@ -1575,12 +2340,15 @@ func run() -> !void uses /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo {
 }
 
 @assert_fact(allocates == none)
-@budget(arena = 64MiB, threads = 4, disk_write = 1GiB)
-func main() -> i32 uses /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+@budget(arena = 64MiB, threads = 5, disk_write = 1GiB)
+func main() -> i32 uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let result = run()
     if result.err != 0 {
         let _err = result.err
-        println("deltadbd failed (error {_err})")
+        if _err == 7101 { eprintln("refusing to start cluster node with damaged WAL; restore or install snapshot from a healthy peer"); }
+        else if _err == 7102 { eprintln("incompatible v0.1.0 data directory (checkpoint.snap detected); use a fresh --data directory"); }
+        else if _err == 7103 { eprintln("incompatible v0.1.0 WAL record format"); }
+        else { eprintln("deltadbd failed (error {_err})"); }
         return 1
     }
     return 0

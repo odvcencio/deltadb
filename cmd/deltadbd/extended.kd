@@ -1,0 +1,295 @@
+pkg main
+
+import (
+    deltadb.wire
+    deltadb.storage
+)
+
+// Slots 0..3 are templates, 4..7 are independent bound portals.
+// The connection owns its slots. The lock protects the shared bind scratch.
+struct PgSlot {
+    used: bool,
+    name: [64]u8,
+    length: usize,
+    sql: [8192]u8,
+    size: usize,
+    params: usize,
+    oids: [16]u32,
+    described: bool,
+}
+
+struct PgPrepared {
+    slots: [8]PgSlot,
+    state: i32,
+    suspended: usize,
+    end: usize,
+    rows: [131072]u8,
+}
+
+var (
+    pgStmts: [20]PgPrepared
+    bound: [8192]u8
+)
+
+func resetPrepared(c: usize) {
+    for i in 0..8 { pgStmts[c].slots[i].used = false; }
+    pgStmts[c].state = wire.PgwAdvance(0,83)
+    pgStmts[c].suspended = 8
+}
+
+func pgSlot(c: usize, base: usize, name: []u8, create: bool) -> !usize {
+    if name.len > 64 { fail 8; }
+    var free: usize = 8
+    for i in base..base+4 {
+        if pgStmts[c].slots[i].used {
+            let n = pgStmts[c].slots[i].length
+            if storage.TblEqual(name,pgStmts[c].slots[i].name[0..n]) {
+                if create && n != 0 { fail 8; }
+                return i
+            }
+        } else { free = i; }
+    }
+    if !create { fail 8; }
+    if free == 8 { fail 28; }
+    return free
+}
+
+func saveSlot(c: usize, slot: usize, name: []u8, query: []u8) {
+    pgStmts[c].slots[slot].length = copyAt(pgStmts[c].slots[slot].name,0,name)
+    pgStmts[c].slots[slot].size = copyAt(pgStmts[c].slots[slot].sql,0,query)
+    pgStmts[c].slots[slot].used = true
+    pgStmts[c].slots[slot].described = false
+    if pgStmts[c].suspended == slot { pgStmts[c].suspended = 8; }
+}
+
+struct PgArgs {
+    start: [16]usize,
+    end: [16]usize,
+    count: usize,
+}
+
+func appendParam(value: []u8, pos: usize, oid: u32) -> !usize {
+    let integer = signed(value)
+    if integer.err == 0 {
+        if value.len > 8192-pos { fail 28; }
+        return copyAt(bound,pos,value)
+    }
+    if oid == 20 || oid == 21 || oid == 23 { fail 22; }
+    if pos+value.len+2 > 8192 { fail 28; }
+    bound[pos] = 39
+    var p = pos+1
+    for i in 0..value.len {
+        if value[i] == 0 { fail 22; }
+        if p+3 > 8192 { fail 28; }
+        if value[i] == 39 { bound[p] = 39; p = p+1; }
+        bound[p] = value[i]
+        p = p+1
+    }
+    bound[p] = 39
+    return p+1
+}
+
+// Parse and Bind share this scanner. A dollar inside a literal or quoted
+// identifier is data. A parameter must occupy a whole SQL token.
+func parameters(query: []u8, frame: []u8, mut args: &mut PgArgs, c: usize, slot: usize, bind: bool) -> !usize {
+    var quote: u8 = 0
+    var i: usize = 0
+    var p: usize = 0
+    while i < query.len {
+        let ch = query[i]
+        if quote == 0 && ch == 36 {
+            if i > 0 && query[i-1] > 32 && !punctuation(query[i-1]) { fail 8; }
+            i = i+1
+            let start = i
+            while i < query.len && query[i] >= 48 && query[i] <= 57 { i = i+1; }
+            if i == start || (i < query.len && query[i] > 32 && !punctuation(query[i])) { fail 8; }
+            let index = number(query[start..i])?
+            if index == 0 || index > 16 { fail 8; }
+            let j = (index as usize)-1
+            if bind {
+                if j >= args.count { fail 8; }
+                p = appendParam(frame[args.start[j]..args.end[j]],p,pgStmts[c].slots[slot].oids[j])?
+            } else if j >= args.count { args.count = j+1; }
+            continue
+        }
+        if quote == 0 && (ch == 39 || ch == 34) { quote = ch; }
+        else if ch == quote { quote = 0; }
+        if p == 8192 { fail 28; }
+        bound[p] = ch
+        p = p+1
+        i = i+1
+    }
+    if quote != 0 { fail 8; }
+    return p
+}
+
+func parsePrepared(c: usize, s: []u8) -> !void {
+    let end = wire.PgwEnd(s,0)?
+    let q = wire.PgwEnd(s,end+1)?
+    let n = wire.PgwCount(s,q+1)?
+    if q == end+1 || n > 16 || q+3+4*n != s.len { fail 8; }
+    let slot = pgSlot(c,0,s[0..end],true)?
+    let query = s[end+1..q]
+    if query.len > 8192 { fail 28; }
+    var args: PgArgs
+    args.count = 0
+    let _length = parameters(query,s,&mut args,c,slot,false)?
+    if n > args.count { fail 8; }
+    for i in 0..args.count {
+        var oid: u32 = 0
+        if i < n { oid = readBE(s,q+3+i*4) as u32; }
+        if oid == 0 { oid = 25; }
+        pgStmts[c].slots[slot].oids[i] = oid
+    }
+    pgStmts[c].slots[slot].params = args.count
+    saveSlot(c,slot,s[0..end],query)
+}
+
+func bindPrepared(c: usize, s: []u8) -> !void {
+    let end = wire.PgwEnd(s,0)?
+    let name = wire.PgwEnd(s,end+1)?
+    let slot = pgSlot(c,0,s[end+1..name],false)?
+    let portal = pgSlot(c,4,s[0..end],true)?
+    let formats = wire.PgwCount(s,name+1)?
+    let countAt = wire.PgwTextFormats(s,name+1,16)?
+    let n = wire.PgwCount(s,countAt)?
+    if n != pgStmts[c].slots[slot].params || (formats > 1 && formats != n) { fail 8; }
+    var args: PgArgs
+    args.count = n
+    var p = countAt+2
+    for i in 0..n {
+        if p+4 > s.len { fail 8; }
+        let len = readBE(s,p)
+        p = p+4
+        if len > s.len-p { fail 8; }
+        args.start[i] = p
+        p = p+len
+        args.end[i] = p
+    }
+    let finish = wire.PgwTextFormats(s,p,16)?
+    if finish != s.len { fail 8; }
+    let size = pgStmts[c].slots[slot].size
+    let written = parameters(pgStmts[c].slots[slot].sql[0..size],s,&mut args,c,slot,true)?
+    saveSlot(c,portal,s[0..end],bound[0..written])
+}
+
+func describePrepared(id: usize, slot: usize, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
+    let c = id-16
+    var p: usize = 0
+    if slot < 4 {
+        let count = pgStmts[c].slots[slot].params
+        p = beginRow(out,0,116,count)
+        for i in 0..count {
+            be(out,p,pgStmts[c].slots[slot].oids[i] as usize)
+            p = p+4
+        }
+        be(out,1,p-1)
+    } else { pgStmts[c].slots[slot].described = true; }
+    let n = pgStmts[c].slots[slot].size
+    let query = pgStmts[c].slots[slot].sql[0..n]
+    cursor = 0
+    if !take(query,b"select") && !take(query,b"explain") && !take(query,b"show") {
+        return p+wire.PgwComplete(110,out[p..out.len])
+    }
+    describing = true
+    let size = pgQuery(id,query,out[p..out.len])
+    describing = false
+    if out[p] == 69 { return copyAt(out,0,out[p..p+size]); }
+    if out[p] != 84 { fail 8; }
+    return p+1+readBE(out,p+1)
+}
+
+// Keep one suspended result per connection. Resuming never repeats a write
+// or re-runs a scan against a different database version.
+func executePrepared(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
+    let c = id-16
+    let end = wire.PgwEnd(s,0)?
+    if end+5 != s.len { fail 8; }
+    let slot = pgSlot(c,4,s[0..end],false)?
+    let limit = readBE(s,end+1)
+    if limit > 0x7fffffff { fail 8; }
+    var size: usize = 0
+    var start: usize = 0
+    var pos: usize = 0
+    if pgStmts[c].suspended == slot {
+        size = copyAt(out,0,pgStmts[c].rows[0..pgStmts[c].end])
+        pgStmts[c].suspended = 8
+    } else {
+        if limit > 0 && pgStmts[c].suspended != 8 { fail 28; }
+        let n = pgStmts[c].slots[slot].size
+        size = pgQuery(id,pgStmts[c].slots[slot].sql[0..n],out)
+        if out[0] != 84 { return size; }
+        pos = 1+readBE(out,1)
+        if pgStmts[c].slots[slot].described { start = pos; }
+    }
+    if limit > 0 {
+        var count: usize = 0
+        while pos < size && out[pos] == 68 && count < limit {
+            pos = pos+1+readBE(out,pos+1)
+            count = count+1
+        }
+        if pos < size && out[pos] == 68 {
+            pgStmts[c].suspended = slot
+            pgStmts[c].end = copyAt(pgStmts[c].rows,0,out[pos..size])
+            size = pos+wire.PgwComplete(115,out[pos..out.len])
+        }
+    }
+    if start == 0 { return size; }
+    return copyAt(out,0,out[start..size])
+}
+
+func extended(id: usize, kind: u8, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
+    let c = id-16
+    if kind == 80 { parsePrepared(c,s)?; return wire.PgwComplete(49,out); }
+    if kind == 66 { bindPrepared(c,s)?; return wire.PgwComplete(50,out); }
+    if kind == 69 { return executePrepared(id,s,out)?; }
+    if kind == 68 || kind == 67 {
+        if s.len < 2 || (s[0] != 83 && s[0] != 80) { fail 8; }
+        let end = wire.PgwEnd(s,1)?
+        if end+1 != s.len { fail 8; }
+        var base: usize = 0
+        if s[0] == 80 { base = 4; }
+        let slot = pgSlot(c,base,s[1..end],false)?
+        if kind == 68 { return describePrepared(id,slot,out)?; }
+        pgStmts[c].slots[slot].used = false
+        if pgStmts[c].suspended == slot { pgStmts[c].suspended = 8; }
+        return wire.PgwComplete(51,out)
+    }
+    if kind == 72 && s.len == 0 { return 0; }
+    fail 8
+}
+
+func pgMessage(id: usize, kind: u8, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
+    let c = id-16
+    let state = pgStmts[c].state
+    if state == 5 && kind != 83 { return 0; }
+    let next = wire.PgwAdvance(state,kind)
+    if next < 0 { return pgError(out,b"08P01",b"unexpected message"); }
+    pgStmts[c].state = next
+    if kind == 83 && s.len == 0 { return 0; }
+    if halted { return pgError(out,b"58030",b"storage failure"); }
+    if kind == 81 {
+        pgStmts[c].state = wire.PgwAdvance(next,83)
+        if s.len == 0 || s[s.len-1] != 0 { return pgError(out,b"08P01",b"invalid query"); }
+        return pgQuery(id,s[0..s.len-1],out)
+    }
+    let result = extended(id,kind,s,out)
+    if result.err == 0 { return result.val; }
+    if result.err == 22 { return pgError(out,b"22P02",b"invalid parameter"); }
+    if result.err == 28 { return queryError(id,28,out); }
+    return pgError(out,b"08P01",b"invalid extended query message")
+}
+
+func pgFinish(id: usize, kind: u8, size: usize, mut out: []mut u8) -> usize {
+    let c = id-16
+    if kind != 81 && size > 0 && out[0] == 69 {
+        pgStmts[c].state = wire.PgwAdvance(pgStmts[c].state,0)
+        clients[id].failed = clients[id].tx >= 0
+        return size
+    }
+    if (kind != 81 && kind != 83) || pgStmts[c].state == 5 { return size; }
+    var state: u8 = 73
+    if clients[id].tx >= 0 { state = 84; }
+    if clients[id].failed { state = 69; }
+    return size+wire.PgwEncodeReady(state,out[size..out.len])
+}

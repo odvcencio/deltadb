@@ -22,7 +22,7 @@ func verify_tables() -> i32 {
     if storage.TblSetCell(x, 1, b"82") != 0 || storage.TblSetCell(y, 1, b"missing") != 0 { return 9 }
     let z: i32 = storage.TblInsert(b, -1)
     let w: i32 = storage.TblInsert(b, 2)
-    if storage.TblSetCell(z, 0, b"82") != 0 || storage.TblSetCell(w, 0, b"220") != 0 { return 10 }
+    if storage.TblSetCell(z, 0, b"82") != 0 || storage.TblSetCell(w, 0, b"9795") != 0 { return 10 }
     var left: [8]u32
     var right: [8]i32
     var buf: [256]u8
@@ -41,12 +41,12 @@ func verify_tables() -> i32 {
     if !storage.TblEqual(buf[0..join], b"Left Index Nested Loop on items -> IndexScan on tags(by_name)") { return 18 }
     if storage.TblSelectJoin(a, 1, b, 0, true, left, right) != 2 || !storage.TblLastUsedIndex() { return 19 }
     if left[0] != 0 || right[0] != z || left[1] != 1 || right[1] != -1 { return 20 }
-    if storage.IdxStart(b"82") != storage.IdxStart(b"220") { return 21 }
+    if storage.IdxStart(b"82") != storage.IdxStart(b"9795") { return 21 }
     if storage.TblDeleteWhere(b, 0, b"82") != 1 || storage.IdxLookup(ix, b"82", left) != 0 { return 22 }
-    if storage.IdxLookup(ix, b"220", left) != 1 || left[0] != (w as u32) { return 23 }
+    if storage.IdxLookup(ix, b"9795", left) != 1 || left[0] != (w as u32) { return 23 }
     if storage.TblInsert(b, 3) != z || storage.IdxLookup(ix, b"", left) != 1 { return 24 }
-    if storage.TblSetCell(z, 0, b"220") != 0 || storage.IdxLookup(ix, b"", left) != 0 { return 25 }
-    if storage.TblUpdateWhere(b, 0, b"220", 0, b"82") != 2 || storage.IdxLookup(ix, b"220", left) != 0 { return 26 }
+    if storage.TblSetCell(z, 0, b"9795") != 0 || storage.IdxLookup(ix, b"", left) != 0 { return 25 }
+    if storage.TblUpdateWhere(b, 0, b"9795", 0, b"82") != 2 || storage.IdxLookup(ix, b"9795", left) != 0 { return 26 }
     if storage.TblSelectJoin(a, 1, b, 0, false, left, right) != 2 || right[0] == right[1] { return 27 }
     if storage.TblSetCell(z, 0, b"other") != 0 || storage.TblDeleteWhere(b, 0, b"other") != 1 { return 28 }
     var data: [1024]u8
@@ -72,7 +72,7 @@ func verify_tables() -> i32 {
     if !storage.TblEqual(buf[0..restored], b"IndexScan on tags(by_name)") { return 37 }
     var copy: [1024]u8
     if storage.TblSnapshotEncode(copy) != n || !storage.TblEqual(copy[0..n], data[0..n]) { return 38 }
-    if storage.TblSetCell(-1, 0, b"x") != -4201 || storage.TblGetCell(1024, 0, buf) != 0 { return 39 }
+    if storage.TblSetCell(-1, 0, b"x") != -4201 || storage.TblGetCell(8192, 0, buf) != 0 { return 39 }
     return 0
 }
 
@@ -117,33 +117,36 @@ func verify_tx() -> i32 {
 
 func verify_capacity() -> i32 {
     storage.TxReset()
-    for i in 0..16 {
+    for i in 0..storage.TX_MAX_SLOTS {
         if storage.TxBegin() != (i as i32) { return 60 }
     }
     if storage.TxBegin() != -2 { return 61 }
     for i in 0..64 {
-        if storage.TxReadTrack(15, 1, 0, i as u64) != 0 { return 62 }
+        if storage.TxReadTrack(39, 1, 0, i as u64) != 0 { return 62 }
     }
-    if storage.TxReadTrack(15, 1, 0, 65) != -2 { return 63 }
+    if storage.TxReadTrack(39, 1, 0, 65) != -2 { return 63 }
     storage.TxReset()
-    for i in 0..32 {
+    // Keep one snapshot active so version reclamation cannot reset the table.
+    let reader = storage.TxBegin()
+    for i in 0..512 {
         let s: i32 = storage.TxBegin()
         for j in 0..32 {
             if storage.TxStageDel(s, 1, 0, (i * 32 + j) as u64) != 0 { return 64 }
         }
-        if storage.TxStageDel(s, 1, 0, 1025) != -2 || storage.TxCommitCheckSsi(s) != 0 { return 65 }
+        if storage.TxStageDel(s, 1, 0, 16385) != -2 || storage.TxCommitCheckSsi(s) != 0 { return 65 }
     }
     let slot: i32 = storage.TxBegin()
-    if storage.TxStageDel(slot, 1, 0, 1024) != 0 || storage.TxCommitCheckSsi(slot) != -2 || storage.TxCommits() != 32 { return 66 }
+    if storage.TxStageDel(slot, 1, 0, 16384) != 0 || storage.TxCommitCheckSsi(slot) != -2 || storage.TxCommits() != 512 { return 66 }
     storage.TxRollback(slot)
+    storage.TxRollback(reader)
     storage.TblReset()
     let t: i32 = storage.TblCreate(b"full", false)
     if storage.TblAddCol(t, b"v", 2, false) != 0 || storage.TblCreateIndex(b"ix", t, 0, false) != 0 { return 67 }
-    for i in 0..1024 {
+    for i in 0..8192 {
         if storage.TblInsert(t, i as i64) != (i as i32) { return 68 }
     }
-    if storage.TblInsert(t, 1024) != -53100 || storage.TblUpdateWhere(t, 0, b"", 0, b"v") != 1024 { return 69 }
-    if storage.TblDeleteWhere(t, 0, b"v") != 1024 || storage.TblRowCount(t) != 0 { return 70 }
+    if storage.TblInsert(t, 8192) != -53100 || storage.TblUpdateWhere(t, 0, b"", 0, b"v") != 8192 { return 69 }
+    if storage.TblDeleteWhere(t, 0, b"v") != 8192 || storage.TblRowCount(t) != 0 { return 70 }
     return 0
 }
 
@@ -170,7 +173,7 @@ func verify_boundaries() -> i32 {
     let x: i32 = storage.TxBegin()
     let y: i32 = storage.TxBegin()
     if storage.TxStagePut(x, 1, 0, 3, large) != -2 || storage.TxWriteCount(x) != 0 { return 81 }
-    if storage.TxStageDel(x, 1, 0, 3) != 0 || storage.TxStageDel(y, 1, 0, 1027) != 0 { return 82 }
+    if storage.TxStageDel(x, 1, 0, 3) != 0 || storage.TxStageDel(y, 1, 0, 16387) != 0 { return 82 }
     if storage.TxCommitCheckSsi(x) != 0 || storage.TxCommitCheckSsi(y) != 0 { return 83 }
     return 0
 }

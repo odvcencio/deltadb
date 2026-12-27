@@ -188,3 +188,13 @@ func ReplInvariantsOk() -> bool {
     }
     return (votes >= 3 || followerCommit >= g_repl_visible) && g_repl_visible <= g_repl_majority && g_repl_majority <= g_repl_disk && g_repl_disk <= g_repl_end
 }
+
+// Count each responding node once, even if peer addresses alias.
+func ReplCountVote(mut seen: []mut u64, count: usize, id: u64) -> usize {
+    if id == 0 || count >= seen.len { return count; }
+    for i in 0..count {
+        if seen[i] == id { return count; }
+    }
+    seen[count] = id
+    return count+1
+}
