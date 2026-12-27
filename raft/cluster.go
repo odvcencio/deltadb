@@ -1,0 +1,698 @@
+// Package raft implements fixed-membership Raft over localhost TCP.
+package raft
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"net"
+	"slices"
+	"sync"
+	"time"
+
+	"m31labs.dev/deltadb/wal"
+)
+
+var ErrNotLeader = errors.New("raft: not leader")
+
+type NodeConfig struct {
+	ID                                                        uint64
+	Addr                                                      string
+	Peers                                                     map[uint64]string
+	DataDir                                                   string
+	ElectionTimeoutMin, ElectionTimeoutMax, HeartbeatInterval time.Duration
+}
+
+type LSNState struct{ Term, AppendLSN, DurableLSN, ReplicatedLSN, PublishedLSN uint64 }
+
+func (s LSNState) valid() bool {
+	return s.PublishedLSN <= s.ReplicatedLSN && s.ReplicatedLSN <= s.DurableLSN && s.DurableLSN <= s.AppendLSN
+}
+
+type peer struct {
+	addr        string
+	wake        chan struct{}
+	next, match uint64
+	voted       bool
+}
+
+// Node owns one listener and one WAL. mu serializes transitions and disk
+// writes. Network calls run outside mu, with one outbound worker per peer.
+type Node struct {
+	mu                  sync.Mutex
+	cfg                 NodeConfig
+	listener            net.Listener
+	dial                func(context.Context, string, string) (net.Conn, error)
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
+	started             bool
+	stopOnce            sync.Once
+	stopErr, failure    error
+	disk                *wal.DiskWAL
+	log                 []wal.Record // index zero is the empty prefix
+	state               LSNState
+	kv                  map[string][]byte
+	role                string
+	leader, vote        uint64
+	deadline, heartbeat time.Time
+	peers               map[uint64]*peer
+	changed             chan struct{}
+}
+
+// NewNode binds Addr immediately so callers can populate Peers with ephemeral
+// addresses before Start. Membership is fixed at Start. IDs must be nonzero.
+func NewNode(cfg NodeConfig) (*Node, error) {
+	return newNode(cfg, net.Listen, (&net.Dialer{}).DialContext)
+}
+
+func newNode(cfg NodeConfig, listen func(string, string) (net.Listener, error), dial func(context.Context, string, string) (net.Conn, error)) (*Node, error) {
+	if cfg.ID == 0 {
+		return nil, errors.New("raft: zero ID")
+	}
+	if cfg.Addr == "" {
+		cfg.Addr = "127.0.0.1:0"
+	}
+	if cfg.HeartbeatInterval == 0 {
+		cfg.HeartbeatInterval = 40 * time.Millisecond
+	}
+	if cfg.ElectionTimeoutMin == 0 {
+		cfg.ElectionTimeoutMin = 5 * cfg.HeartbeatInterval
+	}
+	if cfg.ElectionTimeoutMax == 0 {
+		cfg.ElectionTimeoutMax = 2 * cfg.ElectionTimeoutMin
+	}
+	if cfg.HeartbeatInterval <= 0 || cfg.ElectionTimeoutMin <= cfg.HeartbeatInterval || cfg.ElectionTimeoutMax < cfg.ElectionTimeoutMin {
+		return nil, errors.New("raft: invalid timers")
+	}
+	l, err := listen("tcp", cfg.Addr)
+	if err != nil {
+		return nil, err
+	}
+	d, err := wal.Open(cfg.DataDir)
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &Node{
+		cfg: cfg, listener: l, dial: dial,
+		ctx: ctx, cancel: cancel, disk: d, role: "follower",
+		kv: make(map[string][]byte), peers: make(map[uint64]*peer), changed: make(chan struct{}),
+	}
+	if err = n.restore(); err != nil {
+		n.Stop()
+		return nil, err
+	}
+	return n, nil
+}
+
+func (n *Node) restore() error {
+	records, err := n.disk.ReadAll()
+	if err != nil {
+		return err
+	}
+	n.log = append([]wal.Record{{}}, records...)
+	n.state.AppendLSN = n.disk.AppendLSN()
+	n.state.DurableLSN = n.disk.DurableLSN()
+	s, ok, err := n.disk.LoadCheckpoint()
+	if err != nil {
+		return err
+	}
+	if ok {
+		vote := s.State["vote"]
+		if len(vote) != 8 || s.LSN > n.state.DurableLSN {
+			return errors.New("raft: invalid persistent state or missing committed entries")
+		}
+		n.vote = binary.LittleEndian.Uint64(vote)
+		n.state.Term = s.Term
+		n.state.ReplicatedLSN = s.LSN
+	}
+	for i, r := range records {
+		if !validEntry(r, uint64(i+1), n.log[i].TxID, n.state.Term) {
+			return errors.New("raft: invalid persisted entry")
+		}
+	}
+	n.apply()
+	return nil
+}
+
+// Raft uses the atomic checkpoint for hard state. The complete WAL is
+// retained, so a restart can reconstruct the KV map from the commit index.
+func (n *Node) persist() bool {
+	err := n.disk.WriteCheckpoint(wal.Checkpoint{
+		Term: n.state.Term, LSN: n.state.ReplicatedLSN,
+		State: map[string][]byte{"vote": binary.LittleEndian.AppendUint64(nil, n.vote)},
+	})
+	return n.healthy(err)
+}
+
+func (n *Node) healthy(err error) bool {
+	if err != nil {
+		n.failure = err
+		n.role = "follower"
+		n.cancel()
+		n.listener.Close()
+		return false
+	}
+	return true
+}
+
+func (n *Node) check() {
+	if !n.state.valid() {
+		panic("raft: out-of-order LSN transition")
+	}
+}
+
+func (n *Node) notify() { close(n.changed); n.changed = make(chan struct{}) }
+
+func (n *Node) Addr() string { return n.listener.Addr().String() }
+
+func (n *Node) ID() uint64 { return n.cfg.ID }
+
+func (n *Node) State() (string, uint64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.role, n.state.Term
+}
+
+func (n *Node) LeaderID() uint64 { n.mu.Lock(); defer n.mu.Unlock(); return n.leader }
+
+func (n *Node) LSNs() LSNState { n.mu.Lock(); defer n.mu.Unlock(); return n.state }
+
+func (n *Node) InvariantsOK() bool { return n.LSNs().valid() }
+
+func (n *Node) LogLen() uint64 { return n.LSNs().AppendLSN }
+
+func (n *Node) Get(key string) ([]byte, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v, ok := n.kv[key]
+	return bytes.Clone(v), ok
+}
+
+func (n *Node) SnapshotKeys() map[string][]byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	m := make(map[string][]byte, len(n.kv))
+	for k, v := range n.kv {
+		m[k] = bytes.Clone(v)
+	}
+	return m
+}
+
+func (n *Node) Start() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.started || n.ctx.Err() != nil {
+		return errors.New("raft: already started or stopped")
+	}
+	for id, addr := range n.cfg.Peers {
+		if id == n.ID() {
+			continue
+		}
+		if id == 0 || addr == "" {
+			return errors.New("raft: invalid peer")
+		}
+		n.peers[id] = &peer{addr: addr, wake: make(chan struct{}, 1)}
+	}
+	n.started = true
+	n.reset()
+	n.run(n.accept)
+	n.run(n.tick)
+	for _, p := range n.peers {
+		n.run(func() { n.worker(p) })
+	}
+	return nil
+}
+
+func (n *Node) Stop() error {
+	n.stopOnce.Do(func() {
+		n.mu.Lock()
+		n.cancel()
+		n.role = "follower"
+		n.leader = 0
+		n.listener.Close()
+		n.mu.Unlock()
+		n.wg.Wait()
+		n.stopErr = errors.Join(n.failure, n.disk.Close())
+	})
+	return n.stopErr
+}
+
+func (n *Node) reset() {
+	span := n.cfg.ElectionTimeoutMax - n.cfg.ElectionTimeoutMin
+	n.deadline = time.Now().Add(n.cfg.ElectionTimeoutMin + rand.N(span+1))
+}
+
+func (n *Node) tick() {
+	t := time.NewTicker(n.cfg.HeartbeatInterval/4 + 1)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case now := <-t.C:
+			n.mu.Lock()
+			if n.ctx.Err() == nil {
+				if n.role == "leader" {
+					if !now.Before(n.heartbeat) {
+						n.broadcast()
+					}
+				} else if !now.Before(n.deadline) {
+					n.elect()
+				}
+			}
+			n.mu.Unlock()
+		}
+	}
+}
+
+func (p *peer) signal() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) broadcast() {
+	n.heartbeat = time.Now().Add(n.cfg.HeartbeatInterval)
+	for _, p := range n.peers {
+		p.signal()
+	}
+}
+
+func (n *Node) quorum() int { return (len(n.peers)+1)/2 + 1 }
+
+func (n *Node) elect() {
+	n.state.Term++
+	n.role, n.vote, n.leader = "candidate", n.ID(), 0
+	n.reset()
+	if !n.persist() {
+		return
+	}
+	for _, p := range n.peers {
+		p.voted = false
+	}
+	if n.quorum() == 1 {
+		n.win()
+	} else {
+		n.broadcast()
+	}
+}
+
+func (n *Node) win() {
+	n.role, n.leader = "leader", n.ID()
+	for _, p := range n.peers {
+		p.next, p.match = n.state.AppendLSN+1, 0
+	}
+	// A new term can commit an inherited suffix only through a current-term entry.
+	if n.state.AppendLSN > n.state.ReplicatedLSN {
+		if !n.appendLocal(nil) {
+			return
+		}
+		n.advance()
+	}
+	n.broadcast()
+}
+
+func (n *Node) stepDown(term uint64) bool {
+	n.role, n.leader = "follower", 0
+	n.notify()
+	n.reset()
+	if term > n.state.Term {
+		n.state.Term, n.vote = term, 0
+		return n.persist()
+	}
+	return true
+}
+
+func (n *Node) appendLocal(payload []byte) bool {
+	i, t := n.state.AppendLSN+1, n.state.Term
+	r := wal.Record{Kind: wal.KindRaftEntry, LSN: i, PrevLSN: i - 1, PageID: i, TxID: t, Epoch: t, ActorID: n.ID(), Payload: payload}
+	if !n.appendEntry(r) {
+		return false
+	}
+	return n.flush()
+}
+
+func (n *Node) appendEntry(r wal.Record) bool {
+	i, err := n.disk.Append(r)
+	if !n.healthy(err) {
+		return false
+	}
+	n.state.AppendLSN = i
+	n.check()
+	if r.HLC == 0 {
+		var ok bool
+		r, ok = n.disk.RecordAt(i)
+		if !ok {
+			return n.healthy(errors.New("raft: WAL readback failed"))
+		}
+	}
+	n.log = append(n.log, r)
+	return true
+}
+
+func (n *Node) flush() bool {
+	i, err := n.disk.Sync()
+	if !n.healthy(err) {
+		return false
+	}
+	n.state.DurableLSN = i
+	n.check()
+	return true
+}
+
+func (n *Node) advance() {
+	matches := []uint64{n.state.DurableLSN}
+	for _, p := range n.peers {
+		matches = append(matches, p.match)
+	}
+	slices.Sort(matches)
+	i := matches[len(matches)-n.quorum()]
+	if i > n.state.ReplicatedLSN && n.log[i].TxID == n.state.Term {
+		if n.commit(i) {
+			n.broadcast()
+		}
+	}
+}
+
+func (n *Node) commit(i uint64) bool {
+	if i <= n.state.ReplicatedLSN {
+		return true
+	}
+	n.state.ReplicatedLSN = i
+	n.check()
+	if !n.persist() {
+		return false
+	}
+	n.apply()
+	n.notify()
+	return true
+}
+
+func (n *Node) apply() {
+	for n.state.PublishedLSN < n.state.ReplicatedLSN {
+		r := n.log[n.state.PublishedLSN+1]
+		if len(r.Payload) > 0 {
+			k, v, _ := wal.DecodeKVPayload(r.Payload) // checked before insertion
+			n.kv[k] = v
+		}
+		n.state.PublishedLSN++
+		n.check()
+	}
+}
+
+// Propose waits for publication. A timeout leaves the outcome uncertain.
+func (n *Node) Propose(key string, val []byte) (uint64, uint64, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	term := n.state.Term
+	if n.role != "leader" {
+		return 0, term, ErrNotLeader
+	}
+	if len(key)+len(val) > maxPayload {
+		return 0, term, errors.New("raft: proposal too large")
+	}
+	if !n.appendLocal(wal.EncodeKVPayload(key, val)) {
+		return 0, term, n.failure
+	}
+	i := n.state.AppendLSN
+	n.advance()
+	n.broadcast()
+	timer := time.NewTimer(3 * n.cfg.ElectionTimeoutMax)
+	defer timer.Stop()
+	for {
+		if n.failure != nil {
+			return i, term, n.failure
+		}
+		if n.role != "leader" || term != n.state.Term {
+			return i, term, ErrNotLeader
+		}
+		if n.state.PublishedLSN >= i {
+			return i, term, nil
+		}
+		changed := n.changed
+		n.mu.Unlock()
+		var err error
+		select {
+		case <-changed:
+		case <-n.ctx.Done():
+			err = ErrNotLeader
+		case <-timer.C:
+			err = context.DeadlineExceeded
+		}
+		n.mu.Lock()
+		if err != nil {
+			return i, term, err
+		}
+	}
+}
+
+// Index and LogTerm name the candidate's last entry or the leader's
+// preceding entry. An empty AppendEntries is a heartbeat.
+type request struct {
+	Method                             string
+	From, Term, Index, LogTerm, Commit uint64
+	Entry                              *wal.Record
+}
+
+type response struct {
+	Term uint64
+	OK   bool
+}
+
+func validEntry(r wal.Record, i, prev, term uint64) bool {
+	if r.Kind != wal.KindRaftEntry || r.LSN != i || r.PrevLSN != i-1 || r.PageID != i ||
+		r.TxID == 0 || r.TxID < prev || r.TxID > term || r.Epoch != r.TxID || r.HLC == 0 || len(r.Payload) > maxPayload+8 {
+		return false
+	}
+	if len(r.Payload) == 0 {
+		return true
+	}
+	_, _, err := wal.DecodeKVPayload(r.Payload)
+	return err == nil
+}
+
+func (n *Node) handle(q request) (out response) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	defer func() { out.Term = n.state.Term }()
+	if n.ctx.Err() != nil || q.Term < n.state.Term || q.Term == 0 || n.peers[q.From] == nil {
+		return
+	}
+	if q.Term > n.state.Term && !n.stepDown(q.Term) {
+		return
+	}
+	last := n.state.DurableLSN
+	switch q.Method {
+	case "RequestVote":
+		t := n.log[last].TxID
+		if (n.vote == 0 || n.vote == q.From) && (q.LogTerm > t || q.LogTerm == t && q.Index >= last) {
+			n.vote = q.From
+			n.reset()
+			out.OK = n.persist()
+		}
+	case "AppendEntries":
+		if n.role != "follower" {
+			n.stepDown(q.Term)
+		}
+		n.leader = q.From
+		n.reset()
+		if q.Index > last || n.log[q.Index].TxID != q.LogTerm {
+			return
+		}
+		matched := q.Index
+		if r := q.Entry; r != nil {
+			matched++
+			if !validEntry(*r, matched, q.LogTerm, q.Term) {
+				return
+			}
+			if matched <= last && n.log[matched].TxID != r.TxID {
+				if matched <= n.state.ReplicatedLSN || !n.healthy(n.disk.TruncateFrom(matched)) {
+					return
+				}
+				n.log = n.log[:matched]
+				n.state.AppendLSN, n.state.DurableLSN = matched-1, matched-1
+				n.check()
+			}
+			if matched > n.state.AppendLSN {
+				if !n.appendEntry(*r) || !n.flush() {
+					return
+				}
+			}
+		}
+		// A follower may still have a longer, divergent suffix.
+		out.OK = n.commit(min(q.Commit, matched))
+	}
+	return
+}
+
+func (n *Node) worker(p *peer) {
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-p.wake:
+		}
+		n.mu.Lock()
+		if n.ctx.Err() != nil {
+			n.mu.Unlock()
+			return
+		}
+		q := request{From: n.ID(), Term: n.state.Term}
+		switch n.role {
+		case "candidate":
+			q.Method = "RequestVote"
+			q.Index = n.state.DurableLSN
+		case "leader":
+			q.Method = "AppendEntries"
+			q.Index, q.Commit = p.next-1, n.state.ReplicatedLSN
+			if p.next <= n.state.DurableLSN {
+				entry := n.log[p.next]
+				q.Entry = &entry
+			}
+		default:
+			n.mu.Unlock()
+			continue
+		}
+		q.LogTerm = n.log[q.Index].TxID
+		n.mu.Unlock()
+		res, err := n.call(p.addr, q)
+		if err == nil {
+			n.receive(p, q, res)
+		}
+	}
+}
+
+func (n *Node) receive(p *peer, q request, res response) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.ctx.Err() != nil {
+		return
+	}
+	if res.Term > n.state.Term {
+		n.stepDown(res.Term)
+		return
+	}
+	if q.Term != n.state.Term || res.Term != q.Term {
+		return
+	}
+	if q.Method == "RequestVote" {
+		if n.role == "candidate" && res.OK {
+			p.voted = true
+			votes := 1
+			for _, other := range n.peers {
+				if other.voted {
+					votes++
+				}
+			}
+			if votes >= n.quorum() {
+				n.win()
+			}
+		}
+		return
+	}
+	if n.role != "leader" {
+		return
+	}
+	if !res.OK {
+		if p.next > 1 {
+			p.next--
+			p.signal()
+		}
+		return
+	}
+	p.match = q.Index
+	if q.Entry != nil {
+		p.match++
+	}
+	p.next = p.match + 1
+	n.advance()
+	if p.next <= n.state.DurableLSN {
+		p.signal()
+	}
+}
+
+const (
+	maxPayload = 16 << 20
+	maxFrame   = 24 << 20
+)
+
+func send(c net.Conn, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxFrame {
+		return errors.New("raft: oversized RPC")
+	}
+	frame := net.Buffers{binary.BigEndian.AppendUint32(nil, uint32(len(b))), b}
+	_, err = frame.WriteTo(c)
+	return err
+}
+
+func recv(c net.Conn, v any) error {
+	var h [4]byte
+	if _, err := io.ReadFull(c, h[:]); err != nil {
+		return err
+	}
+	size := binary.BigEndian.Uint32(h[:])
+	if size > maxFrame {
+		return errors.New("raft: oversized RPC")
+	}
+	b := make([]byte, size)
+	if _, err := io.ReadFull(c, b); err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+func (n *Node) call(addr string, q request) (response, error) {
+	timeout := n.cfg.ElectionTimeoutMin
+	ctx, cancel := context.WithTimeout(n.ctx, timeout)
+	defer cancel()
+	var res response
+	c, err := n.dial(ctx, "tcp", addr)
+	if err != nil {
+		return res, err
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	if err = c.SetDeadline(time.Now().Add(timeout)); err == nil {
+		err = send(c, q)
+	}
+	if err == nil {
+		err = recv(c, &res)
+	}
+	return res, err
+}
+
+func (n *Node) accept() {
+	for {
+		c, err := n.listener.Accept()
+		if err != nil {
+			return
+		}
+		n.run(func() {
+			defer c.Close()
+			stop := context.AfterFunc(n.ctx, func() { c.Close() })
+			defer stop()
+			var q request
+			if c.SetDeadline(time.Now().Add(n.cfg.ElectionTimeoutMax)) == nil && recv(c, &q) == nil {
+				_ = send(c, n.handle(q))
+			}
+		})
+	}
+}
+
+func (n *Node) run(fn func()) {
+	n.wg.Add(1)
+	go func() { defer n.wg.Done(); fn() }()
+}

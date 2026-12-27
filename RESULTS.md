@@ -52,9 +52,20 @@ All three targets — `tests/deltadb_e2e.c` (native C23), `tests/deltadb_wasm.mj
 | `wire_wal_append` (80 B header + CRC-32C) | `305.3 ns/op` | `1,521.0 ns/op` (`0 B/op`, `0 allocs/op`) |
 | `dsql_parse` + `qir_exec` (MySQL `DeltaSQL`) | `1,886.6 ns/op` | — |
 
+## Phase 2 Live Disk WAL, TCP PGWire/RESP3 Server & 3-Node TCP Raft
+
+Verified with `GOWORK=off CGO_ENABLED=0 go vet ./...` (exit `0`), `GOWORK=off CGO_ENABLED=0 go build -o deltadbd ./cmd/deltadbd` (**`4,670,048 B`**, zero external Go deps), and `GOWORK=off go test -race -v -count=1 -timeout 180s ./...`:
+
+| Package | Result | Runtime | Verified Scenarios |
+| --- | --- | ---: | --- |
+| `m31labs.dev/deltadb/wal` | **5/5 PASS** | `1.161s` | `TestWALRoundTrip`, `TestAppendRequiresSync`, `TestWALTailRecovery` (torn/payload/header), `TestCheckpointPITR`, `TestTruncateFrom` |
+| `m31labs.dev/deltadb/raft` | **5/5 PASS** | `3.774s` | **`TestThreeNodeRaftFailoverZeroLoss`** (`1.35s`, real localhost TCP, `terms 1 to 2, 30/30 acknowledged values on all three nodes`), `3/3` `-count=3 -race` (`4.783s`), `TestRaftStaleTermRejection`, `TestRaftConflictRecovery`, `TestPipeRaftFailover`, `TestRaftNoQuorum` |
+| `m31labs.dev/deltadb/server` | **2/2 PASS** | `2.389s` | **`TestPGWireAndRESP3LiveTCP`** (`0.09s`, 8 concurrent live TCP PGWire v3 + RESP3 clients), `TestPGWireAndRESP3OverPipe` (`1.29s`: `SSLRequest`, `SimpleQuery`, `ExtendedQuery`, `pg_catalog`, `DeltaQL == DeltaSQL`, SQLi guardrail, TTL, `INCR`, WAL reopen survival) |
+
 ## Honest Limits & Notes
 
 - **All 3 targets verified live:** Native C23 (`ftlc -O3`), freestanding 0-import WASM32 (Node), and `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm` + `-race -tags purego` `mir-purego`). (Initial `emit/gopkg` codegen issues on void calls, `[N]T -> []T` coercion, `!T` `@fsm` results, and non-PIC switch jump tables were fixed in Kuda `emit/gopkg`.)
 - **WASM32 linear memory:** hosts must grow memory to `14` pages before initializing DeltaDB's static `.bss` slabs.
-- **MVP scope:** query execution runs over fixed-capacity in-memory slabs with seeded relational tables (`orders`, `customers`, `regions`, `products`, `payments`, `inventory`); live disk `io_uring`/NVMe persistence, network TCP listeners, TLS/AEAD envelope encryption, and S3 cold offload are designed in the architecture blueprint for subsequent waves.
+- **Server transaction scope:** `BEGIN`/`COMMIT`/`ROLLBACK` track PGWire `ReadyForQuery` status (`I`/`T`/`E`), while KV writes in `server/` persist immediately via `wal.AppendDurable` and are not yet undone by `ROLLBACK`.
+- **MVP scope:** `qir` SQL/DeltaQL execution runs over fixed-capacity slabs backed by `internal/engine` (`mu`-guarded for concurrent TCP clients); AEAD envelope encryption and S3 cold offload remain future phases.
 - **Directory path:** created at `kudadb/` (`pkg kudadb`) with `DeltaDB` (`δDB`), `DeltaSQL` (`δSQL`), and `DeltaQL` branding; safe to rename directory to `deltadb/` if desired.

@@ -1,3 +1,5 @@
+//go:build deltadb_gopkg_external
+
 package kudadb
 
 import (

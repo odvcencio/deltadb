@@ -23,6 +23,16 @@ A zero-GC caching and ACID-compliant hybrid database written in pure **Kuda (`δ
 | `src/deltaql.kd` | 255 | Native `DeltaQL` pipeline parser lowering to `QirQuery` |
 | `src/deltasql.kd` | 282 | Forgiving PG/SQLite/MySQL `DeltaSQL` parser lowering to `QirQuery` with `HINT_*` flags and `ERR_*` guardrails |
 
+## Phase 2 Go Runtime & Server (`m31labs.dev/deltadb`, zero external deps)
+
+| Path | Responsibility |
+| --- | --- |
+| `internal/engine/` | Compiled `CGO_ENABLED=0` `emit/gopkg` package from `src/*.kd` (`31` Plan 9 `.s` AVX2 kernels, `3,368 B` `.text`, pure-Go `-race` twin) |
+| `wal/diskwal.go` | Append-only disk WAL matching `src/wire.kd` 80-byte `WalHeader` (`0x4357`, CRC-32C Castagnoli), explicit `fsync`, torn-tail truncation, atomic temp+rename checkpoints, `ReplayPITR` |
+| `raft/cluster.go` | 3-node (general N-node) localhost TCP Raft cluster (`RequestVote`, `AppendEntries`, catch-up, conflict truncation) enforcing `published <= replicated <= durable <= append` |
+| `server/server.go` | Concurrent dual-protocol TCP server: **PostgreSQL Wire Protocol v3** (`Startup`/`SSLRequest`, `SimpleQuery`, `ExtendedQuery`, `pg_catalog`, `DeltaQL`/`DeltaSQL`) + **Redis RESP3/RESP2** (`PING`, `HELLO`, `GET`, `SET`, `MGET`, `DEL`, `INCR`, `INFO`, `QUIT`) |
+| `cmd/deltadbd/main.go` | Standalone `deltadbd` daemon (`--data-dir`, `--pg-addr`, `--resp-addr`, `SIGINT`/`SIGTERM` graceful drain; `4.5 MiB` `CGO_ENABLED=0` binary) |
+
 ## Verification & Results
 
 See [`RESULTS.md`](RESULTS.md) for measured 3-target parity (`Native C23 == Freestanding 0-import WASM32 == CGO_ENABLED=0 GoPkg Plan 9 .s AVX2` + `-race -tags purego`), `ftlc --facts` zero-alloc proofs, formal `@fsm`/TLA+/Lean 4 proofs, 1,024-seed DST simulation, and microbenchmark results.
