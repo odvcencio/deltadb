@@ -43,9 +43,10 @@ type Server struct {
 	commitSeq, applied uint64
 	keyVer             map[string]uint64
 	history            map[string][]kvVersion
-	vectors            map[uint32]vecEntry
-	raft               *raft.Node
-	applyErr           error
+	tableState
+	vectors  map[uint32]vecEntry
+	raft     *raft.Node
+	applyErr error
 
 	life     sync.Mutex
 	ctx      context.Context
@@ -72,6 +73,7 @@ const (
 func Open(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, raft: cfg.Raft, mu: &engineMu, kv: make(map[string]entry),
 		keyVer: make(map[string]uint64), history: make(map[string][]kvVersion), vectors: make(map[uint32]vecEntry)}
+	s.initTables()
 	if s.raft == nil {
 		w, err := wal.Open(cfg.DataDir)
 		if err != nil {
@@ -344,6 +346,14 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 	s.mu.Lock()
 	op := engine.RespParseCmd([]byte(cmd))
 	s.mu.Unlock()
+	// Keep SQL storage keys separate from identically named client keys.
+	if op == 4 || cmd == "MGET" {
+		for i := 1; i < len(a); i++ {
+			a[i] = clientKey(a[i])
+		}
+	} else if len(a) > 1 && (op == 2 || op == 3 || op == 5 || cmd == "INCR") {
+		a[1] = clientKey(a[1])
+	}
 	write := op == 3 || op == 4 || op == 5 || cmd == "INCR"
 	if write {
 		s.commitMu.Lock()
@@ -502,6 +512,7 @@ func send(w *bufio.Writer, t byte, b []byte) {
 func cstr(v string) []byte { return append([]byte(v), 0) }
 
 type result struct {
+	oids            []uint32
 	cols            []string
 	rows            [][]string
 	tag             string
@@ -521,7 +532,17 @@ func (r result) describe(w *bufio.Writer) {
 		b = be.AppendUint32(b, 0) // table OID
 		b = be.AppendUint16(b, 0) // attribute number
 		oid, size := uint32(25), uint16(math.MaxUint16)
-		if len(r.cols) == 2 && r.cols[1] == "score" {
+		if i < len(r.oids) {
+			oid = r.oids[i]
+			switch oid {
+			case 20:
+				size = 8
+			case 700:
+				size = 4
+			case 16:
+				size = 1
+			}
+		} else if len(r.cols) == 2 && r.cols[1] == "score" {
 			if i == 0 {
 				oid, size = 20, 8
 			} else {
@@ -559,7 +580,7 @@ var (
 	setKV       = regexp.MustCompile(`(?is)^set\s+([\w.:-]+)\s*=\s*'((?:[^']|'')*)'$`)
 	insertKV    = regexp.MustCompile(`(?is)^insert\s+into\s+kv\s*\(\s*k\s*,\s*v\s*\)\s*values\s*\(\s*'((?:[^']|'')*)'\s*,\s*'((?:[^']|'')*)'\s*\)$`)
 	selectKV    = regexp.MustCompile(`(?is)^select\s+v\s+from\s+kv\s+where\s+k\s*=\s*'((?:[^']|'')*)'$`)
-	catalogFrom = regexp.MustCompile(`(?i)\bfrom\s+(?:pg_catalog\.)?(pg_class|pg_attribute|pg_namespace|pg_type|pg_index)\b`)
+	catalogFrom = regexp.MustCompile(`(?i)\bfrom\s+(?:(?:pg_catalog|pgw_catalog)\.)?(pg_class|pg_attribute|pg_namespace|pg_type|pg_index)\b`)
 	versionSQL  = regexp.MustCompile(`(?i)^select\s+(?:pg_catalog\.)?version\s*\(\s*\)$`)
 )
 
@@ -606,6 +627,7 @@ type statement struct {
 	sql    string
 	params int
 	cols   []string
+	oids   []uint32
 }
 
 type portal struct {
@@ -635,6 +657,9 @@ func (p *session) query(sql string, describe bool) result {
 	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
 	lower := strings.ToLower(sql)
 	if r, handled := p.transactionQuery(sql, lower, describe); handled {
+		return r
+	}
+	if r, ok := p.tableQuery(sql, describe); ok {
 		return r
 	}
 	s.mu.Lock()
@@ -816,7 +841,7 @@ func (p *session) extended(w *bufio.Writer, t byte, d *cursor) result {
 		if shape.code != "" {
 			return shape
 		}
-		p.statements[name] = statement{sql, max(n, count), shape.cols}
+		p.statements[name] = statement{sql, max(n, count), shape.cols, shape.oids}
 		send(w, '1', nil)
 	case 'B':
 		name, stmt := d.str(), d.str()
@@ -889,7 +914,7 @@ func (p *session) extended(w *bufio.Writer, t byte, d *cursor) result {
 				b = be.AppendUint32(b, 25)
 			}
 			send(w, 't', b)
-			result{cols: st.cols}.describe(w)
+			result{cols: st.cols, oids: st.oids}.describe(w)
 			return result{}
 		case 'P':
 			po, ok := p.portals[name]

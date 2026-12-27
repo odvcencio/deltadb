@@ -178,16 +178,13 @@ func (s *Server) applyRecord(k string, b []byte, lsn uint64, expires int64) erro
 		if err != nil {
 			return err
 		}
-	case strings.HasPrefix(k, vecPrefix):
-		v, err := decodeVector(k, b)
-		if err != nil {
-			return err
-		}
-		s.vectors[v.id] = v
 	case strings.HasPrefix(k, delPrefix):
 		writes = map[string]txWrite{k[len(delPrefix):]: {deleted: true}}
 	default:
 		writes = map[string]txWrite{k: {entry: entry{string(b), expires}}}
+	}
+	if err := s.applyTables(writes); err != nil {
+		return err
 	}
 	s.commitSeq++
 	s.applied = lsn
@@ -195,6 +192,9 @@ func (s *Server) applyRecord(k string, b []byte, lsn uint64, expires int64) erro
 	for key, w := range writes {
 		s.keyVer[key] = s.commitSeq
 		s.history[key] = append(s.history[key], kvVersion{s.commitSeq, w.deleted, w.entry})
+		if storageKey(key) {
+			continue
+		}
 		if w.deleted {
 			delete(s.kv, key)
 		} else {
@@ -288,6 +288,10 @@ func (s *Server) readKV(tx *pgTx, k string) (entry, bool) {
 	if tx == nil {
 		return s.get(k, time.Now().UnixMilli())
 	}
+	return s.snapshot(tx, k)
+}
+
+func (s *Server) snapshot(tx *pgTx, k string) (entry, bool) {
 	if w, ok := tx.writeSet[k]; ok {
 		return w.entry, !w.deleted
 	}
@@ -366,7 +370,7 @@ func (p *session) transactionQuery(sql, lower string, describe bool) (result, bo
 	if m := selectKV.FindStringSubmatch(sql); m != nil {
 		r := result{cols: []string{"v"}}
 		if !describe {
-			if e, ok := s.readKV(p.active, unquote(m[1])); ok {
+			if e, ok := s.readKV(p.active, clientKey(unquote(m[1]))); ok {
 				r.rows = [][]string{{e.value}}
 			}
 		}
@@ -385,7 +389,7 @@ func (p *session) transactionQuery(sql, lower string, describe bool) (result, bo
 		return p.vectorQuery(sql, describe)
 	}
 	if !describe {
-		key = unquote(key)
+		key = clientKey(unquote(key))
 		w := txWrite{deleted: tag == "DELETE 1", entry: entry{value: unquote(value)}}
 		if p.active != nil {
 			p.active.writeSet[key] = w
@@ -448,9 +452,6 @@ func (p *session) vectorQuery(sql string, describe bool) (result, bool) {
 		if describe {
 			return r, true
 		}
-		if p.active != nil {
-			return failure("0A000", "VEC_UPSERT requires autocommit"), true
-		}
 		id, e1 := vecUint(m[1], 32)
 		norm, e2 := strconv.ParseFloat(strings.Trim(m[2], "'"), 32)
 		meta, e3 := vecUint(m[3], 64)
@@ -465,6 +466,10 @@ func (p *session) vectorQuery(sql string, describe bool) (result, bool) {
 				return invalid, true
 			}
 			v.codes[i] = byte(max(0, min(15, n)))
+		}
+		if p.active != nil {
+			p.active.writeSet[vecPrefix+fmt.Sprint(id)] = txWrite{entry: entry{value: string(v.encode())}}
+			return r, true
 		}
 		s.commitMu.Lock()
 		defer s.commitMu.Unlock()
@@ -507,7 +512,7 @@ func (p *session) vectorQuery(sql string, describe bool) (result, bool) {
 			lut[d*16+c] = float32(q) * float32(c-8)
 		}
 	}
-	hits := s.score(lut[:], mask)
+	hits := s.score(lut[:], mask, p.active)
 	slices.SortFunc(hits, func(a, b vecHit) int {
 		if c := cmp.Compare(b.score, a.score); c != 0 {
 			return c
@@ -527,9 +532,9 @@ type vecHit struct {
 
 // The kernel indexes 64 physical slots. Map arbitrary logical IDs back
 // after each batch.
-func (s *Server) score(lut []float32, mask uint64) []vecHit {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Server) score(lut []float32, mask uint64, tx *pgTx) []vecHit {
+	s.lockState()
+	defer s.unlockState()
 	var hits []vecHit
 	var ids, logical [64]uint32
 	var scores [64]float32
@@ -541,7 +546,7 @@ func (s *Server) score(lut []float32, mask uint64) []vecHit {
 	}
 	engine.VecReset()
 	count := 0
-	for _, v := range s.vectors {
+	for _, v := range s.vectorView(tx) {
 		if count == 64 {
 			flush()
 			engine.VecReset()

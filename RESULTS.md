@@ -72,11 +72,34 @@ Verified with `GOWORK=off CGO_ENABLED=0 go vet ./...` (exit `0`), `GOWORK=off CG
 | `m31labs.dev/deltadb/raft` | **5/5 PASS** | `3.844s` | **`TestThreeNodeRaftFailoverZeroLoss`** (`1.43s`, real localhost TCP, `terms 1 to 2, 30/30`), `StaleTermRejection`, `ConflictRecovery`, `PipeRaftFailover`, `NoQuorum`, `SetOnApply`/`IsLeader`/`PeerAddr`/`ProposeAt` |
 | `m31labs.dev/deltadb/server` | **5/5 PASS** | `13.069s` | **`TestLiveACIDRollbackAndSSIWriteSkew40001`** (`0.06s`, `a=0 b=100 rolled=absent dropped=absent err=40001`), **`TestLiveVectorSearchAndRestartPersistence`** (`0.02s`, `top2=[303,101] filtered_out=202`), **`TestLiveClusterPGWireAndRESP3Failover`** (`10.70s`, `old_leader=3 new_leader=2 old_term=1 new_term=2 converged_nodes=3`, follower `25006` + `-READONLY` leader hints, zero SQL/Redis/vector data loss), `TestPGWireAndRESP3OverPipe` (`1.19s`), `TestPGWireAndRESP3LiveTCP` (`0.08s`) |
 
+## Phase 3B Transactional SQL Tables, Indexes, Joins, `EXPLAIN`, Transactional Vectors & TCP Benchmarks
+
+Verified with `GOWORK=off CGO_ENABLED=0 go vet ./...` (exit `0`), `GOWORK=off CGO_ENABLED=0 go build -o deltadbd ./cmd/deltadbd` (**`5,600,353 B` / `5.34 MiB`**, zero external Go deps), and `GOWORK=off go test -race -v -count=1 -timeout 240s ./...` (**`20/20 PASS`**, zero races, zero skips):
+
+| Package | Result | Runtime | Key Verified Scenarios |
+| --- | --- | ---: | --- |
+| `m31labs.dev/deltadb/wal` | **5/5 PASS** | `1.147s` | Round-trip, `AppendRequiresSync`, `WALTailRecovery` (torn/payload/header), `CheckpointPITR`, `TruncateFrom` |
+| `m31labs.dev/deltadb/raft` | **5/5 PASS** | `3.858s` | **`TestThreeNodeRaftFailoverZeroLoss`** (`1.53s`, `terms 1 to 2, 30/30`), `StaleTermRejection`, `ConflictRecovery`, `PipeRaftFailover` (`1.21s`), `NoQuorum` |
+| `m31labs.dev/deltadb/server` | **10/10 PASS** | `13.949s` | All Phase 2/3 tests plus **`TestSQLTablesIndexesJoinsExplainAndCatalog`** (`0.07s`), **`TestSQLTablesExtendedDescribe`** (`0.02s`, OIDs `20`/`25`/`700`/`16`, zero WAL write on `Describe`), **`TestSQLTablesACIDRollbackSSIAndTransactionalVec`** (`0.05s`, rollback/SSI `40001`/phantom/tx `VEC_UPSERT`/disconnect cleanup), **`TestSQLTablesLiveRaftCluster`** (`0.64s`, real TCP 3-node leader kill + new leader + restarted old leader catch-up with 100% tables/indexes/rows/tx vectors), **`TestSQLTablesAtomicBatchApply`** (`0.02s`, client key isolation, idempotent replay, atomic invalid-batch rejection) |
+
+### Live Localhost TCP Benchmarks (`GOMAXPROCS=1`, `benchtime=250ms`, `Intel(R) Core(TM) Ultra 9 285`)
+
+Measured with `GOMAXPROCS=1 GOWORK=off go test -v -run='^$' -bench=BenchmarkDeltaDB -benchmem -benchtime=250ms ./server` (`2.298s`, persistent loopback TCP, complete request/response round-trip; `PG_TxBeginCommit` measures two round-trips):
+
+| Benchmark | Ops/sec | Avg (`ns/op`) | `p50_ns` | `p99_ns` | `B/op` | `allocs/op` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchmarkDeltaDB_RESP_GET` | `175,299` | `5,705` | `5,255` | `12,592` | `53` | `5` |
+| `BenchmarkDeltaDB_RESP_SET_Durable` (`fsync`) | `310.6` | `3,219,555` | `3,104,298` | `4,410,264` | `320` | `7` |
+| `BenchmarkDeltaDB_PG_SelectIndexed` (8 rows) | `77,505` | `12,902` | `11,595` | `30,523` | `3,168` | `113` |
+| `BenchmarkDeltaDB_PG_SelectJoin` (2-table, 8 rows) | `36,511` | `27,389` | `22,991` | `131,703` | `13,185` | `224` |
+| `BenchmarkDeltaDB_PG_TxBeginCommit` (2 RTT) | `79,240` | `12,620` | `11,490` | `30,906` | `272` | `25` |
+| `BenchmarkDeltaDB_PG_VecSearch` (256 vecs, top 10) | `17,942` | `55,734` | `51,311` | `170,575` | `6,280` | `117` |
+
 ## Honest Limits & Notes
 
 - **All 3 targets verified live:** Native C23 (`ftlc -O3`), freestanding 0-import WASM32 (Node), and `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm` + `-race -tags purego` `mir-purego`). (Initial `emit/gopkg` codegen issues on void calls, `[N]T -> []T` coercion, `!T` `@fsm` results, and non-PIC switch jump tables were fixed in Kuda `emit/gopkg`.)
-- **Vector kernel backend note:** `server/` invokes `internal/engine.VecPut` and `internal/engine.VecScoreMipsFiltered` (`0` heap allocs on scoring, WAL-persisted + Raft-replicated across restart); in the current `internal/engine` build, `VecScoreMipsFiltered` dispatches through the generated pure-Go Typed MIR path rather than Plan 9 AVX2 `.s`.
-- **Vector upsert tx scope:** `VEC_UPSERT` currently executes in autocommit mode.
+- **Vector kernel backend note:** `server/` invokes `internal/engine.VecPut` and `internal/engine.VecScoreMipsFiltered` (`0` heap allocs on scoring, WAL-persisted + Raft-replicated across restart, transactional under `BEGIN`/`COMMIT`/`ROLLBACK` and SSI `40001`); in the current `internal/engine` build, `VecScoreMipsFiltered` dispatches through the generated pure-Go Typed MIR path rather than Plan 9 AVX2 `.s`.
+- **SQL persistence scope:** User tables (`__tbl__`), secondary indexes (`__idx__`), rows (`__row__`), and transactional vectors (`__vec__`) persist through the same atomic `__txbatch__` WAL/Raft pipeline with deterministic secondary-index rebuild on reopen. Client RESP/KV keys sharing storage prefixes are isolated via `__user__:`.
 - **WASM32 linear memory:** hosts must grow memory to `14` pages before initializing DeltaDB's static `.bss` slabs.
-- **Future phases:** AEAD envelope encryption at rest, S3 cold-tier offload, and full multi-table SQL disk-backed storage.
+- **Future phases:** AEAD envelope encryption at rest and S3 cold-tier offload.
 - **Directory path:** created at `kudadb/` (`pkg kudadb`) with `DeltaDB` (`δDB`), `DeltaSQL` (`δSQL`), and `DeltaQL` branding; safe to rename directory to `deltadb/` if desired.
