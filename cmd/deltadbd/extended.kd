@@ -173,6 +173,17 @@ func bindPrepared(c: usize, s: []u8) -> !void {
     saveSlot(c,portal,s[0..end],bound[0..written])
 }
 
+// Forward in-place shift without overlapping slice borrows.
+func shiftDown(mut buf: []mut u8, start: usize, end: usize) -> usize {
+    if start >= end || end > buf.len { return 0; }
+    let n = end - start
+    if start == 0 { return n; }
+    for i in 0..n {
+        buf[i] = buf[start + i]
+    }
+    return n
+}
+
 func describePrepared(id: usize, slot: usize, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
     let c = id-16
     var p: usize = 0
@@ -194,7 +205,7 @@ func describePrepared(id: usize, slot: usize, mut out: []mut u8) -> !usize uses 
     describing = true
     let size = pgQuery(id,query,out[p..out.len])
     describing = false
-    if out[p] == 69 { return copyAt(out,0,out[p..p+size]); }
+    if out[p] == 69 { return shiftDown(out, p, p+size); }
     if out[p] != 84 { fail 8; }
     return p+1+readBE(out,p+1)
 }
@@ -235,7 +246,7 @@ func executePrepared(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:r
         }
     }
     if start == 0 { return size; }
-    return copyAt(out,0,out[start..size])
+    return shiftDown(out, start, size)
 }
 
 func extended(id: usize, kind: u8, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
