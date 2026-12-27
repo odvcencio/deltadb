@@ -49,7 +49,7 @@ const (
 var le = binary.LittleEndian
 var errRecord = errors.New("invalid state machine record")
 
-// Writers serialize validation through publication. Apply never needs commitMu.
+// Local writers serialize validation through enqueue. Apply never needs commitMu.
 // Always acquire acidMu before the shared assembly scratch lock.
 func (s *Server) lockState()   { s.acidMu.Lock(); s.mu.Lock() }
 func (s *Server) unlockState() { s.mu.Unlock(); s.acidMu.Unlock() }
@@ -125,12 +125,34 @@ func decodeVector(k string, b []byte) (vecEntry, error) {
 }
 
 func (s *Server) replay() error {
-	records, err := s.log.ReadAll()
+	snap, ok, err := s.log.LoadCheckpoint()
+	if err != nil {
+		return err
+	}
+	start := uint64(1)
+	if ok {
+		start = snap.LSN + 1
+	}
+	records, err := s.log.ReadFrom(start)
 	if err != nil {
 		return err
 	}
 	s.lockState()
 	defer s.unlockState()
+	if ok && snap.LSN > 0 {
+		b, encoded := snap.State[snapshotKey]
+		if !encoded {
+			writes := make(map[string]txWrite, len(snap.State))
+			for k, v := range snap.State {
+				writes[k] = txWrite{entry: entry{value: string(v)}}
+			}
+			b = encodeBatch(writes)
+		}
+		s.commitSeq = snap.LSN - 1
+		if err := s.applyRecord(batchPrefix+"0", b, snap.LSN, 0); err != nil {
+			return err
+		}
+	}
 	for _, r := range records {
 		switch r.Kind {
 		case wal.KindKVSet, wal.KindKVDel, wal.KindPut, wal.KindDelete:
@@ -148,6 +170,8 @@ func (s *Server) replay() error {
 			if err != nil {
 				return fmt.Errorf("KV record %d: %w", r.LSN, err)
 			}
+		default:
+			s.applied = r.LSN
 		}
 	}
 	return nil
@@ -204,29 +228,88 @@ func (s *Server) applyRecord(k string, b []byte, lsn uint64, expires int64) erro
 	return nil
 }
 
-// Caller holds commitMu and both state locks. Release state during I/O so
-// local reads and Raft callbacks can proceed while waiting for a quorum.
-func (s *Server) persist(k string, b []byte) error {
+// Wait with acidMu as the condition lock. Never sleep holding engineMu.
+func (s *Server) waitApply() {
+	s.mu.Unlock()
+	s.applyCond.Wait()
+	s.mu.Lock()
+}
+
+// Include the predicate versions changed by applyTables in SSI validation.
+func predicateKey(k string) string {
+	switch {
+	case strings.HasPrefix(k, rowPrefix):
+		table, _, _ := strings.Cut(k[len(rowPrefix):], ":")
+		return scanPrefix + table
+	case strings.HasPrefix(k, vecPrefix):
+		return vecPrefix
+	case strings.HasPrefix(k, indexPrefix):
+		return indexPrefix
+	case strings.HasPrefix(k, tablePrefix):
+		return tablePrefix
+	}
+	return ""
+}
+
+// Caller holds commitMu and both state locks. Publication needs only state
+// locks, so a checkpoint can stop new enqueues and drain outstanding writes.
+func (s *Server) persist(k string, b []byte, writes map[string]txWrite) error {
 	if s.applyErr != nil {
 		return s.applyErr
 	}
-	applied := s.applied
-	s.unlockState()
-	var lsn uint64
-	var err error
 	if s.raft != nil {
-		lsn, _, err = s.raft.ProposeAt(k, b, applied)
-	} else {
-		lsn, err = s.log.AppendDurable(wal.Record{Kind: wal.KindKVSet, Payload: wal.EncodeKVPayload(k, b)})
+		applied := s.applied
+		s.unlockState()
+		lsn, _, err := s.raft.ProposeAt(k, b, applied)
+		s.lockState()
+		if err != nil {
+			return err
+		}
+		if s.applyErr != nil {
+			return s.applyErr
+		}
+		return s.applyRecord(k, b, lsn, 0)
 	}
-	s.lockState()
+	lsn, wait, err := s.log.EnqueueDurable(wal.Record{Kind: wal.KindKVSet, Payload: wal.EncodeKVPayload(k, b)})
 	if err != nil {
 		return err
 	}
-	if s.applyErr != nil {
-		return s.applyErr
+	s.pendingWrites++
+	for key := range writes {
+		s.pendingKeys[key] = lsn
+		if pred := predicateKey(key); pred != "" {
+			s.pendingKeys[pred] = lsn
+		}
 	}
-	return s.applyRecord(k, b, lsn, 0)
+	s.unlockState()
+	s.commitMu.Unlock()
+	err = wait()
+	s.lockState()
+	if err != nil && s.applyErr == nil {
+		s.applyErr = err
+	}
+	for s.applied < lsn-1 && s.applyErr == nil {
+		s.waitApply()
+	}
+	if s.applyErr == nil {
+		s.applyErr = s.applyRecord(k, b, lsn, 0)
+	}
+	err = s.applyErr
+	for key := range writes {
+		if s.pendingKeys[key] == lsn {
+			delete(s.pendingKeys, key)
+		}
+		if pred := predicateKey(key); pred != "" && s.pendingKeys[pred] == lsn {
+			delete(s.pendingKeys, pred)
+		}
+	}
+	s.pendingWrites--
+	s.applyCond.Broadcast()
+	// Restore the caller's lock order after publication.
+	s.unlockState()
+	s.commitMu.Lock()
+	s.lockState()
+	return err
 }
 
 func (s *Server) store(k string, e entry, del bool) error {
@@ -240,15 +323,15 @@ func (s *Server) saveWrites(writes map[string]txWrite, batch bool) error {
 	if !batch && len(writes) == 1 {
 		for k, w := range writes {
 			if w.deleted {
-				return s.persist(delPrefix+k, nil)
+				return s.persist(delPrefix+k, nil, writes)
 			}
 			// Escape reserved user keys and preserve absolute deadlines in a batch.
-			if w.entry.expires == 0 && !strings.HasPrefix(k, batchPrefix) && !strings.HasPrefix(k, vecPrefix) && !strings.HasPrefix(k, delPrefix) {
-				return s.persist(k, []byte(w.entry.value))
+			if w.entry.expires == 0 && !strings.HasPrefix(k, batchPrefix) && !strings.HasPrefix(k, delPrefix) {
+				return s.persist(k, []byte(w.entry.value), writes)
 			}
 		}
 	}
-	return s.persist(batchPrefix+fmt.Sprint(s.commitSeq+1), encodeBatch(writes))
+	return s.persist(batchPrefix+fmt.Sprint(s.commitSeq+1), encodeBatch(writes), writes)
 }
 
 func (s *Server) leaderHint() (uint64, string) {
@@ -315,12 +398,12 @@ func (s *Server) commit(tx *pgTx) error {
 		return raft.ErrNotLeader
 	}
 	for k := range tx.readSet {
-		if s.keyVer[k] > tx.snapSeq {
+		if s.keyVer[k] > tx.snapSeq || s.pendingKeys[k] != 0 {
 			return raft.ErrStale
 		}
 	}
 	for k := range tx.writeSet {
-		if s.keyVer[k] > tx.snapSeq {
+		if s.keyVer[k] > tx.snapSeq || s.pendingKeys[k] != 0 {
 			return raft.ErrStale
 		}
 	}
@@ -475,7 +558,7 @@ func (p *session) vectorQuery(sql string, describe bool) (result, bool) {
 		defer s.commitMu.Unlock()
 		s.lockState()
 		defer s.unlockState()
-		if err := s.persist(vecPrefix+fmt.Sprint(id), v.encode()); err != nil {
+		if err := s.store(vecPrefix+fmt.Sprint(id), entry{value: string(v.encode())}, false); err != nil {
 			return s.pgError(err), true
 		}
 		return r, true
@@ -560,4 +643,52 @@ func (s *Server) score(lut []float32, mask uint64, tx *pgTx) []vecHit {
 		flush()
 	}
 	return hits
+}
+
+const snapshotKey = "__snap_v1__"
+
+var errRaftCheckpoint = errors.New("checkpoint managed by Raft")
+
+// Checkpoint freezes admission while copying the published state and
+// replacing the WAL. Readers can continue during filesystem operations.
+func (s *Server) Checkpoint() error {
+	if s.raft != nil {
+		return errRaftCheckpoint
+	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	s.acidMu.Lock()
+	for s.pendingWrites > 0 {
+		s.applyCond.Wait()
+	}
+	if s.applyErr != nil {
+		err := s.applyErr
+		s.acidMu.Unlock()
+		return err
+	}
+	lsn := s.applied
+	tx := pgTx{writeSet: make(map[string]txWrite, len(s.kv))}
+	now := time.Now().UnixMilli()
+	for k, e := range s.kv {
+		if e.expires == 0 || e.expires > now {
+			tx.writeSet[k] = txWrite{entry: e}
+		}
+	}
+	for name, t := range s.tables {
+		tx.putJSON(tablePrefix+name, t)
+	}
+	for k, d := range s.indexes {
+		tx.putJSON(k, d)
+	}
+	for table, rows := range s.rows {
+		for pk, r := range rows {
+			tx.putJSON(rowPrefix+table+":"+pk, r)
+		}
+	}
+	for id, v := range s.vectors {
+		tx.writeSet[vecPrefix+fmt.Sprint(id)] = txWrite{entry: entry{value: string(v.encode())}}
+	}
+	s.acidMu.Unlock()
+	snap := wal.Checkpoint{LSN: lsn, State: map[string][]byte{snapshotKey: encodeBatch(tx.writeSet)}}
+	return s.log.CompactCheckpoint(snap)
 }

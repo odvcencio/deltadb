@@ -44,9 +44,12 @@ type Server struct {
 	keyVer             map[string]uint64
 	history            map[string][]kvVersion
 	tableState
-	vectors  map[uint32]vecEntry
-	raft     *raft.Node
-	applyErr error
+	vectors       map[uint32]vecEntry
+	raft          *raft.Node
+	applyErr      error
+	applyCond     *sync.Cond
+	pendingKeys   map[string]uint64
+	pendingWrites int
 
 	life     sync.Mutex
 	ctx      context.Context
@@ -73,6 +76,8 @@ const (
 func Open(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, raft: cfg.Raft, mu: &engineMu, kv: make(map[string]entry),
 		keyVer: make(map[string]uint64), history: make(map[string][]kvVersion), vectors: make(map[uint32]vecEntry)}
+	s.applyCond = sync.NewCond(&s.acidMu)
+	s.pendingKeys = make(map[string]uint64)
 	s.initTables()
 	if s.raft == nil {
 		w, err := wal.Open(cfg.DataDir)
@@ -343,6 +348,25 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 		return invalid, false
 	}
 	cmd := strings.ToUpper(a[0])
+	if (cmd == "SAVE" || cmd == "BGSAVE") && len(a) == 1 {
+		if s.raft != nil {
+			return "-ERR checkpoint managed by Raft\r\n", false
+		}
+		if cmd == "SAVE" {
+			if err := s.Checkpoint(); err != nil {
+				return "-ERR checkpoint failed\r\n", false
+			}
+			return "+OK\r\n", false
+		}
+		s.life.Lock()
+		defer s.life.Unlock()
+		if s.ctx.Err() != nil {
+			return "-ERR closing\r\n", false
+		}
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); _ = s.Checkpoint() }()
+		return "+Background saving started\r\n", false
+	}
 	s.mu.Lock()
 	op := engine.RespParseCmd([]byte(cmd))
 	s.mu.Unlock()
@@ -365,6 +389,20 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 	s.lockState()
 	defer s.unlockState()
 
+	if write && op != 3 {
+		keys := a[1:]
+		if op != 4 && len(keys) > 1 {
+			keys = keys[:1]
+		}
+		for _, k := range keys {
+			for s.pendingKeys[k] != 0 && s.applyErr == nil {
+				s.waitApply()
+			}
+		}
+		if s.applyErr != nil {
+			return s.respError(s.applyErr), false
+		}
+	}
 	const ok = "+OK\r\n"
 	const number = "-ERR value is not an integer or out of range\r\n"
 	now := time.Now().UnixMilli()
@@ -477,7 +515,12 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 		}
 		return head + bulk("server") + bulk("deltadb") + bulk("proto") + integer(int64(*proto)) + bulk("backend") + bulk(s.backend), false
 	case cmd == "INFO" && len(a) <= 2:
-		return bulk(fmt.Sprintf("# deltadb\r\nbackend_mode:%s\r\nappend_lsn:%d\r\ndurable_lsn:%d\r\ncache_hits:%d\r\ncache_misses:%d\r\ncache_invalidations:%d\r\n", s.backend, s.AppendLSN(), s.DurableLSN(), engine.CacheHits(), engine.CacheMisses(), engine.CacheInvalidations())), false
+		var info strings.Builder
+		fmt.Fprintf(&info, "# deltadb\r\nbackend_mode:%s\r\ncache_hits:%d\r\ncache_misses:%d\r\ncache_invalidations:%d\r\n", s.backend, engine.CacheHits(), engine.CacheMisses(), engine.CacheInvalidations())
+		for _, row := range s.statusRows() {
+			fmt.Fprintf(&info, "%s:%s\r\n", row[0], row[1])
+		}
+		return bulk(info.String()), false
 	case cmd == "QUIT" && len(a) == 1:
 		return ok, true
 	}
@@ -658,6 +701,22 @@ func (p *session) query(sql string, describe bool) result {
 	lower := strings.ToLower(sql)
 	if r, handled := p.transactionQuery(sql, lower, describe); handled {
 		return r
+	}
+	switch lower {
+	case "checkpoint":
+		if s.raft != nil {
+			return failure("0A000", errRaftCheckpoint.Error())
+		}
+		if !describe {
+			if err := s.Checkpoint(); err != nil {
+				return failure("58030", "checkpoint failed")
+			}
+		}
+		return result{tag: "CHECKPOINT"}
+	case "show deltadb.status":
+		s.lockState()
+		defer s.unlockState()
+		return result{cols: []string{"name", "value"}, rows: s.statusRows(), tag: "SHOW"}
 	}
 	if r, ok := p.tableQuery(sql, describe); ok {
 		return r
@@ -1085,4 +1144,26 @@ func (s *Server) HandlePGConn(c net.Conn) {
 			}
 		}
 	})
+}
+
+// statusRows is shared by INFO and SHOW. Caller holds the state locks.
+func (s *Server) statusRows() [][]string {
+	var st wal.WALStats
+	var replicated, published uint64
+	if s.raft != nil {
+		r := s.raft.LSNs()
+		st.AppendLSN, st.DurableLSN = r.AppendLSN, r.DurableLSN
+		replicated, published = r.ReplicatedLSN, r.PublishedLSN
+	} else {
+		st = s.log.Stats()
+		replicated, published = st.DurableLSN, s.applied
+	}
+	return [][]string{
+		{"append_lsn", fmt.Sprint(st.AppendLSN)}, {"durable_lsn", fmt.Sprint(st.DurableLSN)},
+		{"replicated_lsn", fmt.Sprint(replicated)}, {"published_lsn", fmt.Sprint(published)},
+		{"applied_lsn", fmt.Sprint(s.applied)}, {"wal_bytes", fmt.Sprint(st.WALBytes)},
+		{"fsync_count", fmt.Sprint(st.FsyncCount)}, {"group_commit_batches", fmt.Sprint(st.GroupCommitBatches)},
+		{"snapshot_lsn", fmt.Sprint(st.SnapshotLSN)}, {"base_lsn", fmt.Sprint(st.BaseLSN)},
+		{"tables", fmt.Sprint(len(s.tables))}, {"indexes", fmt.Sprint(len(s.indexes))}, {"vectors", fmt.Sprint(len(s.vectors))},
+	}
 }

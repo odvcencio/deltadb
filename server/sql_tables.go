@@ -35,13 +35,15 @@ type tableSchema struct {
 type indexDef struct{ Name, Table, Column string }
 type sqlRow map[string]string
 type tableState struct {
-	tables  map[string]tableSchema
-	indexes map[string]indexDef
-	secIdx  map[string]map[string]map[string]bool
-	rows    map[string]map[string]sqlRow
+	reservedPK map[string]uint64
+	tables     map[string]tableSchema
+	indexes    map[string]indexDef
+	secIdx     map[string]map[string]map[string]bool
+	rows       map[string]map[string]sqlRow
 }
 
 func (s *Server) initTables() {
+	s.reservedPK = make(map[string]uint64)
 	s.tables = make(map[string]tableSchema)
 	s.indexes = make(map[string]indexDef)
 	s.secIdx = make(map[string]map[string]map[string]bool)
@@ -142,6 +144,16 @@ func (s *Server) applyTables(writes map[string]txWrite) error {
 			delete(rows, c.pk)
 		} else {
 			rows[c.pk] = c.row
+			// Recover the committed high-water mark from row records. Local
+			// inserts need no shared schema write just to advance the sequence.
+			if s.raft == nil {
+				if t, ok := s.tables[c.table]; ok {
+					if n, err := strconv.ParseUint(c.pk, 10, 63); err == nil && n >= t.NextPK {
+						t.NextPK = n + 1
+						s.tables[c.table] = t
+					}
+				}
+			}
 		}
 		s.keyVer[scanPrefix+c.table] = s.commitSeq + 1
 	}
@@ -417,7 +429,11 @@ func (q *tableStmt) insert(t tableSchema) result {
 		row[c.Name] = q.value(c, q.literal())
 	}
 	q.expect(")")
+	priorPK := t.NextPK
 	pk, explicit := row[t.PKCol]
+	if q.s.raft == nil {
+		t.NextPK = max(t.NextPK, q.s.reservedPK[t.Name])
+	}
 	if !explicit {
 		if t.PKCol != "" && q.column(t, t.PKCol).TypeOID != 20 {
 			return failure("23502", "missing primary key")
@@ -430,12 +446,18 @@ func (q *tableStmt) insert(t tableSchema) result {
 			row[t.PKCol] = pk
 		}
 		t.NextPK++
-		q.tx.putJSON(tablePrefix+t.Name, t)
 	} else if q.column(t, t.PKCol).TypeOID == 20 {
-		if n, _ := strconv.ParseUint(pk, 10, 64); n >= t.NextPK {
-			t.NextPK = n + 1
+		if n, err := strconv.ParseUint(pk, 10, 63); err == nil {
+			t.NextPK = max(t.NextPK, n+1)
+		}
+	}
+	if q.s.raft != nil {
+		if t.NextPK > priorPK {
 			q.tx.putJSON(tablePrefix+t.Name, t)
 		}
+	} else if !q.describe && q.err.code == "" {
+		// Reservations can leave gaps after rollback, like a SQL sequence.
+		q.s.reservedPK[t.Name] = t.NextPK
 	}
 	key := rowPrefix + t.Name + ":" + pk
 	if _, ok := q.s.snapshot(q.tx, key); ok && !q.describe {

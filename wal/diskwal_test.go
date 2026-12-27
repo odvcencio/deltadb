@@ -3,10 +3,13 @@ package wal
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -185,4 +188,137 @@ func TestTruncateFrom(t *testing.T) {
 	if !ok || i != 3 || r.PrevLSN != 2 || r.TxID != 2 {
 		t.Fatal(r)
 	}
+}
+
+func TestGroupCommitDurabilityAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	w := openTest(t, dir)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	want := make([]string, 321)
+	for worker := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := range 10 {
+				payload := fmt.Sprintf("%d/%d", worker, j)
+				i, err := w.AppendDurableGrouped(Record{Kind: KindPut, Payload: []byte(payload)})
+				if err != nil || i == 0 || i > 320 || w.DurableLSN() < i {
+					t.Errorf("commit %d: %v", i, err)
+					return
+				}
+				want[i] = payload
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	st := w.Stats()
+	t.Logf("%+v", st)
+	if st.FsyncCount >= 320 || st.DurableLSN != 320 || st.GroupCommitBatches == 0 {
+		t.Fatal(st)
+	}
+	must(t, w.Close())
+	rows, err := openTest(t, dir).ReadAll()
+	must(t, err)
+	if len(rows) != 320 {
+		t.Fatal(len(rows))
+	}
+	for j, r := range rows {
+		if r.LSN != uint64(j+1) || r.PrevLSN != uint64(j) || string(r.Payload) != want[j+1] {
+			t.Fatal(j, r)
+		}
+	}
+}
+
+func TestOnlineWALCompactionAndRestartRecovery(t *testing.T) {
+	dir := t.TempDir()
+	w := openTest(t, dir)
+	state := map[string][]byte{}
+	write := func(first, last int) {
+		for j := first; j <= last; j++ {
+			k, v := fmt.Sprintf("k%d", j), []byte(fmt.Sprintf("v%d", j))
+			state[k] = v
+			i, err := w.AppendDurable(Record{Kind: KindPut, HLC: uint64(j), Payload: EncodeKVPayload(k, v)})
+			must(t, err)
+			if i != uint64(j) {
+				t.Fatal(i)
+			}
+		}
+	}
+	write(1, 400)
+	prefix := Checkpoint{LSN: 400, HLC: 400, State: maps.Clone(state)}
+	write(401, 500)
+	before := w.Stats().WALBytes
+	must(t, w.CompactCheckpoint(prefix))
+	if w.Stats().WALBytes >= before {
+		t.Fatal(w.Stats())
+	}
+	checkTail := func(first, n int) {
+		rows, err := w.ReadFrom(uint64(first))
+		must(t, err)
+		if len(rows) != n {
+			t.Fatal(len(rows))
+		}
+		for j, r := range rows {
+			k := fmt.Sprintf("k%d", first+j)
+			if r.LSN != uint64(first+j) || !bytes.Equal(r.Payload, EncodeKVPayload(k, state[k])) {
+				t.Fatal(r)
+			}
+		}
+	}
+	checkTail(401, 100)
+	if _, ok := w.RecordAt(400); ok {
+		t.Fatal("compacted frame accessible")
+	}
+	if _, err := w.ReplayPITR(0, 399); err == nil {
+		t.Fatal("accepted unavailable history")
+	}
+	snap := Checkpoint{LSN: 500, HLC: 500, State: state}
+	// Simulate interruption after the snapshot rename on a second checkpoint.
+	must(t, w.WriteCheckpoint(snap))
+	must(t, w.Close())
+	w = openTest(t, dir)
+	checkTail(401, 100)
+	must(t, w.CompactCheckpoint(snap))
+	st := w.Stats()
+	if st.WALBytes != 0 || st.BaseLSN != 500 || st.SnapshotLSN != 500 || st.DurableLSN != 500 {
+		t.Fatal(st)
+	}
+	write(501, 550)
+	must(t, w.Close())
+	w = openTest(t, dir)
+	checkTail(501, 50)
+	got, err := w.ReplayPITR(0, 0)
+	must(t, err)
+	if !reflect.DeepEqual(got, state) || w.AppendLSN() != 550 {
+		t.Fatal(len(got), w.Stats())
+	}
+	must(t, w.TruncateFrom(525))
+	if w.AppendLSN() != 524 {
+		t.Fatal(w.Stats())
+	}
+	checkTail(501, 24)
+}
+
+func TestEnqueuedTruncationAndSyncFailure(t *testing.T) {
+	w := openTest(t, t.TempDir())
+	_, old, err := w.EnqueueDurable(Record{})
+	must(t, err)
+	must(t, w.TruncateFrom(1))
+	_, err = w.AppendDurable(Record{})
+	must(t, err)
+	if old() == nil {
+		t.Fatal("acknowledged reused LSN")
+	}
+	_, a, err := w.EnqueueDurable(Record{})
+	must(t, err)
+	_, b, err := w.EnqueueDurable(Record{})
+	must(t, err)
+	must(t, w.file.Close())
+	if a() == nil || b() == nil || w.DurableLSN() != 1 {
+		t.Fatal(w.Stats())
+	}
+	w.file = nil
 }

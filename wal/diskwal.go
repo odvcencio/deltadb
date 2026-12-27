@@ -7,6 +7,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -64,9 +65,26 @@ func (r Record) frame() []byte {
 	return b
 }
 
-// end[i] is the byte offset immediately after LSN i, including end[0] = 0.
+type WALStats struct {
+	AppendLSN, DurableLSN, SnapshotLSN, BaseLSN, FsyncCount, GroupCommitBatches uint64
+	WALBytes                                                                    int64
+}
+
+func (w *DiskWAL) Stats() WALStats {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return WALStats{w.appendLSN, w.durableLSN, w.snapLSN, w.baseLSN, w.fsyncCount, w.groupCommitBatches, w.walBytes}
+}
+
+// end[i-baseLSN] is the offset after LSN i, with end[0] = 0.
 type DiskWAL struct {
 	mu                                                sync.Mutex
+	syncCond                                          *sync.Cond
+	syncing                                           bool
+	syncErr                                           error
+	baseLSN, fsyncCount, groupCommitBatches           uint64
+	walBytes                                          int64
+	waiters                                           map[uint64]*ticket
 	dir                                               string
 	file                                              *os.File
 	end                                               []int64
@@ -75,7 +93,7 @@ type DiskWAL struct {
 }
 
 func (w *DiskWAL) read(i uint64, limit int64) (Record, error) {
-	off := w.end[i-1]
+	off := w.end[i-w.baseLSN-1]
 	var h [HeaderBytes]byte
 	if limit-off < HeaderBytes {
 		return Record{}, errFrame
@@ -114,6 +132,8 @@ func Open(dir string) (*DiskWAL, error) {
 		return nil, err
 	}
 	w := &DiskWAL{dir: dir, end: []int64{0}}
+	w.syncCond = sync.NewCond(&w.mu)
+	w.waiters = make(map[uint64]*ticket)
 	snap, ok, err := w.LoadCheckpoint()
 	if err != nil {
 		return nil, err
@@ -135,11 +155,29 @@ func Open(dir string) (*DiskWAL, error) {
 	if err != nil {
 		return nil, err
 	}
-	for w.end[w.appendLSN] < info.Size() {
+	// A crash between the two renames can leave an older compacted
+	// prefix (or the original full WAL) alongside the new snapshot.
+	w.baseLSN = w.snapLSN
+	if w.snapLSN > 0 && info.Size() >= HeaderBytes {
+		var h [HeaderBytes]byte
+		if _, err = f.ReadAt(h[:], 0); err != nil {
+			return nil, err
+		}
+		if le.Uint32(h[76:]) == crc(h[:76]) {
+			first := le.Uint64(h[16:])
+			if first == 0 || first-1 > w.snapLSN {
+				err = errors.New("wal: gap after checkpoint")
+				return nil, err
+			}
+			w.baseLSN = first - 1
+		}
+	}
+	w.appendLSN = w.baseLSN
+	for w.walBytes < info.Size() {
 		var r Record
 		r, err = w.read(w.appendLSN+1, info.Size())
 		if errors.Is(err, errFrame) {
-			off := w.end[w.appendLSN]
+			off := w.walBytes
 			w.truncatedBytes = info.Size() - off
 			if err = f.Truncate(off); err != nil {
 				return nil, err
@@ -151,6 +189,13 @@ func Open(dir string) (*DiskWAL, error) {
 		}
 		w.advance(r)
 	}
+	if w.appendLSN < w.snapLSN {
+		// The snapshot covers the entire surviving prefix.
+		if err = f.Truncate(0); err != nil {
+			return nil, err
+		}
+		w.baseLSN, w.appendLSN, w.walBytes, w.end = w.snapLSN, w.snapLSN, 0, []int64{0}
+	}
 	if _, err = w.Sync(); err != nil {
 		return nil, err
 	}
@@ -161,7 +206,8 @@ func Open(dir string) (*DiskWAL, error) {
 }
 
 func (w *DiskWAL) advance(r Record) {
-	w.end = append(w.end, w.end[w.appendLSN]+HeaderBytes+int64(len(r.Payload)))
+	w.walBytes += HeaderBytes + int64(len(r.Payload))
+	w.end = append(w.end, w.walBytes)
 	w.appendLSN = r.LSN
 	w.lastHLC = max(w.lastHLC, r.HLC)
 	if r.Kind == KindRaftEntry {
@@ -173,6 +219,12 @@ func (w *DiskWAL) appendRecord(r Record) (uint64, error) {
 	if w.file == nil {
 		return 0, os.ErrClosed
 	}
+	if w.syncErr != nil {
+		return 0, w.syncErr
+	}
+	if w.appendLSN == math.MaxUint64 {
+		return 0, errors.New("wal: LSN exhausted")
+	}
 	if uint64(len(r.Payload)) > math.MaxUint32-HeaderBytes {
 		return 0, errors.New("wal: frame too large")
 	}
@@ -183,8 +235,13 @@ func (w *DiskWAL) appendRecord(r Record) (uint64, error) {
 		}
 		r.HLC = max(uint64(time.Now().UnixMilli())<<20, w.lastHLC+1)
 	}
-	off := w.end[w.appendLSN]
+	off := w.walBytes
 	if _, err := w.file.WriteAt(r.frame(), off); err != nil {
+		w.syncErr = err
+		w.waitIdle()
+		if w.file == nil {
+			return 0, err
+		}
 		if rollback := w.file.Truncate(off); rollback != nil {
 			w.file.Close()
 			w.file = nil
@@ -202,15 +259,27 @@ func (w *DiskWAL) Append(r Record) (uint64, error) {
 	return w.appendRecord(r)
 }
 
+func (w *DiskWAL) waitIdle() {
+	for w.syncing {
+		w.syncCond.Wait()
+	}
+}
+
+// Explicit syncs also serialize recovery and truncation with appends.
 func (w *DiskWAL) syncFile() (uint64, error) {
+	w.waitIdle()
 	if w.file == nil {
 		return w.durableLSN, os.ErrClosed
 	}
-	if err := w.file.Sync(); err != nil {
-		return w.durableLSN, err
+	if w.syncErr != nil {
+		return w.durableLSN, w.syncErr
 	}
-	w.durableLSN = w.appendLSN
-	return w.durableLSN, nil
+	w.fsyncCount++
+	w.syncErr = w.file.Sync()
+	if w.syncErr == nil {
+		w.durableLSN = w.appendLSN
+	}
+	return w.durableLSN, w.syncErr
 }
 
 func (w *DiskWAL) Sync() (uint64, error) {
@@ -219,29 +288,96 @@ func (w *DiskWAL) Sync() (uint64, error) {
 	return w.syncFile()
 }
 
-func (w *DiskWAL) AppendDurable(r Record) (uint64, error) {
+func (w *DiskWAL) AppendDurable(r Record) (uint64, error) { return w.AppendDurableGrouped(r) }
+
+func (w *DiskWAL) AppendDurableGrouped(r Record) (uint64, error) {
+	i, wait, err := w.EnqueueDurable(r)
+	if err != nil {
+		return 0, err
+	}
+	return i, wait()
+}
+
+type ticket struct{ truncated bool }
+
+// EnqueueDurable writes a frame. Call wait after releasing caller locks.
+func (w *DiskWAL) EnqueueDurable(r Record) (lsn uint64, wait func() error, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	i, err := w.appendRecord(r)
-	if err == nil {
-		_, err = w.syncFile()
+	lsn, err = w.appendRecord(r)
+	if err != nil {
+		return 0, nil, err
 	}
-	return i, err
+	t := new(ticket)
+	w.waiters[lsn] = t
+	return lsn, func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		defer func() {
+			if w.waiters[lsn] == t {
+				delete(w.waiters, lsn)
+			}
+		}()
+		for {
+			if t.truncated {
+				return errors.New("wal: enqueued record truncated")
+			}
+			if w.durableLSN >= lsn {
+				return nil
+			}
+			if w.syncErr != nil {
+				return w.syncErr
+			}
+			if w.file == nil {
+				return os.ErrClosed
+			}
+			if w.syncing {
+				w.syncCond.Wait()
+				continue
+			}
+			// Only frames complete before Sync started are covered by this batch.
+			w.syncing = true
+			target, f := w.appendLSN, w.file
+			w.mu.Unlock()
+			syncErr := f.Sync()
+			w.mu.Lock()
+			w.syncing = false
+			w.fsyncCount++
+			w.groupCommitBatches++
+			if syncErr == nil {
+				w.durableLSN = target
+			} else {
+				w.syncErr = syncErr
+			}
+			w.syncCond.Broadcast()
+		}
+	}, nil
 }
 
 func (w *DiskWAL) TruncateFrom(i uint64) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.waitIdle()
 	if w.file == nil {
 		return os.ErrClosed
+	}
+	if w.syncErr != nil {
+		return w.syncErr
 	}
 	if i <= w.snapLSN || i > w.appendLSN+1 {
 		return errors.New("wal: invalid truncation or checkpoint overlap")
 	}
-	if err := w.file.Truncate(w.end[i-1]); err != nil {
+	if err := w.file.Truncate(w.end[i-w.baseLSN-1]); err != nil {
 		return err
 	}
-	w.end = w.end[:i]
+	for n, t := range w.waiters {
+		if n >= i {
+			t.truncated = true
+			delete(w.waiters, n)
+		}
+	}
+	w.end = w.end[:i-w.baseLSN]
+	w.walBytes = w.end[len(w.end)-1]
 	w.appendLSN = i - 1
 	w.durableLSN = min(w.durableLSN, i-1)
 	_, err := w.syncFile()
@@ -257,8 +393,8 @@ func (w *DiskWAL) ReadFrom(start uint64) ([]Record, error) {
 		return nil, os.ErrClosed
 	}
 	var out []Record
-	for i := max(start, 1); i <= w.appendLSN; i++ {
-		r, err := w.read(i, w.end[i])
+	for i := max(start, w.baseLSN+1); i <= w.appendLSN; i++ {
+		r, err := w.read(i, w.end[i-w.baseLSN])
 		if err != nil {
 			return nil, err
 		}
@@ -270,10 +406,10 @@ func (w *DiskWAL) ReadFrom(start uint64) ([]Record, error) {
 func (w *DiskWAL) RecordAt(i uint64) (Record, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil || i == 0 || i > w.appendLSN {
+	if w.file == nil || i <= w.baseLSN || i > w.appendLSN {
 		return Record{}, false
 	}
-	r, err := w.read(i, w.end[i])
+	r, err := w.read(i, w.end[i-w.baseLSN])
 	return r, err == nil
 }
 
@@ -286,6 +422,7 @@ func (w *DiskWAL) TruncatedBytes() int64 { w.mu.Lock(); defer w.mu.Unlock(); ret
 func (w *DiskWAL) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.waitIdle()
 	if w.file == nil {
 		return nil
 	}
@@ -308,13 +445,69 @@ const snapMagic = "DDS1"
 func (w *DiskWAL) WriteCheckpoint(s Checkpoint) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.writeCheckpoint(s)
+}
+
+func (w *DiskWAL) CompactCheckpoint(s Checkpoint) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.waitIdle()
+	if w.syncErr != nil {
+		return w.syncErr
+	}
+	// Preserve the clock across repeated checkpoints of an empty tail.
+	if s.HLC == 0 && s.LSN == w.appendLSN {
+		s.HLC = w.lastHLC
+	}
+	if err := w.writeCheckpoint(s); err != nil {
+		return err
+	}
+	cut := s.LSN - w.baseLSN
+	offset := w.end[cut]
+	f, err := os.CreateTemp(w.dir, "active-*.wal.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = io.CopyN(f, io.NewSectionReader(w.file, offset, w.walBytes-offset), w.walBytes-offset)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	// Open before rename so a failed open can never strand future appends
+	// on the unlinked old inode.
+	next, err := os.OpenFile(f.Name(), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), filepath.Join(w.dir, "active.wal")); err != nil {
+		next.Close()
+		return err
+	}
+	dirErr := syncDir(w.dir)
+	closeErr := w.file.Close()
+	w.file = next
+	end := make([]int64, uint64(len(w.end))-cut)
+	for j, v := range w.end[cut:] {
+		end[j] = v - offset
+	}
+	w.end = end
+	w.baseLSN = s.LSN
+	w.walBytes -= offset
+	w.syncErr = dirErr
+	return errors.Join(dirErr, closeErr)
+}
+
+func (w *DiskWAL) writeCheckpoint(s Checkpoint) error {
 	if w.file == nil {
 		return os.ErrClosed
 	}
 	if s.SchemaV == 0 {
 		s.SchemaV = WireSchemaV
 	}
-	if s.SchemaV != WireSchemaV || s.LSN > w.durableLSN {
+	if s.SchemaV != WireSchemaV || s.LSN > w.durableLSN || s.LSN < w.baseLSN {
 		return errors.New("wal: invalid checkpoint version or undurable LSN")
 	}
 	var b bytes.Buffer
@@ -411,8 +604,11 @@ func (w *DiskWAL) ReplayPITR(hlc, lsn uint64) (map[string][]byte, error) {
 		}
 		start = s.LSN + 1
 	}
+	if start <= w.baseLSN {
+		return nil, errors.New("wal: requested history was compacted")
+	}
 	for i := start; i <= w.appendLSN && (lsn == 0 || i <= lsn); i++ {
-		r, err := w.read(i, w.end[i])
+		r, err := w.read(i, w.end[i-w.baseLSN])
 		if err != nil {
 			return nil, err
 		}

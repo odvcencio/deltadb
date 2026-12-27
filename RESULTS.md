@@ -95,11 +95,39 @@ Measured with `GOMAXPROCS=1 GOWORK=off go test -v -run='^$' -bench=BenchmarkDelt
 | `BenchmarkDeltaDB_PG_TxBeginCommit` (2 RTT) | `79,240` | `12,620` | `11,490` | `30,906` | `272` | `25` |
 | `BenchmarkDeltaDB_PG_VecSearch` (256 vecs, top 10) | `17,942` | `55,734` | `51,311` | `170,575` | `6,280` | `117` |
 
+## Phase 3C Group-Commit WAL Durability, Online WAL Compaction & Live LSN Observability
+
+Verified with `GOWORK=off CGO_ENABLED=0 go vet ./...` (exit `0`), `GOWORK=off CGO_ENABLED=0 go build -o deltadbd ./cmd/deltadbd` (**`5,766,062 B` / `5.50 MiB`**, zero external Go deps), and `GOWORK=off go test -race -v -count=1 -timeout 240s ./...` (**`27/27 PASS`**, zero races, zero skips):
+
+| Package | Result | Runtime | Key Verified Scenarios |
+| --- | --- | ---: | --- |
+| `m31labs.dev/deltadb/wal` | **8/8 PASS** | `3.049s` | All Phase 2 tests plus **`TestGroupCommitDurabilityAndConcurrency`** (`320` durable records in **`20` group-commit batches**, `21` fsyncs incl. Open, `320/320` recovered), **`TestOnlineWALCompactionAndRestartRecovery`** (`1.81s`), `TestEnqueuedTruncationAndSyncFailure` (`0.01s`) |
+| `m31labs.dev/deltadb/raft` | **5/5 PASS** | `3.699s` | **`TestThreeNodeRaftFailoverZeroLoss`** (`1.32s`, `terms 1 to 2, 30/30`), `StaleTermRejection`, `ConflictRecovery`, `PipeRaftFailover` (`1.26s`), `NoQuorum` |
+| `m31labs.dev/deltadb/server` | **14/14 PASS** | `15.992s` | All Phase 2/3/3B tests plus **`TestOnlineWALCompactionAndRestartRecovery`** (`1.97s`, **`48,790 -> 0 B`** WAL at LSN `505`, all 550 keys + TTL + SQL table + `IndexScan` + vectors intact after reopen, `SAVE`/`BGSAVE`/`INFO`/`SHOW deltadb.status`), **`TestGroupCommitParallelServerWrites`** (`0.07s`, `160` writes in **`20` batches**, `21` fsyncs incl. Open), `TestParallelGeneratedPrimaryKeys` (`0.02s`), `TestConcurrentIncrementAndCheckpoint` (`0.07s`) |
+
+### Live Localhost TCP Benchmarks (`GOMAXPROCS=4`, `benchtime=500ms`, `Intel(R) Core(TM) Ultra 9 285`)
+
+Measured with `GOWORK=off go test -v -run='^$' -bench=BenchmarkDeltaDB -benchmem -benchtime=500ms ./server` (`6.353s`, persistent loopback TCP, complete request/response round-trip; `PG_TxBeginCommit` measures 2 RTT; parallel benchmarks use 16 concurrent TCP clients sharing group-commit `fsync`):
+
+| Benchmark | Ops/sec | Avg (`ns/op`) | `p50_ns` | `p99_ns` | `B/op` | `allocs/op` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchmarkDeltaDB_RESP_GET` | `198,245` | `5,044` | `4,544` | `13,040` | `53` | `5` |
+| `BenchmarkDeltaDB_RESP_SET_Durable` (1 client, `fsync`) | `307.4` | `3,253,393` | `3,422,985` | `4,328,425` | `372` | `10` |
+| **`BenchmarkDeltaDB_RESP_SET_Durable_Parallel` (16 clients)** | **`2,849`** (**`9.3×`**) | `350,948` | `5,233,068` | `7,618,064` | `378` | `11` |
+| `BenchmarkDeltaDB_PG_SelectIndexed` (8 rows) | `90,088` | `11,100` | `9,261` | `58,159` | `3,214` | `113` |
+| `BenchmarkDeltaDB_PG_SelectJoin` (2-table, 8 rows) | `43,246` | `23,123` | `18,025` | `140,318` | `13,392` | `224` |
+| `BenchmarkDeltaDB_PG_TxBeginCommit` (2 RTT) | `98,066` | `10,197` | `9,162` | `28,383` | `272` | `25` |
+| **`BenchmarkDeltaDB_PG_TxInsert_Durable_Parallel` (16 clients)** | **`3,073`** (**`10.0×`**) | `325,383` | `4,967,272` | `7,144,231` | `4,240` | `96` |
+| `BenchmarkDeltaDB_PG_VecSearch` (256 vecs, top 10) | `20,368` | `49,097` | `44,515` | `152,765` | `6,360` | `117` |
+
+*(Note: under `GOMAXPROCS=1` `benchtime=250ms`, single-client latencies were consistent (`RESP_GET` `204,100 ops/s`, `PG_TxBeginCommit` `100,148 ops/s`, `RESP_SET_Durable` `315.8 ops/s`), while the 16-client parallel durable benches yielded `322.5` / `316.1 ops/s` because a single `P` does not immediately fan out across concurrent `fsync` syscalls.)*
+
 ## Honest Limits & Notes
 
 - **All 3 targets verified live:** Native C23 (`ftlc -O3`), freestanding 0-import WASM32 (Node), and `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm` + `-race -tags purego` `mir-purego`). (Initial `emit/gopkg` codegen issues on void calls, `[N]T -> []T` coercion, `!T` `@fsm` results, and non-PIC switch jump tables were fixed in Kuda `emit/gopkg`.)
 - **Vector kernel backend note:** `server/` invokes `internal/engine.VecPut` and `internal/engine.VecScoreMipsFiltered` (`0` heap allocs on scoring, WAL-persisted + Raft-replicated across restart, transactional under `BEGIN`/`COMMIT`/`ROLLBACK` and SSI `40001`); in the current `internal/engine` build, `VecScoreMipsFiltered` dispatches through the generated pure-Go Typed MIR path rather than Plan 9 AVX2 `.s`.
 - **SQL persistence scope:** User tables (`__tbl__`), secondary indexes (`__idx__`), rows (`__row__`), and transactional vectors (`__vec__`) persist through the same atomic `__txbatch__` WAL/Raft pipeline with deterministic secondary-index rebuild on reopen. Client RESP/KV keys sharing storage prefixes are isolated via `__user__:`.
+- **Checkpoint scope:** Online WAL compaction (`CHECKPOINT`, `SAVE`, `BGSAVE`) runs on local-WAL standalone mode (`raft == nil`); Raft-managed nodes return an explicit unsupported error rather than truncating Raft's internal log. Local generated primary keys reserve IDs ahead of commit, so rolled-back transactions can leave ID gaps.
 - **WASM32 linear memory:** hosts must grow memory to `14` pages before initializing DeltaDB's static `.bss` slabs.
 - **Future phases:** AEAD envelope encryption at rest and S3 cold-tier offload.
 - **Directory path:** created at `kudadb/` (`pkg kudadb`) with `DeltaDB` (`δDB`), `DeltaSQL` (`δSQL`), and `DeltaQL` branding; safe to rename directory to `deltadb/` if desired.
