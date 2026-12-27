@@ -25,4 +25,4 @@ A zero-GC caching and ACID-compliant hybrid database written in pure **Kuda (`δ
 
 ## Verification & Results
 
-See [`RESULTS.md`](RESULTS.md) for measured native C23 (`ftlc -O3 -mavx2 -mfma --facts`), freestanding 0-import WASM32 (Node), formal `@fsm`/TLA+/Lean 4 proofs, 1,024-seed DST simulation, and microbenchmark results.
+See [`RESULTS.md`](RESULTS.md) for measured 3-target parity (`Native C23 == Freestanding 0-import WASM32 == CGO_ENABLED=0 GoPkg Plan 9 .s AVX2` + `-race -tags purego`), `ftlc --facts` zero-alloc proofs, formal `@fsm`/TLA+/Lean 4 proofs, 1,024-seed DST simulation, and microbenchmark results.

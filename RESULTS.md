@@ -8,16 +8,19 @@ Verified independently against Kuda `0.6.0` (`ftlc 0.4.23`, `node v26.12.1`) wit
 - `kuda lint --strict` (package): `files=10 errors=0 warnings=0 passed=true` (zero `KD7001`–`KD7004` Watch-Out violations, zero `memfs::` in `src/`)
 - `kuda lint --strict tests/deltadb_verify.kd`: `files=1 errors=0 warnings=0 passed=true`
 - `kuda build --target=wasm32`: **`36,647 B` raw / `15,359 B` gzip**, **`0` host imports** (`21.64 ms` compile)
+- `kuda build --target=gopkg`: **`31` Plan 9 `.s` AVX2 kernels (`3,368 B` `.text`)**, `472,723 B` total (`182.86 ms` compile); passes `CGO_ENABLED=0 go vet .`, `go test` (`ftlc-amd64-plan9-asm`), and `go test -race -tags purego` (`mir-purego`)
 - Native C23 E2E binary (`ftlc -std=gnu23 -O3 -mavx2 -mfma --facts`): **`88 KB` static ELF**, **`57/57` `kudadb_*` functions `allocates: null`** (`total_funcs=138`)
 - Source hygiene scan across `src/`: **0 hits**
 
-## Live End-to-End Parity (`C23 == WASM32 == DeltaQL == DeltaSQL`)
+## Live 3-Target End-to-End Parity (`C23 == WASM32 == GoPkg == DeltaQL == DeltaSQL`)
 
-Both `tests/deltadb_e2e.c` (native C23) and `tests/deltadb_wasm.mjs` (freestanding 0-import WASM32 in Node `v26.12.1`, 14 linear memory pages) passed with exact parity:
+All three targets — `tests/deltadb_e2e.c` (native C23), `tests/deltadb_wasm.mjs` (freestanding 0-import WASM32 in Node `v26.12.1`, 14 linear memory pages), and `tests/deltadb_gopkg_test.go` (`CGO_ENABLED=0` `ftlc-amd64-plan9-asm` AND `-race -tags purego` `mir-purego`) — passed with exact parity:
 
 - **Parity digest (`DeltaQL` == PG `DeltaSQL` == MySQL `DeltaSQL` == SQLite CTE `DeltaSQL`):**
   - Native C23: **`0x343ae976bc045e3`**
   - Freestanding WASM32: **`0x343ae976bc045e3`** (exact match)
+  - `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm`): **`0x343ae976bc045e3`** (exact match, `0.002s`)
+  - `-race -tags purego` GoPkg (`mir-purego`): **`0x343ae976bc045e3`** (exact match, `1.010s`)
 - **Wire & Durability:** `PageHeader` (64 B), `WalHeader` (80 B `0x4357`), `RpcFrame` (32 B), `ReplFrame` (80 B), `ManifestMeta` (48 B) `_Static_assert`-verified; CRC-32C corruption rejected; torn-write WAL recovery recovered exact prefix `3/5` records; manifest lock rejected schema/dim/provider mismatches.
 - **Coherent Cache:** cache hit, TTL expiration, and commit-LSN invalidation (`0` stale reads after commit).
 - **ACID MVCC + Cahill SSI:** classic write-skew anomaly (`T1` reads `{1,2}` writes `1`; `T2` reads `{1,2}` writes `2`) aborted one transaction (`c1=0 c2=2 aborts=1 final_sum=100`); HLC `AS OF` time-travel read returned prior value `100`; `mvcc_demo_linear_fsm()` passed.
@@ -38,20 +41,20 @@ Both `tests/deltadb_e2e.c` (native C23) and `tests/deltadb_wasm.mjs` (freestandi
 - `kuda test --sim --runs 1024 --seed 1 --faults crash,drop,reorder,latency,skew tests/deltadb_verify.kd`:
   - **`PASSED runs=1024 crashes=0 drops=0 reorders=0 dups=0 duration=64.802µs`**
 
-## Single-Core Native Microbenchmarks (`ftlc -O3 -mavx2 -mfma`, `0` allocs)
+## Single-Core Benchmarks (`Intel(R) Core(TM) Ultra 9 285`, `0` allocs)
 
-| Operation | Latency |
-| --- | ---: |
-| `cache_get_valid` (hot hit) | `7.9 ns/op` |
-| `cache_put` | `12.9 ns/op` |
-| `vec_score_mips_filtered` (bitmap pre-filter) | `36.4 ns/op` |
-| `dql_parse` + `qir_exec` (`DeltaQL`) | `151.4 ns/op` |
-| `wire_wal_append` (80 B header + CRC-32C) | `305.3 ns/op` |
-| `dsql_parse` + `qir_exec` (MySQL `DeltaSQL`) | `1,886.6 ns/op` |
+| Operation | Native C23 (`ftlc -O3`) | `CGO_ENABLED=0` GoPkg (`.s` AVX2) |
+| --- | ---: | ---: |
+| `cache_get_valid` (hot hit) | `7.9 ns/op` | `13.41 ns/op` (`0 B/op`, `0 allocs/op`) |
+| `cache_put` | `12.9 ns/op` | — |
+| `vec_score_mips_filtered` (bitmap pre-filter) | `36.4 ns/op` | — |
+| `dql_parse` + `qir_exec` (`DeltaQL`) | `151.4 ns/op` | `289.2 ns/op` (`0 B/op`, `0 allocs/op`) |
+| `wire_wal_append` (80 B header + CRC-32C) | `305.3 ns/op` | `1,521.0 ns/op` (`0 B/op`, `0 allocs/op`) |
+| `dsql_parse` + `qir_exec` (MySQL `DeltaSQL`) | `1,886.6 ns/op` | — |
 
-## Honest Limits & Compiler Findings (Kuda `v0.6.0`)
+## Honest Limits & Notes
 
-- **C23 and freestanding WASM32 are fully verified; `emit/gopkg` Go compilation is currently blocked** by Kuda `v0.6.0` codegen gaps on generated array-to-slice conversions, void calls, synthesized `@fsm` return types, and `std::crypto` Go-backend linker references (`gopkg` emission itself succeeds with `21` asm kernels / `2,398 B` `.text`).
+- **All 3 targets verified live:** Native C23 (`ftlc -O3`), freestanding 0-import WASM32 (Node), and `CGO_ENABLED=0` GoPkg (`ftlc-amd64-plan9-asm` + `-race -tags purego` `mir-purego`). (Initial `emit/gopkg` codegen issues on void calls, `[N]T -> []T` coercion, `!T` `@fsm` results, and non-PIC switch jump tables were fixed in Kuda `emit/gopkg`.)
 - **WASM32 linear memory:** hosts must grow memory to `14` pages before initializing DeltaDB's static `.bss` slabs.
 - **MVP scope:** query execution runs over fixed-capacity in-memory slabs with seeded relational tables (`orders`, `customers`, `regions`, `products`, `payments`, `inventory`); live disk `io_uring`/NVMe persistence, network TCP listeners, TLS/AEAD envelope encryption, and S3 cold offload are designed in the architecture blueprint for subsequent waves.
 - **Directory path:** created at `kudadb/` (`pkg kudadb`) with `DeltaDB` (`δDB`), `DeltaSQL` (`δSQL`), and `DeltaQL` branding; safe to rename directory to `deltadb/` if desired.
