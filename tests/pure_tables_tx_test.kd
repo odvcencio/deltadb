@@ -1,0 +1,183 @@
+pkg deltadb
+
+// Build a scratch Kuda package with kuda.toml and symlinks to src/*.kd
+// and this driver under src/. Each nonzero exit identifies a failed check.
+func verify_tables() -> i32 {
+    tbl_reset()
+    let a: i32 = tbl_create(b"items", false)
+    let b: i32 = tbl_create(b"tags", false)
+    if a != 0 || b != 1 || tbl_count() != 2 { return 1 }
+    if tbl_create(b"items", false) != -4207 || tbl_create(b"items", true) != a { return 2 }
+    if tbl_add_col(a, b"id", 1, true) != 0 || tbl_add_col(a, b"tag", 2, false) != 1 { return 3 }
+    if tbl_add_col(b, b"name", 2, false) != 0 || tbl_add_col(b, b"rank", 3, false) != 1 { return 4 }
+    if tbl_add_col(b, b"valid", 4, false) != 2 || tbl_find_col(b, b"valid") != 2 { return 5 }
+    if tbl_col_pg_oid(a, 0) != 20 || tbl_col_pg_oid(a, 1) != 25 { return 6 }
+    if tbl_col_pg_oid(b, 1) != 700 || tbl_col_pg_oid(b, 2) != 16 { return 7 }
+    let x: i32 = tbl_insert(a, 1)
+    let y: i32 = tbl_insert(a, 2)
+    if x != 0 || y != 1 || tbl_insert(a, 1) != -23505 { return 8 }
+    if tbl_set_cell(x, 1, b"82") != 0 || tbl_set_cell(y, 1, b"missing") != 0 { return 9 }
+    let z: i32 = tbl_insert(b, -1)
+    let w: i32 = tbl_insert(b, 2)
+    if tbl_set_cell(z, 0, b"82") != 0 || tbl_set_cell(w, 0, b"220") != 0 { return 10 }
+    var left: [8]u32
+    var right: [8]i32
+    var buf: [256]u8
+    if tbl_select_eq(b, 0, b"82", left) != 1 || tbl_last_used_index() { return 11 }
+    let seq: usize = tbl_explain(b, 0, buf)
+    if !tbl_equal(buf[0..seq], b"SeqScan on tags") { return 12 }
+    if tbl_select_join(a, 1, b, 0, false, left, right) != 1 || right[0] != z { return 13 }
+    let loop: usize = tbl_explain_join(a, 1, b, 0, false, buf)
+    if !tbl_equal(buf[0..loop], b"Inner Nested Loop on items -> SeqScan on tags") { return 14 }
+    let ix: i32 = tbl_create_index(b"by_name", b, 0, false)
+    if ix != 0 || tbl_find_index(b, 0) != ix || idx_lookup(ix, b"82", left) != 1 { return 15 }
+    if tbl_select_eq(b, 0, b"82", left) != 1 || !tbl_last_used_index() { return 16 }
+    let plan: usize = tbl_explain(b, 0, buf)
+    if !tbl_equal(buf[0..plan], b"IndexScan on tags(by_name)") { return 17 }
+    let join: usize = tbl_explain_join(a, 1, b, 0, true, buf)
+    if !tbl_equal(buf[0..join], b"Left Index Nested Loop on items -> IndexScan on tags(by_name)") { return 18 }
+    if tbl_select_join(a, 1, b, 0, true, left, right) != 2 || !tbl_last_used_index() { return 19 }
+    if left[0] != 0 || right[0] != z || left[1] != 1 || right[1] != -1 { return 20 }
+    if idx_start(b"82") != idx_start(b"220") { return 21 }
+    if tbl_delete_where(b, 0, b"82") != 1 || idx_lookup(ix, b"82", left) != 0 { return 22 }
+    if idx_lookup(ix, b"220", left) != 1 || left[0] != (w as u32) { return 23 }
+    if tbl_insert(b, 3) != z || idx_lookup(ix, b"", left) != 1 { return 24 }
+    if tbl_set_cell(z, 0, b"220") != 0 || idx_lookup(ix, b"", left) != 0 { return 25 }
+    if tbl_update_where(b, 0, b"220", 0, b"82") != 2 || idx_lookup(ix, b"220", left) != 0 { return 26 }
+    if tbl_select_join(a, 1, b, 0, false, left, right) != 2 || right[0] == right[1] { return 27 }
+    if tbl_set_cell(z, 0, b"other") != 0 || tbl_delete_where(b, 0, b"other") != 1 { return 28 }
+    var data: [1024]u8
+    let n: usize = tbl_snapshot_encode(data)
+    if n < 14 || wire_get_u32le(data, 0) != 0x31534254 { return 29 }
+    var tiny: [13]u8
+    if tbl_snapshot_encode(tiny) != 0 || tbl_snapshot_decode(tiny) != -58030 { return 30 }
+    // A name change is structurally valid and must fail on CRC alone.
+    data[13] = data[13] ^ 1
+    if tbl_snapshot_decode(data[0..n]) != -58030 || tbl_find(b"items") != a { return 31 }
+    data[13] = data[13] ^ 1
+    data[10] = 9
+    wire_put_u32le(data, n - 4, wire_crc(data[0..n-4]))
+    if tbl_snapshot_decode(data[0..n]) != -58030 || tbl_row_count(a) != 2 { return 32 }
+    data[10] = 2
+    wire_put_u32le(data, n - 4, wire_crc(data[0..n-4]))
+    tbl_reset()
+    if tbl_snapshot_decode(data[0..n]) != 0 || tbl_count() != 2 { return 33 }
+    if tbl_find(b"tags") != b || tbl_find_col(a, b"tag") != 1 || tbl_row_count(b) != 1 { return 34 }
+    if tbl_insert(b, 2) != -23505 || tbl_get_cell(w, 0, buf) != 2 || !tbl_equal(buf[0..2], b"82") { return 35 }
+    if tbl_select_eq(b, 0, b"82", left) != 1 || !tbl_last_used_index() || left[0] != (w as u32) { return 36 }
+    let restored: usize = tbl_explain(b, 0, buf)
+    if !tbl_equal(buf[0..restored], b"IndexScan on tags(by_name)") { return 37 }
+    var copy: [1024]u8
+    if tbl_snapshot_encode(copy) != n || !tbl_equal(copy[0..n], data[0..n]) { return 38 }
+    if tbl_set_cell(-1, 0, b"x") != -4201 || tbl_get_cell(1024, 0, buf) != 0 { return 39 }
+    return 0
+}
+
+func verify_tx() -> i32 {
+    tx_reset()
+    var buf: [64]u8
+    let s: i32 = tx_begin()
+    let k: u64 = tx_hash_bytes(b"hello")
+    if k != 0xa430d84680aabd0b || !tx_active(s) || tx_active(-1) { return 40 }
+    if tx_stage_put(s, TX_KEY_KV, 0, k, b"first") != 0 || tx_stage_put(s, TX_KEY_KV, 0, k, b"new") != 0 { return 41 }
+    if tx_lookup_staged(s, TX_KEY_KV, 0, k, buf) != 3 || !tbl_equal(buf[0..3], b"new") { return 42 }
+    if tx_stage_del(s, TX_KEY_KV, 0, k) != 0 || tx_lookup_staged(s, TX_KEY_KV, 0, k, buf) != -2 { return 43 }
+    if tx_stage_vec(s, 7, 123) != 0 || tx_write_count(s) != 2 { return 44 }
+    if tx_lookup_staged(s, TX_KEY_VEC, 0, 7, buf) != 8 || wire_get_u64le(buf, 0) != 123 { return 45 }
+    tx_rollback(s)
+    if tx_commit_seq() != 0 || tx_active(s) || tx_write_count(s) != 0 || tx_aborts() != 0 { return 46 }
+    let a: i32 = tx_begin()
+    let b: i32 = tx_begin()
+    if tx_lookup_staged(a, TX_KEY_KV, 0, k, buf) != -1 { return 47 }
+    for i in 0..2 {
+        if tx_read_track(a, TX_KEY_ROW, 1, (i + 1) as u64) != 0 { return 48 }
+        if tx_read_track(b, TX_KEY_ROW, 1, (i + 1) as u64) != 0 { return 49 }
+    }
+    if tx_read_track(b, TX_KEY_ROW, 1, 2) != 0 || tx_read_count(b) != 2 { return 50 }
+    if tx_stage_put(a, TX_KEY_ROW, 1, 1, b"a") != 0 || tx_stage_put(b, TX_KEY_ROW, 1, 2, b"b") != 0 { return 51 }
+    if tx_commit_check_ssi(a) != 0 || tx_commit_check_ssi(b) != 40001 { return 52 }
+    if tx_commits() != 1 || tx_aborts() != 1 || tx_active(b) || tx_commit_check_ssi(b) != -1 { return 53 }
+    let v: i32 = tx_begin()
+    let u: i32 = tx_begin()
+    if tx_read_track(v, TX_KEY_VEC, 0, 0) != 0 || tx_stage_vec(u, 7, 9) != 0 { return 54 }
+    if tx_commit_check_ssi(u) != 0 || tx_commit_check_ssi(v) != 40001 { return 55 }
+    let scan: i32 = tx_begin()
+    let writer: i32 = tx_begin()
+    if tx_read_track(scan, TX_KEY_TBL, 2, 0) != 0 || tx_stage_del(writer, TX_KEY_ROW, 2, 8) != 0 { return 56 }
+    if tx_commit_check_ssi(writer) != 0 || tx_commit_check_ssi(scan) != 40001 { return 57 }
+    let p: i32 = tx_begin()
+    let q: i32 = tx_begin()
+    if tx_stage_del(p, TX_KEY_KV, 0, k) != 0 || tx_stage_put(q, TX_KEY_KV, 0, k, b"x") != 0 { return 58 }
+    if tx_commit_check_ssi(p) != 0 || tx_commit_check_ssi(q) != 40001 { return 59 }
+    return 0
+}
+
+func verify_capacity() -> i32 {
+    tx_reset()
+    for i in 0..16 {
+        if tx_begin() != (i as i32) { return 60 }
+    }
+    if tx_begin() != -2 { return 61 }
+    for i in 0..64 {
+        if tx_read_track(15, 1, 0, i as u64) != 0 { return 62 }
+    }
+    if tx_read_track(15, 1, 0, 65) != -2 { return 63 }
+    tx_reset()
+    for i in 0..32 {
+        let s: i32 = tx_begin()
+        for j in 0..32 {
+            if tx_stage_del(s, 1, 0, (i * 32 + j) as u64) != 0 { return 64 }
+        }
+        if tx_stage_del(s, 1, 0, 1025) != -2 || tx_commit_check_ssi(s) != 0 { return 65 }
+    }
+    let slot: i32 = tx_begin()
+    if tx_stage_del(slot, 1, 0, 1024) != 0 || tx_commit_check_ssi(slot) != -2 || tx_commits() != 32 { return 66 }
+    tx_rollback(slot)
+    tbl_reset()
+    let t: i32 = tbl_create(b"full", false)
+    if tbl_add_col(t, b"v", 2, false) != 0 || tbl_create_index(b"ix", t, 0, false) != 0 { return 67 }
+    for i in 0..1024 {
+        if tbl_insert(t, i as i64) != (i as i32) { return 68 }
+    }
+    if tbl_insert(t, 1024) != -53100 || tbl_update_where(t, 0, b"", 0, b"v") != 1024 { return 69 }
+    if tbl_delete_where(t, 0, b"v") != 1024 || tbl_row_count(t) != 0 { return 70 }
+    return 0
+}
+
+func verify_boundaries() -> i32 {
+    tbl_reset()
+    let t: i32 = tbl_create(b"t", false)
+    if tbl_add_col(t, b"c", 2, false) != 0 || tbl_add_col(t, b"d", 2, false) != 1 { return 71 }
+    if tbl_create_index(b"c1", t, 0, false) != 0 || tbl_create_index(b"c2", t, 0, false) != 1 { return 72 }
+    if tbl_create_index(b"d1", t, 1, false) != 2 || tbl_create_index(b"d1", t, 1, true) != 2 { return 73 }
+    let r: i32 = tbl_insert(t, -5)
+    var large: [65]u8
+    if tbl_set_cell(r, 0, large) != -53100 || tbl_set_cell(r, 0, large[0..64]) != 0 { return 74 }
+    var ids: [2]u32
+    var rhs: [1]i32
+    if idx_lookup(1, large[0..64], ids) != 1 || tbl_insert(t, 2) < 0 { return 75 }
+    if tbl_select_join(t, 1, t, 1, false, ids, rhs) != 1 || rhs[0] != r { return 76 }
+    if tbl_delete_where(t, 0, large[0..64]) != 1 || idx_lookup(1, large[0..64], ids) != 0 { return 77 }
+    if idx_lookup(2, b"", ids) != 1 || ids[0] != 1 { return 78 }
+    tx_reset()
+    let a: i32 = tx_begin()
+    let b: i32 = tx_begin()
+    if tx_stage_vec(a, 3, 1) != 0 || tx_stage_vec(b, 3, 2) != 0 { return 79 }
+    if tx_commit_check_ssi(a) != 0 || tx_commit_check_ssi(b) != 40001 { return 80 }
+    let x: i32 = tx_begin()
+    let y: i32 = tx_begin()
+    if tx_stage_put(x, 1, 0, 3, large) != -2 || tx_write_count(x) != 0 { return 81 }
+    if tx_stage_del(x, 1, 0, 3) != 0 || tx_stage_del(y, 1, 0, 1027) != 0 { return 82 }
+    if tx_commit_check_ssi(x) != 0 || tx_commit_check_ssi(y) != 0 { return 83 }
+    return 0
+}
+
+pub func main() -> i32 {
+    let tables: i32 = verify_tables()
+    if tables != 0 { return tables }
+    let tx: i32 = verify_tx()
+    if tx != 0 { return tx }
+    let capacity: i32 = verify_capacity()
+    if capacity != 0 { return capacity }
+    return verify_boundaries()
+}
