@@ -2,7 +2,7 @@
 
 A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, and Raft-ready database written **100% in pure Kuda (`δ&` v0.10.0)** — **zero Go code, zero `go.mod`, zero external dependencies**.
 
-`cmd/deltadbd` compiles directly to a **`196,800 B` (`192.2 KiB`)** statically linked x86-64 ELF (`--runtime=pthread`) or **`215,360 B` (`210.3 KiB`)** on default M:N work-stealing fibers (`ZERO DT_NEEDED`, `allocates: null` across all functions in the compiler receipt).
+`cmd/deltadbd` compiles directly to a **`197,568 B` (`192.9 KiB`)** statically linked x86-64 ELF (`--runtime=pthread`) or **`216,128 B` (`211.1 KiB`)** on default M:N work-stealing fibers (`ZERO DT_NEEDED`, `allocates: null` across all functions in the compiler receipt).
 
 ## Package Layout (Flat Kuda Packages)
 

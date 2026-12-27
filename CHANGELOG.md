@@ -17,7 +17,7 @@ All notable changes to DeltaDB are documented in this file.
 - `INNER JOIN` + `EXPLAIN` join query support wired to `storage.TblSelectJoin` / `storage.TblExplainJoin`, plus `replicated_lsn`, `published_lsn`, `base_lsn`, `leader`, and `term` in `INFO` and `SHOW deltadb.status`.
 - `storage.WalInstallSnapshot` and `storage.WalReadSeq` for atomic follower snapshot catch-up and sequential WAL replication.
 - Zero-Go live E2E, crash-recovery, 3-node Raft cluster, and benchmark suite (`tests/e2e_live_test.py`).
-- Standalone static `cmd/deltadbd/main.kd` (`196,800 B` `--runtime=pthread` / `192 KiB` peak RSS; `215,360 B` default M:N fibers / `520 KiB` peak RSS; `ZERO DT_NEEDED`, `allocates: null`) verified live across RESP3, PGWire v3 (`INNER JOIN`, `EXPLAIN`, ACID SSI `40001`), vector search, `CHECKPOINT`/`SAVE` (`1,594 -> 0 B`), `SIGKILL` recovery (`LSN 116`), and 3-node TCP Raft election + `InstallSnapshot` catch-up + leader failover.
+- Standalone static `cmd/deltadbd/main.kd` (`197,568 B` `--runtime=pthread` / `344 KiB` peak RSS; `216,128 B` default M:N fibers / `192 KiB` peak RSS; `ZERO DT_NEEDED`, `allocates: null`) verified live against Kuda `fix/deltadb-v0101` (`7d4ed35`) across RESP3 (`25,773.4 ops/s` `GET`, `314.5 ops/s` durable `SET`), PGWire v3 (`27,965.9 ops/s` indexed `SELECT`, `INNER JOIN`, `EXPLAIN`, ACID SSI `40001`, oversized `JOIN` `53100` bounds guard), vector search (`NaN`/`+Inf` guard), `CHECKPOINT`/`SAVE` (`1,594 -> 0 B`), `SIGKILL` recovery (`LSN 182`, `4` tables, `1` vector), corrupt `InstallSnapshot` state-preservation guard, `.`/`..` WAL path rejection, and 3-node TCP Raft election + `InstallSnapshot` catch-up + leader failover.
 
 ## [0.1.0] - 2026-12-26
 
