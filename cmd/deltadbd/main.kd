@@ -16,6 +16,7 @@ struct ServerState {
     published_lsn: u64,
     leader: u64,
     term: u64,
+    last_log_term: u64,
     follower: bool,
     keys: [32768]u8,
     values: [131072]u8,
@@ -40,6 +41,15 @@ var (
     clients: [4]Session
     snapshot: [1048576]u8
     rpc: [65536]u8
+    outBuf: [65536]u8
+    peerAddrData: [256]u8
+    peerAddrLen: [4]usize
+    peerNext: [4]u64
+    peerMatch: [4]u64
+    peerCount: usize = 0
+    votedFor: u64 = 0
+    electionDeadline: u64 = 0
+    heartbeatAt: u64 = 0
     dataDir: str = "./deltadb-data"
     node: u64 = 1
     peers: str = ""
@@ -436,7 +446,12 @@ func metric(i: usize) -> []u8 {
     if i == 2 { return b"wal_bytes"; }
     if i == 3 { return b"fsync_count"; }
     if i == 4 { return b"tables"; }
-    return b"vectors"
+    if i == 5 { return b"vectors"; }
+    if i == 6 { return b"replicated_lsn"; }
+    if i == 7 { return b"published_lsn"; }
+    if i == 8 { return b"base_lsn"; }
+    if i == 9 { return b"leader"; }
+    return b"term"
 }
 
 func reading(i: usize) -> u64 {
@@ -445,7 +460,12 @@ func reading(i: usize) -> u64 {
     if i == 2 { return db.wal_bytes; }
     if i == 3 { return db.fsync_count; }
     if i == 4 { return storage.TblCount() as u64; }
-    return vector.VecCount() as u64
+    if i == 5 { return vector.VecCount() as u64; }
+    if i == 6 { return db.replicated_lsn; }
+    if i == 7 { return db.published_lsn; }
+    if i == 8 { return storage.WalBaseLSN(); }
+    if i == 9 { return db.leader; }
+    return db.term
 }
 
 func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:rw {
@@ -456,9 +476,9 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
     }
     if k == 10 { return wire.RespOK(out); }
     if k == 7 {
-        var info: [512]u8
+        var info: [1024]u8
         var p: usize = 0
-        for j in 0..6 {
+        for j in 0..11 {
             p = copyAt(info,p,metric(j))
             info[p] = 58
             p = digits(info,p+1,reading(j))
@@ -578,14 +598,14 @@ func pairHeader(mut out: []mut u8, a: []u8, b: []u8) -> usize {
 
 func status(mut out: []mut u8) -> usize {
     var p = pairHeader(out,b"name",b"value")
-    for i in 0..6 {
+    for i in 0..11 {
         let start = p
         p = beginRow(out,p,68,2)
         p = field(out,p,metric(i))
         p = numeric(out,p,reading(i))
         be(out,start+1,p-start-1)
     }
-    return selected(out,p,6)
+    return selected(out,p,11)
 }
 
 func search(s: []u8, mut out: []mut u8) -> !usize {
@@ -640,6 +660,64 @@ func track(tx: i32, kind: u8, hash: u64) -> !void {
     if tx >= 0 && storage.TxReadTrack(tx,kind,0,hash) != 0 { fail 28; }
 }
 
+func stripQual(s: []u8) -> []u8 {
+    for i in 0..s.len {
+        if s[i] == 46 { return s[i+1..s.len]; }
+    }
+    return s
+}
+
+func selectJoin(s: []u8, leftTid: i32, explain: bool, mut out: []mut u8) -> !usize {
+    let rightName = nextToken(s)
+    let rightTid = storage.TblFind(rightName)
+    if rightTid < 0 || !take(s,b"on") { fail 22; }
+    let ltok = stripQual(nextToken(s))
+    if !take(s,b"=") { fail 22; }
+    let rtok = stripQual(nextToken(s))
+    if !done(s) { fail 22; }
+    var lcid = storage.TblFindCol(leftTid,ltok)
+    var rcid = storage.TblFindCol(rightTid,rtok)
+    if lcid < 0 || rcid < 0 {
+        lcid = storage.TblFindCol(leftTid,rtok)
+        rcid = storage.TblFindCol(rightTid,ltok)
+    }
+    if lcid < 0 || rcid < 0 { fail 22; }
+    if explain {
+        var plan: [256]u8
+        let size = storage.TblExplainJoin(leftTid,lcid,rightTid,rcid,false,plan)
+        return single(out,b"QUERY PLAN",plan[0..size],true)
+    }
+    var outL: [1024]u32
+    var outR: [1024]i32
+    let n = storage.TblSelectJoin(leftTid,lcid,rightTid,rcid,false,outL,outR) as usize
+    var lcols: usize = 0
+    var rcols: usize = 0
+    while lcols < 8 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
+    while rcols < 8 && storage.TblColPgOid(rightTid,rcols as i32) != 0 { rcols = rcols+1; }
+    var p = beginRow(out,0,84,lcols+rcols)
+    for i in 0..lcols { p = column(out,p,storage.TblColumnName(leftTid,i as i32),storage.TblColPgOid(leftTid,i as i32)); }
+    for j in 0..rcols { p = column(out,p,storage.TblColumnName(rightTid,j as i32),storage.TblColPgOid(rightTid,j as i32)); }
+    be(out,1,p-1)
+    var cell: [64]u8
+    for r in 0..n {
+        let base = p
+        p = beginRow(out,p,68,lcols+rcols)
+        for i in 0..lcols {
+            let size = storage.TblGetCell(outL[r] as i32,i as i32,cell)
+            p = field(out,p,cell[0..size])
+        }
+        for j in 0..rcols {
+            if outR[r] < 0 { p = field(out,p,b""); }
+            else {
+                let size = storage.TblGetCell(outR[r],j as i32,cell)
+                p = field(out,p,cell[0..size])
+            }
+        }
+        be(out,base+1,p-base-1)
+    }
+    return selected(out,p,n)
+}
+
 func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
     let start = cursor
     let star = take(s,b"*")
@@ -668,6 +746,10 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
     if tid < 0 { fail 22; }
     track(tx,2,0)?
     let suffix = cursor
+    if take(s,b"join") || (take(s,b"inner") && take(s,b"join")) {
+        return selectJoin(s,tid,explain,out)?
+    }
+    cursor = suffix
     var cols: [8]i32
     cursor = start
     if star {
@@ -966,43 +1048,289 @@ func respSession(fd: i32, lock: chan<u8>, mut buf: []mut u8, mut out: []mut u8) 
     }
 }
 
-// Only this worker touches the RPC decoder. The reply byte is 1 for
-// acceptance, 0 for rejection. The header always reports our current term.
-func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro {
+func electionTimeoutNs() -> u64 {
+    return ((180 + (node % 5) * 160) as u64) * 1000000
+}
+
+func peerAddr(p: usize) -> str {
+    return peerAddrData[p*64..p*64+peerAddrLen[p]].as_str()
+}
+
+func updateQuorum() {
+    let total = peerCount + 1
+    var best = db.replicated_lsn
+    for i in 0..peerCount {
+        let cand = peerMatch[i]
+        if cand > db.commit_lsn || cand <= best { continue; }
+        var acks: usize = 1
+        for j in 0..peerCount {
+            if peerMatch[j] >= cand { acks = acks + 1; }
+        }
+        if acks * 2 > total { best = cand; }
+    }
+    if best > db.replicated_lsn { db.replicated_lsn = best; }
+    if db.replicated_lsn > db.published_lsn { db.published_lsn = db.replicated_lsn; }
+}
+
+func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> u8 uses /fs:rw, /clock:ro {
+    let now = clock.mono_ns() as u64
+    if term < db.term { return 0; }
+    if term > db.term {
+        db.term = term
+        db.leader = 0
+        db.follower = true
+        votedFor = 0
+    }
+    if k == 1 {
+        if (votedFor != 0 && votedFor != from) { return 0; }
+        if log_term < db.last_log_term || (log_term == db.last_log_term && index < db.commit_lsn) { return 0; }
+        votedFor = from
+        electionDeadline = now + electionTimeoutNs() + 250000000
+        return 1
+    }
+    if k == 2 || k == 5 {
+        db.leader = from
+        db.follower = from != node
+        electionDeadline = now + electionTimeoutNs() + 250000000
+        if k == 2 && payload.len == 0 {
+            if index > db.commit_lsn { return 0; }
+            var c = commit
+            if c > db.commit_lsn { c = db.commit_lsn; }
+            if c > db.published_lsn { db.published_lsn = c; }
+            return 1
+        }
+        if k == 5 && payload.len >= 1 {
+            if index <= db.commit_lsn { return 1; }
+            if index != db.commit_lsn + 1 { return 0; }
+            let rkind = payload[0]
+            let rbody = payload[1..payload.len]
+            var appErr: i32 = 0
+            if rkind == 9 {
+                let res = applyBatch(rbody)
+                appErr = res.err
+            } else {
+                let res = applyRecord(rkind, rbody)
+                appErr = res.err
+            }
+            if appErr != 0 { return 0; }
+            let wr = appendRecord(rkind, rbody)
+            if wr.err != 0 { return 0; }
+            db.last_log_term = log_term
+            var c = commit
+            if c > db.commit_lsn { c = db.commit_lsn; }
+            if c > db.published_lsn { db.published_lsn = c; }
+            return 1
+        }
+        return 0
+    }
+    if k == 3 {
+        db.leader = from
+        db.follower = from != node
+        electionDeadline = now + electionTimeoutNs() + 250000000
+        if index <= db.commit_lsn { return 1; }
+        let dec = decode(payload)
+        if dec.err != 0 { return 0; }
+        let inst = storage.WalInstallSnapshot(dataDir, "state.snap", index, payload)
+        if inst.err != 0 { return 0; }
+        db.commit_lsn = storage.WalDurableLSN()
+        db.wal_bytes = storage.WalBytes()
+        db.fsync_count = storage.WalFsyncCount()
+        db.last_log_term = log_term
+        db.replicated_lsn = index
+        var c = commit
+        if c > index { c = index; }
+        db.published_lsn = c
+        return 1
+    }
+    return 0
+}
+
+// Inbound Raft RPC listener. Handles RequestVote (1), heartbeat (2),
+// InstallSnapshot (3), and AppendWalEntry (5).
+func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
     while true {
         let n = raft.RaftNetRecvFrame(fd,5000,rpc)?
         let k = raft.RaftNetKind()
         if k == 4 { break; }
         let term = raft.RaftNetTerm()
         let from = raft.RaftNetFrom()
+        let index = raft.RaftNetIndex()
+        let log_term = raft.RaftNetLogTerm()
+        let commit = raft.RaftNetCommit()
         let token = <-lock
-        let result = raft.RaftHandleRPC(k,term,from,raft.RaftNetIndex(),raft.RaftNetLogTerm(),raft.RaftNetCommit(),rpc[0..n as usize])
-        if term > db.term && raft.RaftNetLogTerm() <= term {
-            db.term = term
-            db.leader = 0
-            db.follower = true
-        }
         var reply: [1]u8
-        reply[0] = 0
-        if result == 0 {
-            reply[0] = 1
-            if k != 1 { db.leader = from; db.follower = from != node; }
-        }
-        db.replicated_lsn = raft.ReplReplicatedLSN()
-        db.published_lsn = raft.ReplPublishedLSN()
+        reply[0] = applyRaftRequest(k,term,from,index,log_term,commit,rpc[0..n as usize])
         let current = db.term
-        let index = raft.ReplAppendLSN()
-        let commit = db.published_lsn
+        let curIdx = db.commit_lsn
+        let curLogTerm = db.last_log_term
+        let curCommit = db.published_lsn
         lock <- token
-        raft.RaftNetSendFrame(fd,4,current,node,index,current,commit,reply)?
+        raft.RaftNetSendFrame(fd,4,current,node,curIdx,curLogTerm,curCommit,reply)?
+    }
+}
+
+func sendPeerRPC(addr: str, kind: u8, term: u64, index: u64, log_term: u64, commit: u64, payload: []u8, timeout_ms: u32, mut replyTerm: &mut u64, mut okOut: &mut u8) -> bool uses /net/tcp:rw, /clock:ro {
+    let conn = raft.RaftNetDial(addr)
+    if conn.err != 0 { return false; }
+    let fd = conn.val
+    defer net.close(fd)
+    let sent = raft.RaftNetSendFrame(fd,kind,term,node,index,log_term,commit,payload)
+    if sent.err != 0 { return false; }
+    var rb: [64]u8
+    let got = raft.RaftNetRecvFrame(fd,timeout_ms,rb)
+    if got.err != 0 || raft.RaftNetKind() != 4 || got.val < 1 { return false; }
+    let rt = replyTerm as *mut u64
+    let okp = okOut as *mut u8
+    rt[0] = raft.RaftNetTerm()
+    okp[0] = rb[0]
+    return true
+}
+
+func raftTick(lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    if peerCount == 0 { return; }
+    let now = clock.mono_ns() as u64
+    let tok0 = <-lock
+    let isLeader = !db.follower && db.leader == node
+    let needHB = isLeader && now >= heartbeatAt
+    var needCatchup = false
+    if isLeader {
+        for q in 0..peerCount {
+            if peerNext[q] <= db.commit_lsn { needCatchup = true; }
+        }
+    }
+    let needElect = !isLeader && now >= electionDeadline
+    lock <- tok0
+
+    if isLeader && (needHB || needCatchup) {
+        for p in 0..peerCount {
+            let t1 = <-lock
+            if db.follower || db.leader != node {
+                lock <- t1
+                return
+            }
+            let curTerm = db.term
+            let curCommit = db.commit_lsn
+            let curPub = db.published_lsn
+            let curLogTerm = db.last_log_term
+            let baseLSN = storage.WalBaseLSN()
+            let nextIdx = peerNext[p]
+            var sendKind: u8 = 2
+            var sendIdx: u64 = curCommit
+            var sendLen: usize = 0
+            var ready = true
+            if nextIdx <= baseLSN && baseLSN > 0 {
+                let enc = encode()
+                if enc.err == 0 && enc.val <= 65536 {
+                    sendKind = 3
+                    sendIdx = curCommit
+                    sendLen = enc.val
+                    for j in 0..sendLen { outBuf[j] = snapshot[j]; }
+                } else { ready = false; }
+            } else if nextIdx <= curCommit {
+                var rkind: u8 = 0
+                let rn = storage.WalReadSeq(nextIdx, &mut rkind, outBuf[1..65536])
+                if rn.err == 0 && rn.val >= 0 {
+                    outBuf[0] = rkind
+                    sendKind = 5
+                    sendIdx = nextIdx
+                    sendLen = 1 + (rn.val as usize)
+                } else if rn.err == 0 && rn.val == -1 {
+                    let enc = encode()
+                    if enc.err == 0 && enc.val <= 65536 {
+                        sendKind = 3
+                        sendIdx = curCommit
+                        sendLen = enc.val
+                        for j in 0..sendLen { outBuf[j] = snapshot[j]; }
+                    } else { ready = false; }
+                } else { ready = false; }
+            }
+            let addr = peerAddr(p)
+            lock <- t1
+            if !ready { continue; }
+            var rt: u64 = 0
+            var okb: u8 = 0
+            let reached = sendPeerRPC(addr,sendKind,curTerm,sendIdx,curLogTerm,curPub,outBuf[0..sendLen],200,&mut rt,&mut okb)
+            if !reached { continue; }
+            let t2 = <-lock
+            if rt > db.term {
+                db.term = rt
+                db.leader = 0
+                db.follower = true
+                votedFor = 0
+                electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
+                lock <- t2
+                return
+            }
+            if !db.follower && db.leader == node && db.term == curTerm {
+                if okb == 1 {
+                    if (sendKind == 3 || sendKind == 5) && sendIdx > peerMatch[p] {
+                        peerMatch[p] = sendIdx
+                    }
+                    if sendKind == 3 || sendKind == 5 {
+                        peerNext[p] = peerMatch[p] + 1
+                    }
+                    updateQuorum()
+                } else if sendKind == 5 || sendKind == 2 {
+                    if peerNext[p] > 1 { peerNext[p] = peerNext[p] - 1; }
+                    else { peerNext[p] = 0; }
+                }
+            }
+            lock <- t2
+        }
+        heartbeatAt = (clock.mono_ns() as u64) + 50000000
+        return
+    }
+
+    if needElect {
+        let t1 = <-lock
+        db.term = db.term + 1
+        let curTerm = db.term
+        votedFor = node
+        let myIdx = db.commit_lsn
+        let myLogTerm = db.last_log_term
+        electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
+        lock <- t1
+        var votes: usize = 1
+        for p in 0..peerCount {
+            var rt: u64 = 0
+            var okb: u8 = 0
+            if sendPeerRPC(peerAddr(p),1,curTerm,myIdx,myLogTerm,0,b"",150,&mut rt,&mut okb) {
+                let t2 = <-lock
+                if rt > db.term {
+                    db.term = rt
+                    db.leader = 0
+                    db.follower = true
+                    votedFor = 0
+                    electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
+                    lock <- t2
+                    return
+                }
+                lock <- t2
+                if okb == 1 { votes = votes + 1; }
+            }
+        }
+        let t3 = <-lock
+        if db.term == curTerm && votes * 2 > (peerCount + 1) {
+            db.leader = node
+            db.follower = false
+            db.last_log_term = curTerm
+            for p in 0..peerCount {
+                peerNext[p] = db.commit_lsn + 1
+                peerMatch[p] = 0
+            }
+            heartbeatAt = 0
+        }
+        lock <- t3
     }
 }
 
 func worker(listener: i32, id: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     if listener < 0 { return; }
     clients[id].tx = -1
+    var waitMs: u32 = 1000
+    if id == 3 && peerCount > 0 { waitMs = 25; }
     while true {
-        let conn = net.accept_timeout(listener,1000)
+        let conn = net.accept_timeout(listener,waitMs)
         if conn.err == 0 {
             let fd = conn.val
             if id == 3 {
@@ -1017,6 +1345,9 @@ func worker(listener: i32, id: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:r
             }
             net.close(fd)
         } else if conn.err != 110 && conn.err != 11 && conn.err != 4 { break; }
+        if id == 3 && peerCount > 0 {
+            raftTick(lock)
+        }
     }
 }
 
@@ -1143,11 +1474,11 @@ func checkRaft() -> !void {
     if raft.RaftHandleRPC(1,1,3,0,0,0,b"") != -1 { fail 128; }
 }
 
-// The RPC listener is passive. Validate the configured peer endpoints
-// without initiating connections or treating a listed peer as an ACK.
-func validatePeers(s: []u8) -> !void {
+func validateAndLoadPeers(s: []u8) -> !void {
+    peerCount = 0
     var start: usize = 0
     while start < s.len {
+        if peerCount >= 4 { fail 22; }
         var end = start
         var colon = start
         while end < s.len && s[end] != 44 {
@@ -1155,9 +1486,16 @@ func validatePeers(s: []u8) -> !void {
             if s[end] == 58 { colon = end; }
             end = end+1
         }
-        if colon == start || end+1 == s.len { fail 22; }
+        if colon == start || end+1 == s.len || end-start > 64 { fail 22; }
         let port = number(s[colon+1..end])?
         if port == 0 || port > 65535 { fail 22; }
+        let p = peerCount
+        let plen = end - start
+        for i in 0..plen { peerAddrData[p*64+i] = s[start+i]; }
+        peerAddrLen[p] = plen
+        peerNext[p] = 1
+        peerMatch[p] = 0
+        peerCount = peerCount + 1
         start = end+1
     }
 }
@@ -1192,15 +1530,25 @@ func run() -> !void uses /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo {
             if node == 0 { fail 22; }
         } else { fail 22; }
     }
-    validatePeers(str.as_bytes(peers))?
+    validateAndLoadPeers(str.as_bytes(peers))?
     recover()?
     defer storage.WalClose()
     if check {
         selfCheck()?
         println("DELTADB_SELF_CHECK_OK")
+    } else if peerCount > 0 {
+        db.term = 0
+        db.leader = 0
+        db.follower = true
+        db.last_log_term = 0
+        votedFor = 0
+        electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
+        raft.ReplReset(node,0)
+        serve(pg,redis,peer)?
     } else {
         db.term = 1
         db.leader = node
+        db.follower = false
         raft.ReplReset(node,db.term)
         serve(pg,redis,peer)?
     }

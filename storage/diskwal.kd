@@ -164,6 +164,60 @@ func WalCompactCheckpoint(dir: str, snap_path: str, snap_lsn: u64, snap_bytes: [
     disk.blocked = false
 }
 
+func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, snap_bytes: []u8) -> !void uses /fs:rw {
+    if writer < 0 || disk.blocked || snap_lsn < disk.durable || snap_bytes.len > 0xffffffff { fail 22; }
+    if !TblEqual(disk.dir[0..disk.dirLen], str.as_bytes(dir)) { fail 22; }
+    let path = str.as_bytes(snap_path)
+    var start: usize = 0
+    if path.len > disk.dirLen && path[disk.dirLen] == 47 && TblEqual(path[0..disk.dirLen], str.as_bytes(dir)) {
+        start = disk.dirLen + 1
+    }
+    let name = path[start..path.len]
+    if name.len > 4092 || TblEqual(name, b"active.wal") || TblEqual(name, b"checkpoint.tmp") || TblEqual(name, b"checkpoint.ref") { fail 22; }
+    var h: [24]u8
+    wire.WirePutU32LE(h, 0, 0x31504e53)
+    wire.WirePutU64LE(h, 4, snap_lsn)
+    wire.WirePutU32LE(h, 12, snap_bytes.len as u32)
+    wire.WirePutU32LE(h, 16, wire.WireCrc(snap_bytes))
+    wire.WirePutU32LE(h, 20, wire.WireCrc(h[0..20]))
+    disk.blocked = true
+    publishFile(dir, name, h, snap_bytes)?
+    wire.WirePutU32LE(h, 0, wire.WireCrc(name))
+    publishFile(dir, b"checkpoint.ref", h[0..4], name)?
+    fs.truncate(writer, 0)?
+    syncFile(writer)?
+    fs.sync_dir(dir)?
+    disk.bytes = 0
+    disk.base = snap_lsn
+    disk.end = snap_lsn
+    disk.durable = snap_lsn
+    replayOffset = 0
+    replayLSN = snap_lsn
+    disk.blocked = false
+}
+
+// Return payload bytes for target_seq, -1 if compacted below disk.base, or -2 if missing.
+func WalReadSeq(target_seq: u64, mut out_kind: &mut u8, mut out_payload: []mut u8) -> !i64 uses /fs:rw {
+    if target_seq <= disk.base { return -1; }
+    if target_seq > disk.end { return -2; }
+    var off: u64 = 0
+    var kind: u8 = 0
+    var seq: u64 = 0
+    var tx: u64 = 0
+    while true {
+        let next = WalReadNext(off, &mut kind, &mut seq, &mut tx, out_payload)?
+        if next == 0 { return -1; }
+        let sz = ((next as u64) - off - 80) as i64
+        if seq == target_seq {
+            let k = out_kind as *mut u8
+            k[0] = kind
+            return sz
+        }
+        off = next as u64
+    }
+    return -1
+}
+
 @budget(disk_write = 64KiB)
 func WalAppendDurable(kind: u8, tx_id: u64, payload: []u8) -> !u64 uses /fs:rw {
     if writer < 0 || disk.blocked || disk.end == 0xffffffffffffffffu64 { fail 22; }

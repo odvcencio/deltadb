@@ -13,8 +13,11 @@ All notable changes to DeltaDB are documented in this file.
 
 - Native durable disk WAL (`storage/diskwal.kd`) built directly on Kuda `fs.*` primitives with CRC-32C framing, crash tail trimming, and atomic `checkpoint.ref` snapshot compaction.
 - Native RESP3/RESP2 parser and encoder (`wire/resp3.kd`) sharing live KV state with PGWire v3.
-- Native Raft TCP binary RPC codec and handler (`raft/net.kd`) over Kuda `net.*` primitives.
-- Standalone static `cmd/deltadbd/main.kd` (`176,896 B` `--runtime=pthread` / `192,832 B` default fibers, `ZERO DT_NEEDED`, `allocates: null`) verified live over TCP with restart durability across KV, SQL tables/indexes, vector search, rollback, and `CHECKPOINT`.
+- Native Raft TCP binary RPC codec, leader election, replication, and snapshot installation (`raft/net.kd`, `cmd/deltadbd/main.kd`) over Kuda `net.*` primitives (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`).
+- `INNER JOIN` + `EXPLAIN` join query support wired to `storage.TblSelectJoin` / `storage.TblExplainJoin`, plus `replicated_lsn`, `published_lsn`, `base_lsn`, `leader`, and `term` in `INFO` and `SHOW deltadb.status`.
+- `storage.WalInstallSnapshot` and `storage.WalReadSeq` for atomic follower snapshot catch-up and sequential WAL replication.
+- Zero-Go live E2E, crash-recovery, 3-node Raft cluster, and benchmark suite (`tests/e2e_live_test.py`).
+- Standalone static `cmd/deltadbd/main.kd` (`196,800 B` `--runtime=pthread` / `192 KiB` peak RSS; `215,360 B` default M:N fibers / `520 KiB` peak RSS; `ZERO DT_NEEDED`, `allocates: null`) verified live across RESP3, PGWire v3 (`INNER JOIN`, `EXPLAIN`, ACID SSI `40001`), vector search, `CHECKPOINT`/`SAVE` (`1,594 -> 0 B`), `SIGKILL` recovery (`LSN 116`), and 3-node TCP Raft election + `InstallSnapshot` catch-up + leader failover.
 
 ## [0.1.0] - 2026-12-26
 
