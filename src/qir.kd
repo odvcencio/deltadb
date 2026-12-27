@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 pub enum QirOp : u8 {
     OP_SCAN = 1, OP_COVERING_SCAN = 2, OP_FILTER = 3, OP_HASH_JOIN = 4,

@@ -357,6 +357,10 @@ func (w *DiskWAL) EnqueueDurable(r Record) (lsn uint64, wait func() error, err e
 func (w *DiskWAL) TruncateFrom(i uint64) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.truncateFrom(i)
+}
+
+func (w *DiskWAL) truncateFrom(i uint64) error {
 	w.waitIdle()
 	if w.file == nil {
 		return os.ErrClosed
@@ -445,24 +449,47 @@ const snapMagic = "DDS1"
 func (w *DiskWAL) WriteCheckpoint(s Checkpoint) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.writeCheckpoint(s)
+	return w.writeCheckpoint(s, false)
 }
 
 func (w *DiskWAL) CompactCheckpoint(s Checkpoint) error {
+	return w.compact(s, false)
+}
+
+// InstallSnapshot replaces the entire log with a newer committed snapshot.
+// Only use it when no local suffix can be retained.
+func (w *DiskWAL) InstallSnapshot(s Checkpoint) error {
+	return w.compact(s, true)
+}
+
+func (w *DiskWAL) compact(s Checkpoint, install bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.waitIdle()
 	if w.syncErr != nil {
 		return w.syncErr
 	}
+	if install {
+		if s.LSN <= w.snapLSN || (s.SchemaV != 0 && s.SchemaV != WireSchemaV) {
+			return errors.New("wal: invalid snapshot")
+		}
+		// If we crash between renames, Open must never retain a divergent
+		// suffix. Only discard entries beyond the old commit point.
+		if s.LSN <= w.appendLSN {
+			if err := w.truncateFrom(s.LSN); err != nil {
+				return err
+			}
+		}
+		s.HLC = max(s.HLC, w.lastHLC)
+	}
 	// Preserve the clock across repeated checkpoints of an empty tail.
 	if s.HLC == 0 && s.LSN == w.appendLSN {
 		s.HLC = w.lastHLC
 	}
-	if err := w.writeCheckpoint(s); err != nil {
+	if err := w.writeCheckpoint(s, install); err != nil {
 		return err
 	}
-	cut := s.LSN - w.baseLSN
+	cut := min(s.LSN, w.appendLSN) - w.baseLSN
 	offset := w.end[cut]
 	f, err := os.CreateTemp(w.dir, "active-*.wal.tmp")
 	if err != nil {
@@ -495,19 +522,22 @@ func (w *DiskWAL) CompactCheckpoint(s Checkpoint) error {
 	}
 	w.end = end
 	w.baseLSN = s.LSN
+	if install {
+		w.appendLSN, w.durableLSN = s.LSN, s.LSN
+	}
 	w.walBytes -= offset
 	w.syncErr = dirErr
 	return errors.Join(dirErr, closeErr)
 }
 
-func (w *DiskWAL) writeCheckpoint(s Checkpoint) error {
+func (w *DiskWAL) writeCheckpoint(s Checkpoint, install bool) error {
 	if w.file == nil {
 		return os.ErrClosed
 	}
 	if s.SchemaV == 0 {
 		s.SchemaV = WireSchemaV
 	}
-	if s.SchemaV != WireSchemaV || s.LSN > w.durableLSN || s.LSN < w.baseLSN {
+	if s.SchemaV != WireSchemaV || (!install && s.LSN > w.durableLSN) || s.LSN < w.baseLSN {
 		return errors.New("wal: invalid checkpoint version or undurable LSN")
 	}
 	var b bytes.Buffer

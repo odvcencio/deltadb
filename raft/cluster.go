@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"m31labs.dev/deltadb/wal"
+	"github.com/odvcencio/deltadb/wal"
 )
 
 var ErrNotLeader = errors.New("raft: not leader")
@@ -54,7 +54,10 @@ type Node struct {
 	stopOnce            sync.Once
 	stopErr, failure    error
 	disk                *wal.DiskWAL
-	log                 []wal.Record // index zero is the empty prefix
+	log                 []wal.Record // log[0] is the snapshot boundary
+	snapIndex, snapTerm uint64
+	appState            []byte
+	onSnapshot          func([]byte, uint64) error
 	state               LSNState
 	kv                  map[string][]byte
 	role                string
@@ -115,44 +118,126 @@ func newNode(cfg NodeConfig, listen func(string, string) (net.Listener, error), 
 	return n, nil
 }
 
-func (n *Node) restore() error {
-	records, err := n.disk.ReadAll()
-	if err != nil {
-		return err
+func (n *Node) entryAt(i uint64) (wal.Record, bool) {
+	if i < n.snapIndex || i-n.snapIndex >= uint64(len(n.log)) {
+		return wal.Record{}, false
 	}
-	n.log = append([]wal.Record{{}}, records...)
-	n.state.AppendLSN = n.disk.AppendLSN()
-	n.state.DurableLSN = n.disk.DurableLSN()
+	return n.log[i-n.snapIndex], true
+}
+
+func (n *Node) termAt(i uint64) (uint64, bool) {
+	r, ok := n.entryAt(i)
+	return r.TxID, ok
+}
+
+func (n *Node) restore() error {
 	s, ok, err := n.disk.LoadCheckpoint()
 	if err != nil {
 		return err
 	}
+	n.state.AppendLSN = n.disk.AppendLSN()
+	n.state.DurableLSN = n.disk.DurableLSN()
 	if ok {
 		vote := s.State["vote"]
-		if len(vote) != 8 || s.LSN > n.state.DurableLSN {
-			return errors.New("raft: invalid persistent state or missing committed entries")
+		if len(vote) != 8 {
+			return errors.New("raft: invalid persistent vote")
 		}
 		n.vote = binary.LittleEndian.Uint64(vote)
 		n.state.Term = s.Term
 		n.state.ReplicatedLSN = s.LSN
+		if idx, found := s.State["snap_index"]; found {
+			term := s.State["snap_term"]
+			if len(idx) != 8 || len(term) != 8 {
+				return errors.New("raft: invalid snapshot metadata")
+			}
+			n.snapIndex = binary.LittleEndian.Uint64(idx)
+			n.snapTerm = binary.LittleEndian.Uint64(term)
+			n.appState = bytes.Clone(s.State["app_state"])
+			if n.snapIndex > s.LSN || n.snapTerm > s.Term || (n.snapIndex == 0) != (n.snapTerm == 0) {
+				return errors.New("raft: invalid snapshot boundary")
+			}
+			n.state.PublishedLSN = n.snapIndex
+			n.lastData = n.snapIndex
+		}
+		if commit, found := s.State["commit_lsn"]; found {
+			if len(commit) != 8 || binary.LittleEndian.Uint64(commit) < s.LSN {
+				return errors.New("raft: invalid commit index")
+			}
+			n.state.ReplicatedLSN = binary.LittleEndian.Uint64(commit)
+		}
+	}
+	if !n.state.valid() || n.disk.Stats().BaseLSN > n.snapIndex {
+		return errors.New("raft: missing committed entries")
+	}
+	n.log = []wal.Record{{LSN: n.snapIndex, TxID: n.snapTerm}}
+	records, err := n.disk.ReadFrom(n.snapIndex + 1)
+	if err != nil {
+		return err
 	}
 	for i, r := range records {
-		if !validEntry(r, uint64(i+1), n.log[i].TxID, n.state.Term) {
+		if !validEntry(r, n.snapIndex+uint64(i)+1, n.log[i].TxID, n.state.Term) {
 			return errors.New("raft: invalid persisted entry")
 		}
+		n.log = append(n.log, r)
 	}
 	n.apply()
 	return nil
 }
 
-// Raft uses the atomic checkpoint for hard state. The complete WAL is
-// retained, so a restart can reconstruct the KV map from the commit index.
+// CompactCheckpoint cuts at LSN, which may trail the commit index when
+// the consumer lags or the log ends in a no-op. Persist both across restart.
+func (n *Node) checkpoint(index, term, commit uint64, data []byte) wal.Checkpoint {
+	encode := func(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
+	return wal.Checkpoint{Term: max(n.state.Term, term), LSN: index, State: map[string][]byte{
+		"vote": encode(n.vote), "snap_index": encode(index), "snap_term": encode(term),
+		"app_state": data, "commit_lsn": encode(commit),
+	}}
+}
+
 func (n *Node) persist() bool {
-	err := n.disk.WriteCheckpoint(wal.Checkpoint{
-		Term: n.state.Term, LSN: n.state.ReplicatedLSN,
-		State: map[string][]byte{"vote": binary.LittleEndian.AppendUint64(nil, n.vote)},
-	})
-	return n.healthy(err)
+	s := n.checkpoint(n.snapIndex, n.snapTerm, n.state.ReplicatedLSN, n.appState)
+	s.LSN = n.state.ReplicatedLSN
+	return n.healthy(n.disk.WriteCheckpoint(s))
+}
+
+// CompactSnapshot retains any entries published after the application copy.
+func (n *Node) CompactSnapshot(index uint64, appState []byte) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if index == n.snapIndex {
+		return nil
+	}
+	term, ok := n.termAt(index)
+	if !ok || index > n.state.PublishedLSN {
+		return errors.New("raft: snapshot outside published log")
+	}
+	if len(appState) > maxPayload {
+		return errors.New("raft: snapshot too large")
+	}
+	if n.ctx.Err() != nil {
+		return n.ctx.Err()
+	}
+	data := bytes.Clone(appState)
+	s := n.checkpoint(index, term, n.state.ReplicatedLSN, data)
+	if err := n.disk.CompactCheckpoint(s); !n.healthy(err) {
+		return err
+	}
+	n.setSnapshot(index, term, data, true)
+	return nil
+}
+
+func (n *Node) setSnapshot(index, term uint64, data []byte, keep bool) {
+	log := []wal.Record{{LSN: index, TxID: term}}
+	if keep {
+		log = append(log, n.log[index-n.snapIndex+1:]...)
+	}
+	n.log, n.snapIndex, n.snapTerm, n.appState = log, index, term, data
+}
+
+func (n *Node) WALStats() wal.WALStats {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.disk.Stats()
 }
 
 func (n *Node) healthy(err error) bool {
@@ -167,7 +252,7 @@ func (n *Node) healthy(err error) bool {
 }
 
 func (n *Node) check() {
-	if !n.state.valid() {
+	if !n.state.valid() || n.state.PublishedLSN < n.snapIndex {
 		panic("raft: out-of-order LSN transition")
 	}
 }
@@ -379,7 +464,7 @@ func (n *Node) advance() {
 	}
 	slices.Sort(matches)
 	i := matches[len(matches)-n.quorum()]
-	if i > n.state.ReplicatedLSN && n.log[i].TxID == n.state.Term {
+	if t, ok := n.termAt(i); ok && i > n.state.ReplicatedLSN && t == n.state.Term {
 		if n.commit(i) {
 			n.broadcast()
 		}
@@ -417,6 +502,28 @@ func (n *Node) PeerAddr(id uint64) string {
 	return ""
 }
 
+// SetOnSnapshot registers the snapshot consumer before SetOnApply starts replay.
+func (n *Node) SetOnSnapshot(fn func([]byte, uint64) error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.onSnapshot = fn
+}
+
+func (n *Node) enqueueSnapshot() {
+	if fn := n.onSnapshot; fn != nil {
+		data, index := bytes.Clone(n.appState), n.snapIndex
+		n.pending = append(n.pending, func() {
+			if err := fn(data, index); err != nil {
+				n.mu.Lock()
+				if n.ctx.Err() == nil {
+					n.healthy(err)
+				}
+				n.mu.Unlock()
+			}
+		})
+	}
+}
+
 // SetOnApply replays the committed prefix to a new consumer, then delivers
 // future publications in log order. Nil detaches the consumer.
 func (n *Node) SetOnApply(fn func(key string, val []byte, lsn uint64)) {
@@ -424,8 +531,11 @@ func (n *Node) SetOnApply(fn func(key string, val []byte, lsn uint64)) {
 	defer n.unlockAndDispatch()
 	n.onApply = fn
 	if fn != nil {
-		for i := uint64(1); i <= n.state.PublishedLSN; i++ {
-			r := n.log[i]
+		if n.snapIndex > 0 {
+			n.enqueueSnapshot()
+		}
+		for i := n.snapIndex + 1; i <= n.state.PublishedLSN; i++ {
+			r, _ := n.entryAt(i)
 			if len(r.Payload) != 0 {
 				k, v, _ := wal.DecodeKVPayload(r.Payload)
 				n.enqueue(k, v, r.LSN)
@@ -478,7 +588,7 @@ func (n *Node) drain() {
 
 func (n *Node) apply() {
 	for n.state.PublishedLSN < n.state.ReplicatedLSN {
-		r := n.log[n.state.PublishedLSN+1]
+		r, _ := n.entryAt(n.state.PublishedLSN + 1)
 		if len(r.Payload) > 0 {
 			k, v, _ := wal.DecodeKVPayload(r.Payload) // checked before insertion
 			n.kv[k] = v
@@ -557,6 +667,7 @@ type request struct {
 	Method                             string
 	From, Term, Index, LogTerm, Commit uint64
 	Entry                              *wal.Record
+	Snapshot                           []byte `json:",omitempty"`
 }
 
 type response struct {
@@ -576,6 +687,37 @@ func validEntry(r wal.Record, i, prev, term uint64) bool {
 	return err == nil
 }
 
+func (n *Node) installSnapshot(q request) bool {
+	if q.Index <= n.state.ReplicatedLSN {
+		return true
+	}
+	if q.LogTerm == 0 || q.LogTerm > q.Term || len(q.Snapshot) > maxPayload {
+		return false
+	}
+	t, ok := n.termAt(q.Index)
+	keep := ok && q.Index <= n.state.DurableLSN && t == q.LogTerm
+	data := bytes.Clone(q.Snapshot)
+	s := n.checkpoint(q.Index, q.LogTerm, q.Index, data)
+	if keep {
+		if !n.healthy(n.disk.CompactCheckpoint(s)) {
+			return false
+		}
+	} else {
+		if !n.healthy(n.disk.InstallSnapshot(s)) {
+			return false
+		}
+		// A discarded conflicting suffix may have extended past the snapshot.
+		n.state.AppendLSN, n.state.DurableLSN = q.Index, q.Index
+	}
+	n.setSnapshot(q.Index, q.LogTerm, data, keep)
+	n.state.ReplicatedLSN, n.state.PublishedLSN, n.lastData = q.Index, q.Index, q.Index
+	clear(n.kv)
+	n.check()
+	n.enqueueSnapshot()
+	n.notify()
+	return true
+}
+
 func (n *Node) handle(q request) (out response) {
 	n.mu.Lock()
 	defer n.unlockWorker()
@@ -589,19 +731,23 @@ func (n *Node) handle(q request) (out response) {
 	last := n.state.DurableLSN
 	switch q.Method {
 	case "RequestVote":
-		t := n.log[last].TxID
+		t, _ := n.termAt(last)
 		if (n.vote == 0 || n.vote == q.From) && (q.LogTerm > t || q.LogTerm == t && q.Index >= last) {
 			n.vote = q.From
 			n.reset()
 			out.OK = n.persist()
 		}
-	case "AppendEntries":
+	case "AppendEntries", "InstallSnapshot":
 		if n.role != "follower" {
 			n.stepDown(q.Term)
 		}
 		n.leader = q.From
 		n.reset()
-		if q.Index > last || n.log[q.Index].TxID != q.LogTerm {
+		if q.Method == "InstallSnapshot" {
+			out.OK = n.installSnapshot(q)
+			return
+		}
+		if t, ok := n.termAt(q.Index); !ok || q.Index > last || t != q.LogTerm {
 			return
 		}
 		matched := q.Index
@@ -610,11 +756,11 @@ func (n *Node) handle(q request) (out response) {
 			if !validEntry(*r, matched, q.LogTerm, q.Term) {
 				return
 			}
-			if matched <= last && n.log[matched].TxID != r.TxID {
+			if t, _ := n.termAt(matched); matched <= last && t != r.TxID {
 				if matched <= n.state.ReplicatedLSN || !n.healthy(n.disk.TruncateFrom(matched)) {
 					return
 				}
-				n.log = n.log[:matched]
+				n.log = n.log[:matched-n.snapIndex]
 				n.state.AppendLSN, n.state.DurableLSN = matched-1, matched-1
 				n.check()
 			}
@@ -648,17 +794,23 @@ func (n *Node) worker(p *peer) {
 			q.Method = "RequestVote"
 			q.Index = n.state.DurableLSN
 		case "leader":
+			if p.next <= n.snapIndex {
+				q.Method = "InstallSnapshot"
+				q.Index, q.Commit = n.snapIndex, n.state.ReplicatedLSN
+				q.Snapshot = bytes.Clone(n.appState)
+				break
+			}
 			q.Method = "AppendEntries"
 			q.Index, q.Commit = p.next-1, n.state.ReplicatedLSN
 			if p.next <= n.state.DurableLSN {
-				entry := n.log[p.next]
+				entry, _ := n.entryAt(p.next)
 				q.Entry = &entry
 			}
 		default:
 			n.mu.Unlock()
 			continue
 		}
-		q.LogTerm = n.log[q.Index].TxID
+		q.LogTerm, _ = n.termAt(q.Index)
 		n.mu.Unlock()
 		res, err := n.call(p.addr, q)
 		if err == nil {
@@ -699,17 +851,18 @@ func (n *Node) receive(p *peer, q request, res response) {
 		return
 	}
 	if !res.OK {
-		if p.next > 1 {
-			p.next--
+		if q.Method == "AppendEntries" && p.next > 1 {
+			p.next = max(n.snapIndex, p.next-1)
 			p.signal()
 		}
 		return
 	}
-	p.match = q.Index
+	matched := q.Index
 	if q.Entry != nil {
-		p.match++
+		matched++
 	}
-	p.next = p.match + 1
+	p.match = max(p.match, matched)
+	p.next = max(p.next, p.match+1)
 	n.advance()
 	if p.next <= n.state.DurableLSN {
 		p.signal()

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"m31labs.dev/deltadb/raft"
+	"github.com/odvcencio/deltadb/raft"
 )
 
 func dialTCPClient(t *testing.T, addr string) *client {

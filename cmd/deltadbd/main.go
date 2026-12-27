@@ -13,8 +13,8 @@ import (
 	"strings"
 	"syscall"
 
-	"m31labs.dev/deltadb/raft"
-	"m31labs.dev/deltadb/server"
+	"github.com/odvcencio/deltadb/raft"
+	"github.com/odvcencio/deltadb/server"
 )
 
 func run() (runErr error) {

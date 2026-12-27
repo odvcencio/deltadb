@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"m31labs.dev/deltadb/internal/engine"
-	"m31labs.dev/deltadb/raft"
-	"m31labs.dev/deltadb/wal"
+	"github.com/odvcencio/deltadb/internal/engine"
+	"github.com/odvcencio/deltadb/raft"
+	"github.com/odvcencio/deltadb/wal"
 )
 
 type Config struct {
@@ -90,12 +90,14 @@ func Open(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	} else {
+		s.raft.SetOnSnapshot(s.applyRaftSnapshot)
 		s.raft.SetOnApply(s.applyRaftEntry)
 		s.acidMu.Lock()
 		err := s.applyErr
 		s.acidMu.Unlock()
 		if err != nil {
 			s.raft.SetOnApply(nil)
+			s.raft.SetOnSnapshot(nil)
 			return nil, err
 		}
 	}
@@ -234,6 +236,7 @@ func (s *Server) Close() error {
 		s.wg.Wait()
 		if s.raft != nil {
 			s.raft.SetOnApply(nil)
+			s.raft.SetOnSnapshot(nil)
 		} else {
 			s.closeErr = errors.Join(s.closeErr, s.log.Close())
 		}
@@ -349,9 +352,6 @@ func (s *Server) command(a []string, proto *int) (string, bool) {
 	}
 	cmd := strings.ToUpper(a[0])
 	if (cmd == "SAVE" || cmd == "BGSAVE") && len(a) == 1 {
-		if s.raft != nil {
-			return "-ERR checkpoint managed by Raft\r\n", false
-		}
 		if cmd == "SAVE" {
 			if err := s.Checkpoint(); err != nil {
 				return "-ERR checkpoint failed\r\n", false
@@ -704,9 +704,6 @@ func (p *session) query(sql string, describe bool) result {
 	}
 	switch lower {
 	case "checkpoint":
-		if s.raft != nil {
-			return failure("0A000", errRaftCheckpoint.Error())
-		}
 		if !describe {
 			if err := s.Checkpoint(); err != nil {
 				return failure("58030", "checkpoint failed")
@@ -1152,7 +1149,7 @@ func (s *Server) statusRows() [][]string {
 	var replicated, published uint64
 	if s.raft != nil {
 		r := s.raft.LSNs()
-		st.AppendLSN, st.DurableLSN = r.AppendLSN, r.DurableLSN
+		st = s.raft.WALStats()
 		replicated, published = r.ReplicatedLSN, r.PublishedLSN
 	} else {
 		st = s.log.Stats()

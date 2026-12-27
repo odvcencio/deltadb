@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"m31labs.dev/deltadb/internal/engine"
-	"m31labs.dev/deltadb/raft"
-	"m31labs.dev/deltadb/wal"
+	"github.com/odvcencio/deltadb/internal/engine"
+	"github.com/odvcencio/deltadb/raft"
+	"github.com/odvcencio/deltadb/wal"
 )
 
 type kvVersion struct {
@@ -174,6 +174,26 @@ func (s *Server) replay() error {
 			s.applied = r.LSN
 		}
 	}
+	return nil
+}
+
+func (s *Server) applyRaftSnapshot(appState []byte, index uint64) error {
+	s.lockState()
+	defer s.unlockState()
+	if index <= s.applied {
+		return nil
+	}
+	// Decode and build secondary indexes in isolation before publishing.
+	next := Server{commitSeq: index - 1, kv: make(map[string]entry), keyVer: make(map[string]uint64),
+		history: make(map[string][]kvVersion), vectors: make(map[uint32]vecEntry)}
+	next.initTables()
+	s.applyErr = next.applyRecord(batchPrefix+"0", appState, index, 0)
+	if s.applyErr != nil {
+		return s.applyErr
+	}
+	s.kv, s.keyVer, s.history = next.kv, next.keyVer, next.history
+	s.vectors, s.tableState = next.vectors, next.tableState
+	s.applied, s.commitSeq = index, max(s.commitSeq, index)
 	return nil
 }
 
@@ -647,16 +667,22 @@ func (s *Server) score(lut []float32, mask uint64, tx *pgTx) []vecHit {
 
 const snapshotKey = "__snap_v1__"
 
-var errRaftCheckpoint = errors.New("checkpoint managed by Raft")
-
-// Checkpoint freezes admission while copying the published state and
-// replacing the WAL. Readers can continue during filesystem operations.
+// Checkpoint freezes write admission while copying the published state.
+// Readers and Raft callbacks can continue during filesystem operations.
 func (s *Server) Checkpoint() error {
-	if s.raft != nil {
-		return errRaftCheckpoint
-	}
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
+	lsn, payload, err := s.snapshotPayload()
+	if err != nil {
+		return err
+	}
+	if s.raft != nil {
+		return s.raft.CompactSnapshot(lsn, payload)
+	}
+	return s.log.CompactCheckpoint(wal.Checkpoint{LSN: lsn, State: map[string][]byte{snapshotKey: payload}})
+}
+
+func (s *Server) snapshotPayload() (uint64, []byte, error) {
 	s.acidMu.Lock()
 	for s.pendingWrites > 0 {
 		s.applyCond.Wait()
@@ -664,7 +690,7 @@ func (s *Server) Checkpoint() error {
 	if s.applyErr != nil {
 		err := s.applyErr
 		s.acidMu.Unlock()
-		return err
+		return 0, nil, err
 	}
 	lsn := s.applied
 	tx := pgTx{writeSet: make(map[string]txWrite, len(s.kv))}
@@ -689,6 +715,5 @@ func (s *Server) Checkpoint() error {
 		tx.writeSet[vecPrefix+fmt.Sprint(id)] = txWrite{entry: entry{value: string(v.encode())}}
 	}
 	s.acidMu.Unlock()
-	snap := wal.Checkpoint{LSN: lsn, State: map[string][]byte{snapshotKey: encodeBatch(tx.writeSet)}}
-	return s.log.CompactCheckpoint(snap)
+	return lsn, encodeBatch(tx.writeSet), nil
 }

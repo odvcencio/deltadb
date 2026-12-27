@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 @fsm(initial = Startup, terminal = "Closed")
 @transition("Startup -> Ready | Closed", "Ready -> Parsed | Executing | Closed", "Parsed -> Bound | FailedTx | Ready | Closed", "Bound -> Executing | FailedTx | Ready | Closed", "Executing -> Ready | FailedTx | Closed", "FailedTx -> Ready | Closed")

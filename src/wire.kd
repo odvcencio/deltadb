@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 // A single static aggregate gives each slab a distinct Wasm address.
 // Hosts must grow linear memory to 11 pages before using the database.

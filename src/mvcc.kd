@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 @fsm(initial = Open, terminal = "Committed | Aborted")
 @transition("Open -> Prepared | Aborted", "Prepared -> Committed | Aborted")

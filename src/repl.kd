@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 @wire(size = 80, align = 8)
 pub struct ReplFrame {

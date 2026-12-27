@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"m31labs.dev/deltadb/wal"
+	"github.com/odvcencio/deltadb/wal"
 )
 
 func openTest(t *testing.T, cfg Config) *Server {

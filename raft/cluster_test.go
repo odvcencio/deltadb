@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"reflect"
@@ -9,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"m31labs.dev/deltadb/wal"
+	"github.com/odvcencio/deltadb/wal"
 )
 
 func checkLSNs(t *testing.T, nodes []*Node) {
@@ -245,7 +246,9 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 	}
 }
 
-func TestPipeRaftFailover(t *testing.T) {
+func TestPipeRaftFailover(t *testing.T) { exerciseFailover(t, pipeFactory()) }
+
+func pipeFactory() func(NodeConfig) (*Node, error) {
 	var listeners sync.Map
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		v, ok := listeners.Load(addr)
@@ -264,7 +267,7 @@ func TestPipeRaftFailover(t *testing.T) {
 		b.Close()
 		return nil, net.ErrClosed
 	}
-	exerciseFailover(t, func(cfg NodeConfig) (*Node, error) {
+	return func(cfg NodeConfig) (*Node, error) {
 		listen := func(network, addr string) (net.Listener, error) {
 			l := &pipeListener{
 				addr:     &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(cfg.ID)},
@@ -274,7 +277,7 @@ func TestPipeRaftFailover(t *testing.T) {
 			return l, nil
 		}
 		return newNode(cfg, listen, dial)
-	})
+	}
 }
 
 func TestRaftNoQuorum(t *testing.T) {
@@ -296,5 +299,158 @@ func TestRaftNoQuorum(t *testing.T) {
 	}
 	if _, ok := n.Get("minority"); ok {
 		t.Fatal("published without a quorum")
+	}
+}
+
+func TestRaftPipeInstallSnapshotCatchup(t *testing.T) {
+	factory := pipeFactory()
+	peers := map[uint64]string{}
+	nodes := make([]*Node, 3)
+	create := func(cfg NodeConfig) *Node {
+		n, err := factory(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := n.Stop(); err != nil {
+				t.Error(err)
+			}
+		})
+		return n
+	}
+	for i := range nodes {
+		id := uint64(i + 1)
+		nodes[i] = create(NodeConfig{ID: id, Peers: peers, DataDir: t.TempDir()})
+		peers[id] = nodes[i].Addr()
+	}
+	start := func(n *Node) {
+		if err := n.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start(nodes[0])
+	start(nodes[1])
+	leader := waitLeader(t, nodes)
+	start(nodes[2])
+	expected := map[string][]byte{}
+	write := func(i int) {
+		k := fmt.Sprint(i)
+		expected[k] = []byte("value-" + k)
+		if _, _, err := leader.Propose(k, expected[k]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait := func(ready func() bool) {
+		t.Helper()
+		for until := time.Now().Add(6 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
+			if ready() {
+				return
+			}
+		}
+		t.Fatal("follower did not converge", nodes[2].LSNs())
+	}
+	for i := 1; i <= 60; i++ {
+		write(i)
+	}
+	wait(func() bool { return reflect.DeepEqual(nodes[2].SnapshotKeys(), expected) })
+	cfg := nodes[2].cfg
+	if err := nodes[2].Stop(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 61; i <= 120; i++ {
+		write(i)
+	}
+	state := leader.LSNs()
+	before := leader.WALStats()
+	data, err := json.Marshal(leader.SnapshotKeys())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.CompactSnapshot(state.PublishedLSN, data); err != nil {
+		t.Fatal(err)
+	}
+	after := leader.WALStats()
+	t.Logf("WAL bytes %d -> %d, base %d", before.WALBytes, after.WALBytes, after.BaseLSN)
+	if after.WALBytes >= before.WALBytes/2 || leader.LSNs() != state {
+		t.Fatal(after, leader.LSNs())
+	}
+	// Exercise both streaming and replay of a suffix following the snapshot.
+	write(121)
+	for attempt := range 2 {
+		n := create(cfg)
+		nodes[2] = n
+		var mu sync.Mutex
+		got := make(map[string][]byte)
+		n.SetOnSnapshot(func(b []byte, index uint64) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if index != 120 {
+				return fmt.Errorf("unexpected snapshot %d", index)
+			}
+			clear(got)
+			return json.Unmarshal(b, &got)
+		})
+		n.SetOnApply(func(k string, v []byte, i uint64) {
+			mu.Lock()
+			defer mu.Unlock()
+			got[k] = v
+		})
+		if attempt == 0 {
+			start(n)
+		}
+		wait(func() bool { mu.Lock(); defer mu.Unlock(); return reflect.DeepEqual(got, expected) })
+		if n.WALStats().BaseLSN != 120 {
+			t.Fatal(n.WALStats())
+		}
+		checkLSNs(t, nodes)
+		if err := n.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRaftSnapshotSuffixRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		term, commit, wantLast uint64
+	}{
+		{"matching", 1, 0, 3}, {"conflicting", 2, 0, 2}, {"published", 1, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			n := testFollower(t, dir)
+			for i := uint64(1); i <= 3; i++ {
+				r := wal.Record{Kind: wal.KindRaftEntry, LSN: i, PrevLSN: i - 1, PageID: i, TxID: 1, Epoch: 1, HLC: i, Payload: wal.EncodeKVPayload("k", []byte{byte(i)})}
+				q := request{Method: "AppendEntries", From: 2, Term: 1, Index: i - 1, LogTerm: min(i-1, 1), Commit: tc.commit, Entry: &r}
+				if !n.handle(q).OK {
+					t.Fatal(q)
+				}
+			}
+			if tc.commit > 0 {
+				if err := n.CompactSnapshot(2, []byte("state")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				q := request{Method: "InstallSnapshot", From: 2, Term: 3, LogTerm: tc.term, Index: 2, Snapshot: []byte("state")}
+				if !n.handle(q).OK || !n.handle(q).OK {
+					t.Fatal(q)
+				}
+			}
+			if err := n.disk.Close(); err != nil {
+				t.Fatal(err)
+			}
+			n = testFollower(t, dir)
+			if n.state.AppendLSN != tc.wantLast || n.state.PublishedLSN != max(2, tc.commit) || n.snapTerm != tc.term || string(n.appState) != "state" {
+				t.Fatal(n.state, n.snapTerm)
+			}
+			if tc.wantLast == 3 {
+				if !n.handle(request{Method: "AppendEntries", From: 2, Term: 3, LogTerm: 1, Index: 3, Commit: 3}).OK {
+					t.Fatal(n.state)
+				}
+				if v, ok := n.Get("k"); !ok || string(v) != "\x03" {
+					t.Fatal(v)
+				}
+			}
+		})
 	}
 }

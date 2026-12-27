@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 pub const HINT_BACKTICK_QUOTE: u32 = 1
 pub const HINT_BRACKET_QUOTE: u32 = 2

@@ -1,6 +1,6 @@
 //go:build deltadb_gopkg_external
 
-package kudadb
+package deltadb
 
 import (
 	"encoding/binary"

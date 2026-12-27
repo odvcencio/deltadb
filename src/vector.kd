@@ -1,4 +1,4 @@
-pkg kudadb
+pkg deltadb
 
 import std.turboquant
 
