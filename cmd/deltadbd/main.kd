@@ -643,7 +643,7 @@ func search(s: []u8, mut out: []mut u8) -> !usize {
         let offset = p
         p = p+4
         if v < 0.0f32 { out[p] = 45; p = p+1; v = -v; }
-        if v >= 1.0e12f32 { fail 22; }
+        if !(v < 1.0e12f32) { fail 22; }
         let scaled = (v*1000000.0f32+0.5f32) as u64
         p = digits(out,p,scaled/1000000)
         out[p] = 46
@@ -694,12 +694,14 @@ func selectJoin(s: []u8, leftTid: i32, explain: bool, mut out: []mut u8) -> !usi
     var rcols: usize = 0
     while lcols < 8 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
     while rcols < 8 && storage.TblColPgOid(rightTid,rcols as i32) != 0 { rcols = rcols+1; }
+    if 7 + (lcols+rcols)*128 + 64 > out.len { fail 28; }
     var p = beginRow(out,0,84,lcols+rcols)
     for i in 0..lcols { p = column(out,p,storage.TblColumnName(leftTid,i as i32),storage.TblColPgOid(leftTid,i as i32)); }
     for j in 0..rcols { p = column(out,p,storage.TblColumnName(rightTid,j as i32),storage.TblColPgOid(rightTid,j as i32)); }
     be(out,1,p-1)
     var cell: [64]u8
     for r in 0..n {
+        if p + 7 + (lcols+rcols)*68 + 64 > out.len { fail 28; }
         let base = p
         p = beginRow(out,p,68,lcols+rcols)
         for i in 0..lcols {
@@ -782,6 +784,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
         let size = storage.TblExplain(tid,filter,plan)
         return single(out,b"QUERY PLAN",plan[0..size],true)
     }
+    if 7 + count*128 + 64 > out.len { fail 28; }
     var p = beginRow(out,0,84,count)
     for i in 0..count {
         p = column(out,p,storage.TblColumnName(tid,cols[i]),storage.TblColPgOid(tid,cols[i]))
@@ -789,6 +792,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize {
     be(out,1,p-1)
     var cell: [64]u8
     for r in 0..n {
+        if p + 7 + count*68 + 64 > out.len { fail 28; }
         let base = p
         p = beginRow(out,p,68,count)
         for j in 0..count {
@@ -1102,6 +1106,8 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, log_term: u64, co
         if k == 5 && payload.len >= 1 {
             if index <= db.commit_lsn { return 1; }
             if index != db.commit_lsn + 1 { return 0; }
+            let undo = encode()
+            if undo.err != 0 { return 0; }
             let rkind = payload[0]
             let rbody = payload[1..payload.len]
             var appErr: i32 = 0
@@ -1112,9 +1118,15 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, log_term: u64, co
                 let res = applyRecord(rkind, rbody)
                 appErr = res.err
             }
-            if appErr != 0 { return 0; }
+            if appErr != 0 {
+                let _rest = decode(snapshot[0..undo.val])
+                return 0
+            }
             let wr = appendRecord(rkind, rbody)
-            if wr.err != 0 { return 0; }
+            if wr.err != 0 {
+                let _rest = decode(snapshot[0..undo.val])
+                return 0
+            }
             db.last_log_term = log_term
             var c = commit
             if c > db.commit_lsn { c = db.commit_lsn; }
@@ -1128,10 +1140,18 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, log_term: u64, co
         db.follower = from != node
         electionDeadline = now + electionTimeoutNs() + 250000000
         if index <= db.commit_lsn { return 1; }
+        let undo = encode()
+        if undo.err != 0 { return 0; }
         let dec = decode(payload)
-        if dec.err != 0 { return 0; }
+        if dec.err != 0 {
+            let _rest = decode(snapshot[0..undo.val])
+            return 0
+        }
         let inst = storage.WalInstallSnapshot(dataDir, "state.snap", index, payload)
-        if inst.err != 0 { return 0; }
+        if inst.err != 0 {
+            let _rest = decode(snapshot[0..undo.val])
+            return 0
+        }
         db.commit_lsn = storage.WalDurableLSN()
         db.wal_bytes = storage.WalBytes()
         db.fsync_count = storage.WalFsyncCount()

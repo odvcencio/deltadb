@@ -350,6 +350,22 @@ def test_standalone_and_crash_recovery(binary, work_dir):
         for t in th:
             t.join()
         pg_ops = sum(counts) / (time.monotonic() - t0)
+
+        # Regression: oversized JOIN must return PGWire 53100 without crashing server
+        pg = PgClient(pg_p)
+        cols_a = ", ".join(["k INT"] + [f"c{i} TEXT" for i in range(7)])
+        cols_b = ", ".join(["k INT"] + [f"d{i} TEXT" for i in range(7)])
+        assert pg.query(f"CREATE TABLE ja ({cols_a})")["tag"] == "CREATE TABLE"
+        assert pg.query(f"CREATE TABLE jb ({cols_b})")["tag"] == "CREATE TABLE"
+        pad = "x" * 60
+        vals = ", ".join(["1"] + [f"'{pad}'"] * 7)
+        for _ in range(32):
+            assert pg.query(f"INSERT INTO ja VALUES ({vals})")["tag"] == "INSERT 0 1"
+            assert pg.query(f"INSERT INTO jb VALUES ({vals})")["tag"] == "INSERT 0 1"
+        ovf = pg.query("SELECT * FROM ja JOIN jb ON ja.k = jb.k")
+        assert ovf["err"] and ovf["err"].get("C") == "53100", f"expected 53100 on oversized JOIN, got {ovf}"
+        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.2.0 (pure Kuda)"]]
+        pg.close()
     finally:
         srv.kill()
 
@@ -531,6 +547,58 @@ def test_raft_cluster(binary, work_dir):
             n.kill()
 
 
+def crc32c(data):
+    c = 0xFFFFFFFF
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if (c & 1) else (c >> 1)
+    return c ^ 0xFFFFFFFF
+
+
+def send_raft_frame(port, kind, term, sender, index, log_term, commit, payload):
+    hdr = bytearray(56)
+    hdr[0:4] = b"RAFT"
+    hdr[4] = 1
+    hdr[5] = kind
+    struct.pack_into("<H", hdr, 6, 24)
+    struct.pack_into("<I", hdr, 8, len(payload))
+    struct.pack_into("<I", hdr, 12, 0)
+    struct.pack_into("<QQQQQ", hdr, 16, term, sender, index, log_term, commit)
+    struct.pack_into("<I", hdr, 12, crc32c(bytes(hdr) + payload))
+    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+        s.sendall(bytes(hdr) + payload)
+        buf = bytearray()
+        while len(buf) < 57:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise EOFError("Raft reply EOF")
+            buf.extend(chunk)
+        return buf[56]
+
+
+def test_corrupt_snapshot_preserves_state(binary, work_dir):
+    data = os.path.join(work_dir, "snap_guard")
+    pg_p, resp_p, raft_p = free_port(), free_port(), free_port()
+    srv = NodeProc(binary, data, pg_p, resp_p, raft_p, 1, [], os.path.join(work_dir, "snap_guard.log"))
+    try:
+        rc = RespClient(resp_p)
+        assert rc.cmd("SET", "keep_me", "intact") == "OK"
+        before = rc.info()
+        # Craft a snapshot with valid KV header length but corrupt trailing TBS1 image.
+        kv = b"\x04evil\x03bad"
+        bad_snap = struct.pack("<IH", 6 + len(kv), len(kv)) + kv + (b"\x00\x00" * 64) + b"TBS1BAD!"
+        ack = send_raft_frame(raft_p, 3, before["term"] + 1, 2, before["durable_lsn"] + 5, before["term"] + 1, before["durable_lsn"] + 5, bad_snap)
+        assert ack == 0, f"expected corrupt InstallSnapshot rejected (0), got {ack}"
+        assert rc.cmd("GET", "keep_me") == "intact"
+        assert rc.cmd("GET", "evil") is None
+        after = rc.info()
+        assert after["durable_lsn"] == before["durable_lsn"], f"LSN mutated on corrupt snapshot: {before} -> {after}"
+        rc.close()
+    finally:
+        srv.kill()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -543,6 +611,7 @@ def main():
     try:
         rss_kib = measure_rss_kib(binary, work_dir)
         solo = test_standalone_and_crash_recovery(binary, work_dir)
+        test_corrupt_snapshot_preserves_state(binary, work_dir)
         raft = test_raft_cluster(binary, work_dir)
         print(f"E2E_LIVE_OK label={args.label} elf_bytes={elf_bytes} peak_rss_kib={rss_kib}")
         print(f"STANDALONE {solo}")

@@ -43,6 +43,7 @@ func WalClose() uses /fs:rw {
 func pathJoin(mut buf: []mut u8, dir: str, name: []u8) -> !usize {
     let d = str.as_bytes(dir)
     if d.len == 0 || name.len == 0 || d.len + name.len + 1 > buf.len { fail 22; }
+    if TblEqual(name, b".") || TblEqual(name, b"..") { fail 22; }
     for i in 0..d.len {
         if d[i] == 0 { fail 22; }
         buf[i] = d[i]
