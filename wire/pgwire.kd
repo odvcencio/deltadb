@@ -26,6 +26,7 @@ func PgwStep(state: PgWireState, msg_kind: u8) -> i32 {
 }
 
 func pgw_be32(mut out: []mut u8, i: usize, v: u32) {
+    assert(out.len >= 4 && i <= out.len-4)
     out[i] = (v >> 24) as u8
     out[i+1] = (v >> 16) as u8
     out[i+2] = (v >> 8) as u8
@@ -33,6 +34,7 @@ func pgw_be32(mut out: []mut u8, i: usize, v: u32) {
 }
 
 func pgw_header(mut out: []mut u8, kind: u8, size: usize) {
+    assert(out.len >= 5 && size >= 5 && size <= out.len)
     out[0] = kind
     pgw_be32(out, 1, (size - 1) as u32)
 }
@@ -45,6 +47,7 @@ func PgwEncodeReady(status: u8, mut out: []mut u8) -> usize {
 }
 
 func pgw_string(s: []u8, mut out: []mut u8, start: usize) -> bool {
+    if start >= out.len || s.len >= out.len - start { return false; }
     for i in 0..s.len {
         if s[i] == 0 { return false; }
         out[start+i] = s[i]
@@ -157,6 +160,7 @@ func PgwTextFormats(s: []u8, p: usize, max: usize) -> !usize {
 }
 
 func PgwComplete(kind: u8, mut out: []mut u8) -> usize {
+    if out.len < 5 { return 0; }
     pgw_header(out,kind,5)
     return 5
 }

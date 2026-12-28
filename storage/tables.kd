@@ -667,6 +667,7 @@ func tbl_schema_end(src: []u8, off: usize, prev: []usize, n: usize) -> usize {
 // The first pass validates the entire payload using offsets into immutable
 // input. The second follows the same cursor and installs the checked data.
 func tbl_restore(src: []u8, apply: bool) -> bool {
+    if src.len < 10 { return false }
     let tables: usize = src[6] as usize
     let indexes: usize = src[7] as usize
     let rows: usize = wire.WireGetU16LE(src, 8) as usize

@@ -181,6 +181,7 @@ func publishThrough(index: u64) -> !void uses /fs:rw {
 // KV records start with one byte of key length. The WAL supplies the end.
 func packKV(mut dst: []mut u8, key: []u8, val: []u8) -> !usize {
     if key.len > 64 || val.len > 256 { fail 22; }
+    if dst.len < 1+key.len+val.len { fail 28; }
     dst[0] = key.len as u8
     return copyAt(dst, copyAt(dst, 1, key), val)
 }
@@ -790,6 +791,7 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
 
 // PostgreSQL message lengths include the four length bytes.
 func be(mut out: []mut u8, p: usize, n: usize) {
+    assert(out.len >= 4 && p <= out.len-4)
     out[p] = (n>>24) as u8
     out[p+1] = (n>>16) as u8
     out[p+2] = (n>>8) as u8
@@ -797,10 +799,12 @@ func be(mut out: []mut u8, p: usize, n: usize) {
 }
 
 func readBE(s: []u8, p: usize) -> usize {
+    if s.len < 4 || p > s.len-4 { return 0; }
     return (s[p] as usize)*16777216+(s[p+1] as usize)*65536+(s[p+2] as usize)*256+(s[p+3] as usize)
 }
 
 func pgError(mut out: []mut u8, code: []u8, msg: []u8) -> usize {
+    if out.len < 17 || code.len > out.len-17 || msg.len > out.len-17-code.len { return 0; }
     out[0] = 69
     var p = copyAt(out,5,b"SERROR\x00C")
     p = copyAt(out,p,code)
@@ -812,6 +816,7 @@ func pgError(mut out: []mut u8, code: []u8, msg: []u8) -> usize {
 }
 
 func beginRow(mut out: []mut u8, p: usize, kind: u8, count: usize) -> usize {
+    assert(out.len >= 7 && p <= out.len-7)
     out[p] = kind
     out[p+5] = 0
     out[p+6] = count as u8
@@ -1738,6 +1743,7 @@ func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, 
 }
 
 func exchange(p: usize, kind: u8, term: u64, index: u64, logTerm: u64, commit: u64, data: []u8, mut h: []mut u8) -> !u8 uses /net/tcp:rw, /clock:ro {
+    if h.len != 56 { fail 22; }
     let fd = raft.RaftNetDial(peerAddr(p))?
     defer net.close(fd)
     raft.RaftNetSendFrame(fd,kind,term,node,index,logTerm,commit,data)?
@@ -2291,6 +2297,10 @@ func checkRaft() -> !void {
     raft.ReplReset(1,1)
     var header: [56]u8
     if !raft.RaftEncodeHeader(header,1,2,2,0,0,0,b"") { fail 124; }
+    for n in 0..56 {
+        let short = raft.RaftDecodeFrame(header[0..n],b"")
+        if short.err != 22 { fail 124; }
+    }
     let _size = raft.RaftDecodeFrame(header,b"")?
     if raft.RaftHandleRPC(raft.RaftNetKind(),raft.RaftNetTerm(),raft.RaftNetFrom(),0,0,0,b"") != 0 { fail 125; }
     if raft.RaftHandleRPC(2,2,2,1,2,1,b"12345678") != 0 { fail 126; }

@@ -18,5 +18,15 @@ func main() -> i32 {
     let next = cmd.Consumed
     if wire.RespParse(buffer[next..buffer.len],&mut cmd) != wire.RespGet { return 4 }
     if next+cmd.Consumed != buffer.len { return 5 }
+    // A short output buffer must stay untouched, including its first byte.
+    var header: [6]u8
+    for n in 0..5 {
+        header[0] = 127
+        if wire.PgwComplete(49,header[0..n]) != 0 || header[0] != 127 { return 6 }
+    }
+    header[5] = 127
+    if wire.PgwComplete(49,header[0..5]) != 5 { return 7 }
+    if !storage.TblEqual(header,b"1\x00\x00\x00\x04\x7f") { return 8 }
+    if wire.PgwEncodeCmdComplete(b"",header) != 6 || header[5] != 0 { return 9 }
     return 0
 }

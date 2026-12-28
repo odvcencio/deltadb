@@ -273,6 +273,7 @@ func WalAppendDurable(kind: u8, tx_id: u64, payload: []u8) -> !u64 uses /fs:rw {
 // failed checksum returns zero. Propagate I/O errors separately so a
 // transient read failure never causes truncation.
 func frameSize(h: []u8, remaining: u64) -> usize {
+    if h.len < 80 || remaining < 80 { return 0; }
     if wire.WireGetU16LE(h, 0) != WalMagic || h[2] != 1 || wire.WireGetU16LE(h, 6) != 80 { return 0; }
     if wire.WireGetU32LE(h, 76) != wire.WireCrc(h[0..76]) { return 0; }
     let size = wire.WireGetU32LE(h, 8) as usize
