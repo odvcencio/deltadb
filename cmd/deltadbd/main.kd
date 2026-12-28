@@ -143,21 +143,22 @@ func copyAt(mut dst: []mut u8, p: usize, s: []u8) -> usize {
 }
 
 func number(s: []u8) -> u64 ! StmtErr {
-    let parsed = text.ParseU64(s)
-    if parsed.is_none() { fail StmtErr.BadValue; }
-    return (parsed ?? text.Parsed.{ val: 0u64, consumed: 0 }).val
+    let parsed = text.ParseUint(s)
+    if parsed.err != 0 { fail StmtErr.BadValue; }
+    return parsed.val
 }
 
 func signed(s: []u8) -> i64 ! StmtErr {
-    // Keep the wire grammar strict even though ParseI64 accepts a plus.
+    // Keep the wire grammar strict even though ParseInt accepts a plus.
     if s.len > 0 && s[0] == 43 { fail StmtErr.BadValue; }
-    let parsed = text.ParseI64(s)
-    if parsed.is_none() { fail StmtErr.BadValue; }
-    return (parsed ?? text.Parsed.{ val: 0i64, consumed: 0 }).val
+    let parsed = text.ParseInt(s)
+    if parsed.err != 0 { fail StmtErr.BadValue; }
+    return parsed.val
 }
 
 func digits(mut dst: []mut u8, pos: usize, value: u64) -> usize {
-    return pos+text.FmtU64(value,dst[pos..dst.len])
+    let written = text.FormatU64(value,dst[pos..dst.len]) ?? b""
+    return pos+written.len
 }
 
 func keyAt(i: usize) -> []u8 { return db.keys[i*64..i*64+db.keySize[i]]; }

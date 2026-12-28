@@ -483,19 +483,16 @@ func cellKey(tid: i32, cid: i32, val: []u8, mut scratch: []mut u8) -> []u8 {
 func integerKey(val: []u8, mut scratch: []mut u8) -> []u8 {
     if val.len < 2 { return val }
     if val[0] != 48 && val[0] != 43 && !(val[0] == 45 && val[1] == 48) { return val }
-    let parsed = text.ParseI64(val)
-    if parsed.is_none() { return val }
-    let key = parsed ?? text.Parsed.{ val: 0i64, consumed: 0 }
-    let n = text.FmtI64(key.val,scratch)
-    return scratch[0..n]
+    let parsed = text.ParseInt(val)
+    if parsed.err != 0 { return val }
+    return text.FormatI64(parsed.val,scratch) ?? val
 }
 
 // Decode each integer once. Restoring a snapshot also uses TblSetCell.
 // Empty cells have no sort key and compare before nonempty cells.
 func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
     if value.len > 0 && TblColPgOid(tid,cid) == 20 {
-        let number = text.ParseI64(value) ?? text.Parsed.{ val: 0i64, consumed: 0 }
-        g_tbl.row_number[p] = number.val
+        g_tbl.row_number[p] = text.ParseInt(value) ?? 0i64
     }
 }
 

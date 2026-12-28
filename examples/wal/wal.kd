@@ -34,8 +34,8 @@ func main() -> void ! (WalDemoErr | storage.WalErr | Errno) uses /fs:rw, /env:ro
     payload[0] = 1
     payload[1] = 107
     for i in 1..65 {
-        let n = text.FmtU64(i as u64,payload[2..22])
-        let seq = storage.WalAppendDurable(5,1,payload[0..2+n])?
+        let written = text.FormatU64(i as u64,payload[2..22]) ?? b""
+        let seq = storage.WalAppendDurable(5,1,payload[0..2+written.len])?
         if seq != (i as u64) { fail WalDemoErr.Sequence }
     }
 

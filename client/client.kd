@@ -90,11 +90,11 @@ struct Conn {
 }
 
 func PortOpt(addr: []u8) -> ?usize {
-    let sep = text.LastIndexOfByte(addr, BYTE_COLON)
-    guard sep > 0 && addr.len <= 260 else {
+    let sep = text.FindLastByte(addr, BYTE_COLON)
+    guard sep.has_val && sep.val > 0 && addr.len <= 260 else {
         return none
     }
-    let i = sep as usize
+    let i = sep.val
     guard i + 1 < addr.len && addr.len - i <= 6 else {
         return none
     }
@@ -168,9 +168,9 @@ func receive(c: &Conn, mut out: []mut u8) -> void ! (ClientErr | Errno) uses /ne
 
 func bulk(mut out: []mut u8, at: usize, value: []u8) -> usize {
     var digits: [20]u8
-    let size = text.FmtU64(value.len as u64, digits[..])
+    let size = text.FormatU64(value.len as u64, digits[..]) ?? b""
     var p = text.Byte(out, at, BYTE_DOLLAR)
-    p = text.Put(out, p, digits[0..size])
+    p = text.Put(out, p, size)
     p = text.Put(out, p, b"\r\n")
     p = text.Put(out, p, value)
     return text.Put(out, p, b"\r\n")
@@ -208,8 +208,8 @@ func RespFrame(mut out: []mut u8, cmd: []u8, key: []u8, value: []u8, ttl: u64) -
     }
     if expire || argc == 5 {
         var digits: [20]u8
-        let size = text.FmtU64(ttl, digits[..])
-        p = bulk(out, p, digits[0..size])
+        let size = text.FormatU64(ttl, digits[..]) ?? b""
+        p = bulk(out, p, size)
     }
     return p
 }
@@ -222,31 +222,28 @@ struct Reply {
 
 // Parse one exact frame. A short frame is Incomplete so the transport can retry.
 func RespParse(frame: []u8, mut out: []mut u8) -> Reply ! ClientErr {
-    let end = text.IndexOfSub(frame, b"\r\n")
-    guard end >= 0 else {
+    let endOpt = text.Find(frame, b"\r\n")
+    guard endOpt.has_val else {
         fail ClientErr.Incomplete
     }
+    let end = endOpt.val
     guard end >= 1 else {
         fail ClientErr.Malformed
     }
-    let line = frame[1..end as usize]
+    let line = frame[1..end]
     let kind = frame[0]
-    let start = (end as usize) + 2
+    let start = end + 2
     var r: Reply
     r.kind = kind
     if kind == BYTE_DOLLAR && !text.Equal(line, b"-1") {
-        let sizeOpt = text.ParseU64(line)
-        guard sizeOpt.is_some() else {
+        let sizeRes = text.ParseUint(line)
+        guard sizeRes.err == 0 else {
             fail ClientErr.Malformed
         }
-        let size = sizeOpt.val
-        guard size.consumed == line.len && line.len != 0 else {
-            fail ClientErr.Malformed
-        }
-        guard size.val <= (out.len as u64) else {
+        guard sizeRes.val <= (out.len as u64) else {
             fail ClientErr.ShortOutput
         }
-        r.size = size.val as usize
+        r.size = sizeRes.val as usize
         guard frame.len - start >= r.size + 2 else {
             fail ClientErr.Incomplete
         }
@@ -272,15 +269,11 @@ func RespParse(frame: []u8, mut out: []mut u8) -> Reply ! ClientErr {
         fail ClientErr.Refused
     }
     if kind == BYTE_COLON {
-        let vOpt = text.ParseI64(line)
-        guard vOpt.is_some() else {
+        let vRes = text.ParseInt(line)
+        guard vRes.err == 0 else {
             fail ClientErr.Malformed
         }
-        let v = vOpt.val
-        guard v.consumed == line.len && line.len != 0 else {
-            fail ClientErr.Malformed
-        }
-        r.number = v.val
+        r.number = vRes.val
     } else if kind == BYTE_PLUS {
         r.size = text.Put(out, 0, line)
         guard r.size <= out.len else {
@@ -487,7 +480,7 @@ func readBE(data: []u8, i: usize) -> usize ! ClientErr {
 }
 
 func PgStartup(mut out: []mut u8, user: []u8, database: []u8) -> usize {
-    guard text.IndexOfByte(user, 0) < 0 && text.IndexOfByte(database, 0) < 0 else {
+    guard text.FindByte(user, 0).is_none() && text.FindByte(database, 0).is_none() else {
         return text.Bad()
     }
     var p = text.Put(out, 8, b"user\x00")
@@ -505,7 +498,7 @@ func PgStartup(mut out: []mut u8, user: []u8, database: []u8) -> usize {
 }
 
 func PgMessage(mut out: []mut u8, kind: u8, s: []u8) -> usize {
-    guard out.len >= 6 && s.len <= out.len - 6 && text.IndexOfByte(s, 0) < 0 else {
+    guard out.len >= 6 && s.len <= out.len - 6 && text.FindByte(s, 0).is_none() else {
         return text.Bad()
     }
     guard be(out, 1, s.len + 5) else {
@@ -579,13 +572,13 @@ func pgRead(c: &Conn, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /
     receive(c, frame[5..size + 1])?
     if frame[0] == PG_ERR {
         let data = frame[5..size + 1]
-        if text.IndexOfSub(data, b"C28P01\x00") >= 0 {
+        if text.Find(data, b"C28P01\x00").has_val {
             fail ClientErr.WrongPassword
         }
-        if text.IndexOfSub(data, b"C23505\x00") >= 0 {
+        if text.Find(data, b"C23505\x00").has_val {
             fail ClientErr.Duplicate
         }
-        if text.IndexOfSub(data, b"C42601\x00") >= 0 {
+        if text.Find(data, b"C42601\x00").has_val {
             fail ClientErr.BadSQL
         }
         fail ClientErr.Refused
@@ -641,23 +634,19 @@ func PgAffected(tag: []u8) -> usize ! ClientErr {
     guard tag.len >= 2 && tag[tag.len - 1] == 0 else {
         fail ClientErr.Malformed
     }
-    let i = text.LastIndexOfByte(tag, BYTE_SPACE)
-    guard i >= 0 else {
+    let i = text.FindLastByte(tag, BYTE_SPACE)
+    guard i.has_val else {
         return 0
     }
-    let tail = tag[(i as usize) + 1..tag.len - 1]
+    let tail = tag[i.val + 1..tag.len - 1]
     guard tail.len != 0 && tail[0] >= BYTE_ZERO && tail[0] <= BYTE_NINE else {
         return 0
     }
-    let nOpt = text.ParseU64(tail)
-    guard nOpt.is_some() else {
+    let nRes = text.ParseUint(tail)
+    guard nRes.err == 0 else {
         fail ClientErr.Malformed
     }
-    let n = nOpt.val
-    guard n.consumed == tail.len else {
-        fail ClientErr.Malformed
-    }
-    return n.val as usize
+    return nRes.val as usize
 }
 
 func pgRunBuf(cfg: &Config, sql: []u8, mut buf: []mut u8, mut rows: []mut u8, exec: bool) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
