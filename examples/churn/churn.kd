@@ -30,8 +30,8 @@ func main() -> i32 {
             seed = (seed*1664525+1013904223) & 0xffffffffu64
             let row = (seed >> 23) as usize
             let queue = (seed >> 12) % 17
-            let n = text.FmtU64(queue,digits)
-            if storage.TblSetCell(row as i32,0,digits[0..n]) != 0 { return 4 }
+            let written = text.FormatU64(queue,digits) ?? b""
+            if storage.TblSetCell(row as i32,0,written) != 0 { return 4 }
             if !rollback { model[row] = queue as u8 }
         }
         if rollback { storage.TblUndo() }
@@ -43,8 +43,8 @@ func main() -> i32 {
         var seen: [512]bool
         var total: usize = 0
         for q in 0..17 {
-            let n = text.FmtU64(q as u64,digits)
-            let count = storage.TblSelectEq(t,0,digits[0..n],rows) as usize
+            let written = text.FormatU64(q as u64,digits) ?? b""
+            let count = storage.TblSelectEq(t,0,written,rows) as usize
             if !storage.TblLastUsedIndex() { return 6 }
             for i in 0..count {
                 let row = rows[i]

@@ -198,8 +198,8 @@ func parseCommand(s: []u8, mut cmd: &mut RespCommand, stream: bool) -> u8 {
             ms = PgwEq(unit,b"px")
             if !ms && !PgwEq(unit,b"ex") { return 0; }
         } else if n != 3 { return 0; }
-        let parsed = text.ParseU64(s[cmd.Start[n-1]..cmd.End[n-1]])
-        let amount = (parsed ?? text.Parsed.{ val: 0u64, consumed: 0 }).val
+        let parsed = text.ParseUint(s[cmd.Start[n-1]..cmd.End[n-1]])
+        let amount = parsed ?? 0u64
         if amount == 0 { return 0; }
         cmd.Millis = amount
         if !ms {
@@ -254,8 +254,9 @@ func RespReadonly(mut dst: []mut u8, msg: []u8) -> usize { return respErrorLine(
 
 func RespInteger(mut dst: []mut u8, n: i64) -> usize {
     if dst.len < 4 { return 0; }
-    let size = text.FmtI64(n,dst[1..dst.len-2])
-    if size == 0 { return 0; }
+    let written = text.FormatI64(n,dst[1..dst.len-2])
+    if written.is_none() { return 0; }
+    let size = written.val.len
     dst[0] = 58
     dst[1+size] = 13
     dst[2+size] = 10
@@ -264,8 +265,9 @@ func RespInteger(mut dst: []mut u8, n: i64) -> usize {
 
 func RespBulk(mut dst: []mut u8, data: []u8) -> usize {
     if dst.len < 6 || data.len > dst.len-6 { return 0; }
-    let size = text.FmtU64(data.len as u64,dst[1..dst.len-data.len-4])
-    if size == 0 { return 0; }
+    let written = text.FormatU64(data.len as u64,dst[1..dst.len-data.len-4])
+    if written.is_none() { return 0; }
+    let size = written.val.len
     dst[0] = 36
     dst[1+size] = 13
     dst[2+size] = 10
