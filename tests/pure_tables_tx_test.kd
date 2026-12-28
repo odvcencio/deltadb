@@ -1,6 +1,7 @@
 pkg tests
 
 import (
+    std.text
     deltadb.wire
     deltadb.storage
 )
@@ -178,6 +179,89 @@ func verify_boundaries() -> i32 {
     return 0
 }
 
+// Two primary keys in the same bucket must survive a restore. A duplicate
+// in a CRC-valid snapshot must be rejected without replacing live data.
+func verify_restore() -> i32 {
+    storage.TblReset()
+    let t = storage.TblCreate(b"t",false)
+    if storage.TblAddCol(t,b"v",1,false) != 0 { return 84 }
+    if storage.TblInsert(t,0) != 0 || storage.TblInsert(t,10946) != 1 { return 85 }
+    if storage.TblSetCell(0,0,b"-0") != 0 || storage.TblSetCell(1,0,b"001") != 0 { return 86 }
+    var rows: [2]u32
+    if storage.TblSelectEq(t,0,b"000",rows) != 1 || rows[0] != 0 { return 87 }
+    var data: [128]u8
+    let n = storage.TblSnapshotEncode(data)
+    if n != 48 || storage.TblSnapshotDecode(data[0..n]) != 0 { return 88 }
+    if storage.TblCreateIndex(b"idx",t,0,false) != 0 { return 89 }
+    // TBS1 header + two four-byte schema entries + first row + slot/table.
+    let pk: usize = 10+4+4+13+3
+    if wire.WireGetU64LE(data,pk) != 10946 { return 90 }
+    wire.WirePutU64LE(data,pk,0)
+    wire.WirePutU32LE(data,n-4,wire.WireCrc(data[0..n-4]))
+    if storage.TblSnapshotDecode(data[0..n]) != -58030 { return 91 }
+    if storage.TblSelectEq(t,0,b"01",rows) != 1 || !storage.TblLastUsedIndex() || rows[0] != 1 { return 92 }
+    if storage.TblInsert(t,10946) != -23505 { return 93 }
+    return 0
+}
+
+func verify_frames() -> i32 {
+    let msg = b"*2\r\n$4\r\nPING\r\n$4\r\nx\r\nz\r\n"
+    var cmd: wire.RespCommand
+    for i in 0..msg.len {
+        if wire.RespParse(msg[0..i],&mut cmd) != 0 || cmd.Invalid || cmd.Consumed != 0 { return 94 }
+    }
+    if wire.RespParse(b"*1\r\n$16400\r\n",&mut cmd) != 0 || !cmd.Invalid { return 95 }
+    if wire.RespParse(msg,&mut cmd) != wire.RespPing || cmd.Invalid || cmd.Consumed != msg.len { return 96 }
+    var out: [24]u8
+    out[0] = 99
+    if wire.RespInteger(out[0..22],-9223372036854775807i64-1) != 0 || out[0] != 99 { return 97 }
+    if wire.RespInteger(out[0..23],-9223372036854775807i64-1) != 23 { return 98 }
+    if !storage.TblEqual(out[0..23],b":-9223372036854775808\r\n") { return 99 }
+    if wire.RespBulk(out[0..15],b"0123456789") != 0 || out[0] != 58 { return 100 }
+    if wire.RespBulk(out[0..17],b"0123456789") != 17 || !storage.TblEqual(out[0..17],b"$10\r\n0123456789\r\n") { return 101 }
+    return 0
+}
+
+func verify_numbers() -> i32 {
+    storage.TblReset()
+    let t = storage.TblCreate(b"ints",false)
+    if storage.TblAddCol(t,b"v",1,false) != 0 { return 102 }
+    if storage.TblInsert(t,10) != 0 || storage.TblInsert(t,20) != 1 { return 103 }
+    if storage.TblCompareInt(0,1,0) != 0 { return 104 }
+    if storage.TblSetCell(0,0,b"-9223372036854775808") != 0 { return 105 }
+    if storage.TblCompareInt(0,1,0) != 1 { return 106 }
+    if storage.TblSetCell(1,0,b"9223372036854775807") != 0 { return 107 }
+    if storage.TblCompareInt(0,1,0) != -1 { return 108 }
+    var data: [128]u8
+    let n = storage.TblSnapshotEncode(data)
+    storage.TblSavepoint()
+    if storage.TblSetCell(0,0,b"-0") != 0 || storage.TblSetCell(1,0,b"+000") != 0 { return 109 }
+    if storage.TblCompareInt(0,1,0) != 0 { return 110 }
+    if storage.TblSetCell(0,0,b"42") != 0 || storage.TblCompareInt(0,1,0) != 1 { return 111 }
+    storage.TblUndo()
+    if storage.TblCompareInt(0,1,0) != -1 { return 112 }
+    if storage.TblSetCell(0,0,b"1") != 0 || storage.TblSetCell(1,0,b"-1") != 0 { return 113 }
+    if storage.TblCompareInt(0,1,0) != 1 { return 114 }
+    if n == 0 || storage.TblSnapshotDecode(data[0..n]) != 0 { return 115 }
+    if storage.TblCompareInt(0,1,0) != -1 { return 116 }
+    return 0
+}
+
+func verify_decimal() -> i32 {
+    var out: [20]u8
+    for i in 0..10001 {
+        let n = text.FmtU64(i as u64,out)
+        if n == 0 || (n > 1 && out[0] == 48) { return 117 }
+        let decoded = text.ParseU64(out[0..n])
+        if decoded.is_none() || (decoded ?? text.Parsed.{ val: 0u64, consumed: 0 }).val != (i as u64) { return 118 }
+        out[0] = 88
+        if text.FmtU64(i as u64,out[0..n-1]) != 0 || out[0] != 88 { return 119 }
+    }
+    if text.FmtU64(0xffffffffffffffffu64,out) != 20 { return 120 }
+    if !storage.TblEqual(out,b"18446744073709551615") { return 121 }
+    return 0
+}
+
 func main() -> i32 {
     let tables: i32 = verify_tables()
     if tables != 0 { return tables }
@@ -185,5 +269,14 @@ func main() -> i32 {
     if tx != 0 { return tx }
     let capacity: i32 = verify_capacity()
     if capacity != 0 { return capacity }
-    return verify_boundaries()
+    let boundaries = verify_boundaries()
+    if boundaries != 0 { return boundaries }
+    let restore = verify_restore()
+    if restore != 0 { return restore }
+    let numbers = verify_numbers()
+    if numbers != 0 { return numbers }
+    let decimal = verify_decimal()
+    if decimal != 0 { return decimal }
+    if wire.PgwEq(b"[",b"{") || !wire.PgwEq(b"pInG",b"Ping") { return 122 }
+    return verify_frames()
 }

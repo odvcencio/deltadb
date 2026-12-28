@@ -1057,6 +1057,89 @@ def test_damaged_standalone(binary, work_dir, damaged):
         srv.kill()
 
 
+def test_wal_scan_boundaries(binary, work_dir):
+    data = Path(work_dir, "scan")
+    data.mkdir()
+    log = data / "active.wal"
+    # The scanner can start a header at 4,017 positions in each 4 KiB read.
+    # Include the last such position, the next one, and both ends of the
+    # overlap. No candidate may cause the scanner to skip its stated length.
+    records = wal_set(1, b"\x01av")
+    gaps = [4017, 4018, 4095, 4096, 4097, 2 * 4017 + 1, 65537]
+    for i, gap in enumerate(gaps):
+        bad = bytearray(wal_set(2 + i, b"\x01zbad"))
+        bad[-1] ^= 1
+        stale = wal_set(1, b"\x01astale")
+        # Header has a valid checksum and an impossible advertised size.
+        oversized = bytearray(bad[:80])
+        struct.pack_into("<II", oversized, 8, 65537, 65537 - 80)
+        struct.pack_into("<I", oversized, 76, crc32c(oversized[:76]))
+        junk = bad + stale + oversized
+        records += junk + b"\x57" * (gap - len(junk))
+        records += wal_set(2 + i, bytes([1, 98 + i, 65 + i]))
+    log.write_bytes(records + b"\x57\x43\x01" * 1400)
+    srv = NodeProc(binary, str(data), free_port(), free_port())
+    try:
+        client = RespClient(srv.resp_port)
+        assert client.cmd("GET", "a") == "v"
+        assert client.cmd("GET", "z") is None
+        for i in range(len(gaps)):
+            assert client.cmd("GET", chr(98 + i)) == chr(65 + i)
+        info = client.info()
+        assert info["wal_corrupt_skipped"] == len(gaps) + 1, info
+        assert info["durable_lsn"] == len(gaps) + 1, info
+        assert log.read_bytes() == records
+        client.close()
+    finally:
+        srv.kill()
+
+
+def test_wal_checkpoint_window(binary, work_dir):
+    data = Path(work_dir, "checkpoint-window")
+    data.mkdir()
+    log = data / "active.wal"
+    srv = NodeProc(binary, str(data), free_port(), free_port())
+    try:
+        client = RespClient(srv.resp_port)
+        assert client.cmd("SET", "n", "1") == "OK"
+        assert client.cmd("INCR", "n") == 2
+        before = log.read_bytes()
+        assert client.cmd("SAVE") == "OK"
+        assert log.stat().st_size == 0
+        client.close()
+    finally:
+        srv.kill()
+
+    # A crash between publishing the checked snapshot and truncating the WAL
+    # can leave the previous complete prefix. Reopen twice to check that the
+    # first new append is replayable and the old INCR never runs again.
+    log.write_bytes(before)
+    for value in (2, 3):
+        srv = NodeProc(binary, str(data), free_port(), free_port())
+        try:
+            client = RespClient(srv.resp_port)
+            info = client.info()
+            assert info["wal_corrupt_skipped"] == 0, info
+            assert info["base_lsn"] == 2 and info["durable_lsn"] == value, info
+            assert client.cmd("GET", "n") == str(value)
+            assert client.cmd("INCR", "n") == value + 1
+            client.close()
+        finally:
+            srv.kill()
+
+    # Even a checksum-valid frame at the checkpoint index must match its term.
+    wrong = bytearray(before)
+    start = struct.unpack_from("<I", wrong, 8)[0]
+    wrong[start + 32] ^= 1
+    struct.pack_into("<I", wrong, start + 76, crc32c(wrong[start:start + 76]))
+    log.write_bytes(wrong)
+    proc = subprocess.run([binary, "--data", str(data), "--raft", "127.0.0.1:31001",
+                           "--peers", "127.0.0.1:31002"], capture_output=True,
+                          text=True, timeout=5)
+    assert proc.returncode == 1 and "damaged WAL" in proc.stderr, proc
+    assert log.read_bytes() == wrong
+
+
 def test_auth(binary, work_dir):
     password = "client-password"
     for mode in ("password", "override", "environment", "raft_only"):
@@ -1140,6 +1223,8 @@ def main():
     try:
         damaged = test_startup_refusals(binary, work_dir)
         test_damaged_standalone(binary, work_dir, damaged)
+        test_wal_scan_boundaries(binary, work_dir)
+        test_wal_checkpoint_window(binary, work_dir)
         test_auth(binary, work_dir)
         rss_kib = measure_rss_kib(binary, work_dir)
         solo = test_standalone_and_crash_recovery(binary, work_dir)

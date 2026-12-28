@@ -1,5 +1,7 @@
 pkg wire
 
+import std.crypto
+
 struct DbStorage {
     wal: [262144]u8,
     offsets: [4096]usize,
@@ -250,21 +252,13 @@ func WireWalRecordPayloadU64(idx: u32) -> u64 {
     return WireGetU64LE(g_db.frame, 80)
 }
 
-// Reflected CRC-32C.
+// Keep WAL, snapshot, and RPC checksums on the same Castagnoli convention.
 func WireCrc(data: []u8) -> u32 {
-    return WireCrcExtend(0, data)
+    return crypto.Crc32cBytes(data)
 }
 
 func WireCrcExtend(previous: u32, data: []u8) -> u32 {
-    var crc: u32 = previous ^ 0xffffffff
-    for i in 0..data.len {
-        crc = crc ^ (data[i] as u32)
-        for bit in 0..8 {
-            if (crc & 1) == 1 { crc = (crc >> 1) ^ 0x82f63b78; }
-            else { crc = crc >> 1; }
-        }
-    }
-    return crc ^ 0xffffffff
+    return crypto.Crc32cUpdate(previous, data)
 }
 
 func WireWalCopyRecord(idx: u32, mut dst: []mut u8) -> usize {
