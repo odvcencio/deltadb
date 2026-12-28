@@ -47,6 +47,7 @@ struct Session {
     failed: bool,
 }
 
+@guarded
 var (
     db: ServerState
     lut: [512]f32
@@ -351,6 +352,7 @@ func recover() -> !void uses /fs:rw {
 }
 
 // Only the lock holder uses the SQL cursor. Empty literals differ from EOF.
+@guarded
 var (
     literals: [65536]u8
     affected: usize = 0
@@ -1006,6 +1008,7 @@ func stripQual(s: []u8) -> []u8 {
 }
 
 // Sort positions rather than moving table rows or separating join pairs.
+@guarded
 var (
     positions: [8192]u32
     sortScratch: [8192]u32
@@ -1259,6 +1262,7 @@ struct SavedKV {
     size: usize,
     value: [256]u8,
 }
+@guarded
 var (
     savedKV: [33]SavedKV
     savedCount: usize = 0
@@ -1578,6 +1582,7 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
 // byte counts active readers. The high bytes count admissions since
 // the permit was taken. Close the group after 16 admissions so a stream
 // of new readers cannot hold the permit indefinitely.
+@guarded
 var readers: i64
 
 func beginRead(lock: chan<u8>) {
