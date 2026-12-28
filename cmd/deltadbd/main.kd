@@ -39,9 +39,9 @@ struct ServerState {
 }
 
 struct Session {
-    input: [16384]u8,
-    output: [131072]u8,
-    batch: [32768]u8,
+    input: [65536]u8,
+    output: [262144]u8,
+    batch: [65536]u8,
     pending: usize,
     tx: i32,
     failed: bool,
@@ -55,12 +55,25 @@ var (
     joinRight: [8192]i32
     joinLeft: [8192]u32
     clients: [40]Session
-    // Worst case is under 7.1 MB including 8192 KV pairs, 8192 rows and vectors.
-    snapshot: [8388608]u8
-    rpc: [8388608]u8
+    // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
+    snapshot: [16777216]u8
+    rpc: [16777216]u8
     replay: [65536]u8
     halted: bool = false
-    outBuf: [8388608]u8
+    outBuf: [16777216]u8
+    sqlCell: [32768]u8
+    editBuf: [65536]u8
+    editOff: [32]usize
+    editLen: [32]usize
+    restoreBuf: [2097152]u8
+    restoreStmt: [65536]u8
+    restoreClean: [65536]u8
+    restoreOnly: [256]u8
+    restoreOnlyLen: usize = 0
+    restoreSqlPath: str = ""
+    restoreTables: usize = 0
+    restoreRows: usize = 0
+    restoreSkipped: usize = 0
     peerAddrData: [256]u8
     peerAddrLen: [4]usize
     peerNext: [4]u64
@@ -253,7 +266,7 @@ func encode() -> !usize {
     for i in 0..KV_CAP {
         if db.state[i] == KV_LIVE {
             wire.WirePutU64LE(snapshot,p+2,db.expiresMs[i])
-            let size = 8+packKV(snapshot[p+10..8388608], keyAt(i), valueAt(i))?
+            let size = 8+packKV(snapshot[p+10..16777216], keyAt(i), valueAt(i))?
             wire.WirePutU16LE(snapshot, p, size as u16)
             p = p+2+size
         }
@@ -264,7 +277,7 @@ func encode() -> !usize {
         wire.WirePutU16LE(snapshot, p, n as u16)
         p = copyAt(snapshot, p+2, db.vectors[j*1024..j*1024+n])
     }
-    let size = storage.TblSnapshotEncode(snapshot[p..8388608])
+    let size = storage.TblSnapshotEncode(snapshot[p..16777216])
     if size == 0 { fail 28; }
     return p+size
 }
@@ -368,6 +381,7 @@ func nextToken(s: []u8) -> []u8 {
                 if cursor == s.len || s[cursor] != c { return literals[start..end]; }
                 cursor = cursor+1
             }
+            if end >= literals.len { eof = true; return b""; }
             literals[end] = ch
             end = end+1
         }
@@ -395,21 +409,64 @@ func done(s: []u8) -> bool {
     return eof && cursor == s.len
 }
 
+func skipParens(s: []u8) -> bool {
+    if !take(s, b"(") { return false; }
+    var depth: usize = 1
+    while depth > 0 {
+        let tok = nextToken(s)
+        if eof { return false; }
+        if !quoted && storage.TblEqual(tok, b"(") { depth = depth + 1; }
+        else if !quoted && storage.TblEqual(tok, b")") { depth = depth - 1; }
+    }
+    return true
+}
+
 func defineTable(s: []u8) -> !void {
+    var ifne = false
+    if take(s, b"if") {
+        if !take(s, b"not") || !take(s, b"exists") { fail 22; }
+        ifne = true
+    }
     let name = nextToken(s)
     if !take(s, b"(") { fail 22; }
-    let tid = storage.TblCreate(name, false)
+    let tid = storage.TblCreate(name, ifne)
     if tid < 0 { fail 22; }
     while true {
+        if take(s, b"primary") {
+            if !take(s, b"key") || !skipParens(s) { fail 22; }
+            if !take(s, b",") { break; }
+            continue
+        }
+        if take(s, b"check") {
+            if !skipParens(s) { fail 22; }
+            if !take(s, b",") { break; }
+            continue
+        }
         let col = nextToken(s)
         let typ = nextToken(s)
         var code: u8 = 2
         if wire.PgwEq(typ,b"int") || wire.PgwEq(typ,b"integer") || wire.PgwEq(typ,b"bigint") { code = 1; }
         else if wire.PgwEq(typ,b"float") || wire.PgwEq(typ,b"real") { code = 3; }
         else if wire.PgwEq(typ,b"bool") || wire.PgwEq(typ,b"boolean") { code = 4; }
-        else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"varchar") { fail 22; }
-        let pk = take(s,b"primary")
-        if pk && !take(s,b"key") { fail 22; }
+        else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"varchar") && !wire.PgwEq(typ,b"datetime") && !wire.PgwEq(typ,b"timestamp") && !wire.PgwEq(typ,b"json") && !wire.PgwEq(typ,b"blob") { fail 22; }
+        var pk = false
+        while true {
+            if take(s, b"primary") {
+                if !take(s, b"key") { fail 22; }
+                pk = true
+                take(s, b"autoincrement")
+            } else if take(s, b"not") {
+                if !take(s, b"null") { fail 22; }
+            } else if take(s, b"unique") {
+            } else if take(s, b"default") {
+                if !skipParens(s) {
+                    let _d = nextToken(s)
+                    if eof { fail 22; }
+                }
+            } else if take(s, b"check") {
+                if !skipParens(s) { fail 22; }
+            } else { break; }
+        }
         if storage.TblAddCol(tid,col,code,pk) < 0 { fail 22; }
         if !take(s,b",") { break; }
     }
@@ -428,11 +485,11 @@ func checkValue(tid: i32, cid: i32, v: []u8) -> !i64 {
 func insertRow(s: []u8) -> !void {
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail 22; }
-    var cols: [8]i32
+    var cols: [32]i32
     var count: usize = 0
     if take(s,b"(") {
         while true {
-            if count >= 8 { fail 22; }
+            if count >= 32 { fail 22; }
             let cid = storage.TblFindCol(tid,nextToken(s))
             if cid < 0 { fail 22; }
             for j in 0..count { if cols[j] == cid { fail 22; } }
@@ -442,7 +499,7 @@ func insertRow(s: []u8) -> !void {
         }
         if !take(s,b")") { fail 22; }
     } else {
-        while count < 8 && storage.TblColPgOid(tid,count as i32) != 0 {
+        while count < 32 && storage.TblColPgOid(tid,count as i32) != 0 {
             cols[count] = count as i32
             count = count+1
         }
@@ -455,8 +512,10 @@ func insertRow(s: []u8) -> !void {
     for i in 0..count {
         if i > 0 && !take(s,b",") { fail 22; }
         let v = nextToken(s)
-        if eof || v.len > 64 || (!quoted && punctuation(v[0])) { fail 22; }
-        let integer = checkValue(tid,cols[i],v)?
+        if eof || v.len > storage.TBL_VAL_CAP || (!quoted && punctuation(v[0])) { fail 22; }
+        let isNull = !quoted && wire.PgwEq(v, b"null")
+        var integer: i64 = 0
+        if !isNull { integer = checkValue(tid,cols[i],v)?; }
         if cols[i] == primary {
             found = true
             if storage.TblColPgOid(tid,cols[i]) == 20 { pk = integer; }
@@ -473,7 +532,12 @@ func insertRow(s: []u8) -> !void {
     cursor = start
     for i in 0..count {
         if i > 0 { take(s,b","); }
-        if storage.TblSetCell(row,cols[i],nextToken(s)) != 0 { fail 22; }
+        let v = nextToken(s)
+        if !quoted && wire.PgwEq(v, b"null") {
+            if storage.TblSetCell(row,cols[i],b"") != 0 { fail 22; }
+        } else {
+            if storage.TblSetCell(row,cols[i],v) != 0 { fail 22; }
+        }
     }
 }
 
@@ -482,29 +546,34 @@ func editRows(s: []u8, deleting: bool) -> !void {
     if deleting && !take(s,b"from") { fail 22; }
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail 22; }
-    var cols: [8]i32
-    var sizes: [8]usize
-    var values: [512]u8
+    var cols: [32]i32
     var count: usize = 0
+    var used: usize = 0
     var rekey = false
     var pk: i64 = 0
     if !deleting {
         if !take(s,b"set") { fail 22; }
         while true {
             let cid = storage.TblFindCol(tid,nextToken(s))
-            if count == 8 || cid < 0 || !take(s,b"=") { fail 22; }
+            if count == 32 || cid < 0 || !take(s,b"=") { fail 22; }
             for i in 0..count { if cols[i] == cid { fail 22; } }
             let v = nextToken(s)
-            if eof || v.len > 64 || (!quoted && punctuation(v[0])) { fail 22; }
-            let integer = checkValue(tid,cid,v)?
+            if eof || v.len > storage.TBL_VAL_CAP || (!quoted && punctuation(v[0])) { fail 22; }
+            let isNull = !quoted && wire.PgwEq(v, b"null")
+            var integer: i64 = 0
+            if !isNull { integer = checkValue(tid,cid,v)?; }
             if cid == storage.TblPrimaryColumn(tid) {
                 rekey = true
                 pk = integer
                 if storage.TblColPgOid(tid,cid) != 20 { pk = storage.TxHashBytes(v) as i64; }
             }
+            var storeVal = v
+            if isNull { storeVal = b""; }
+            if used + storeVal.len > editBuf.len { fail 28; }
             cols[count] = cid
-            sizes[count] = v.len
-            copyAt(values,count*64,v)
+            editOff[count] = used
+            editLen[count] = storeVal.len
+            used = copyAt(editBuf, used, storeVal)
             count = count+1
             if !take(s,b",") { break; }
         }
@@ -524,8 +593,8 @@ func editRows(s: []u8, deleting: bool) -> !void {
         else {
             if rekey && storage.TblRekey(row,pk) != 0 { fail 23505; }
             for k in 0..count {
-                let start = k*64
-                if storage.TblSetCell(row as i32,cols[k],values[start..start+sizes[k]]) != 0 { fail 22; }
+                let start = editOff[k]
+                if storage.TblSetCell(row as i32,cols[k],editBuf[start..start+editLen[k]]) != 0 { fail 22; }
             }
         }
     }
@@ -956,16 +1025,7 @@ func compareCell(order: &RowOrder, a: i32, b: i32) -> i32 {
     if a < 0 { return 1; }
     if b < 0 { return -1; }
     if order.numeric { return storage.TblCompareInt(a,b,order.col); }
-    var x: [64]u8
-    var y: [64]u8
-    let nx = storage.TblGetCell(a,order.col,x)
-    let ny = storage.TblGetCell(b,order.col,y)
-    for i in 0..nx {
-        if i == ny || x[i] > y[i] { return 1; }
-        if x[i] < y[i] { return -1; }
-    }
-    if nx < ny { return -1; }
-    return 0
+    return storage.TblCompareText(a,b,order.col)
 }
 
 func (order: &RowOrder) less(a: u32, b: u32) -> bool {
@@ -1050,28 +1110,31 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
     }
     var lcols: usize = 0
     var rcols: usize = 0
-    while lcols < 8 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
-    while rcols < 8 && storage.TblColPgOid(rightTid,rcols as i32) != 0 { rcols = rcols+1; }
+    while lcols < 32 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
+    while rcols < 32 && storage.TblColPgOid(rightTid,rcols as i32) != 0 { rcols = rcols+1; }
     if 7 + (lcols+rcols)*128 + 64 > out.len { fail 28; }
     var p = beginRow(out,0,84,lcols+rcols)
     for i in 0..lcols { p = column(out,p,storage.TblColumnName(leftTid,i as i32),storage.TblColPgOid(leftTid,i as i32)); }
     for j in 0..rcols { p = column(out,p,storage.TblColumnName(rightTid,j as i32),storage.TblColPgOid(rightTid,j as i32)); }
     be(out,1,p-1)
-    var cell: [64]u8
     for pos in 0..n {
         let r = positions[pos]
-        if p + 7 + (lcols+rcols)*68 + 64 > out.len { fail 28; }
+        if p + 7 + (lcols+rcols)*4 + 64 > out.len { fail 28; }
         let base = p
         p = beginRow(out,p,68,lcols+rcols)
         for i in 0..lcols {
-            let size = storage.TblGetCell(joinLeft[r] as i32,i as i32,cell)
-            p = field(out,p,cell[0..size])
+            let size = storage.TblGetCell(joinLeft[r] as i32,i as i32,sqlCell)
+            if p + 4 + size + 64 > out.len { fail 28; }
+            p = field(out,p,sqlCell[0..size])
         }
         for j in 0..rcols {
-            if joinRight[r] < 0 { be(out,p,0xffffffff); p = p+4; }
-            else {
-                let size = storage.TblGetCell(joinRight[r],j as i32,cell)
-                p = field(out,p,cell[0..size])
+            if joinRight[r] < 0 {
+                if p + 4 + 64 > out.len { fail 28; }
+                be(out,p,0xffffffff); p = p+4;
+            } else {
+                let size = storage.TblGetCell(joinRight[r],j as i32,sqlCell)
+                if p + 4 + size + 64 > out.len { fail 28; }
+                p = field(out,p,sqlCell[0..size])
             }
         }
         be(out,base+1,p-base-1)
@@ -1085,7 +1148,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
     var count: usize = 0
     if !star {
         while true {
-            if count >= 8 || nextToken(s).len == 0 { fail 22; }
+            if count >= 32 || nextToken(s).len == 0 { fail 22; }
             count = count+1
             if !take(s,b",") { break; }
         }
@@ -1114,10 +1177,10 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
         return selectJoin(s,tid,outer,explain,out)?
     }
     cursor = suffix
-    var cols: [8]i32
+    var cols: [32]i32
     cursor = start
     if star {
-        while count < 8 && storage.TblColPgOid(tid,count as i32) != 0 {
+        while count < 32 && storage.TblColPgOid(tid,count as i32) != 0 {
             cols[count] = count as i32
             count = count+1
         }
@@ -1151,15 +1214,15 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
         p = column(out,p,storage.TblColumnName(tid,cols[i]),storage.TblColPgOid(tid,cols[i]))
     }
     be(out,1,p-1)
-    var cell: [64]u8
     for pos in 0..n {
         let r = positions[pos]
-        if p + 7 + count*68 + 64 > out.len { fail 28; }
+        if p + 7 + count*4 + 64 > out.len { fail 28; }
         let base = p
         p = beginRow(out,p,68,count)
         for j in 0..count {
-            let size = storage.TblGetCell(queryRows[r] as i32,cols[j],cell)
-            p = field(out,p,cell[0..size])
+            let size = storage.TblGetCell(queryRows[r] as i32,cols[j],sqlCell)
+            if p + 4 + size + 64 > out.len { fail 28; }
+            p = field(out,p,sqlCell[0..size])
         }
         be(out,base+1,p-base-1)
     }
@@ -1241,7 +1304,9 @@ func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> !void
     if db.follower { fail 30; }
     if describing { fail 22; }
     let p = clients[id].pending
-    if p+3+payload.len > 32768 { fail 28; }
+    if clients[id].tx < 0 {
+        if payload.len > 65400 { fail 28; }
+    } else if p+3+payload.len > 65536 { fail 28; }
     if kind == 8 { upsert(payload,true)?; }
     else { applyEntry(kind,payload)?; }
     var tx = clients[id].tx
@@ -1321,7 +1386,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /cl
     if select {
         if take(s,b"version") {
             if !take(s,b"(") || !take(s,b")") || !done(s) { fail 22; }
-            return single(out,b"version",b"DeltaDB 0.3.0 (pure Kuda)",true)
+            return single(out,b"version",b"DeltaDB 0.4.0 (pure Kuda)",true)
         }
         let result = selectTable(s,tx,explain,out)
         if result.err == 0 { return result.val; }
@@ -1957,7 +2022,7 @@ func serve(pg_addr: str, resp_addr: str, raft_addr: str) -> !void uses /net/tcp:
     let peer = listen(raft_addr)?
     let _lsn = db.commit_lsn
     let _data_dir = dataDir
-    println("DeltaDB 0.3.0 (pure Kuda) listening pg={pg_addr} resp={resp_addr} data={_data_dir} lsn={_lsn}")
+    println("DeltaDB 0.4.0 (pure Kuda) listening pg={pg_addr} resp={resp_addr} data={_data_dir} lsn={_lsn}")
     let lock = chan<u8>(1)
     lock <- 1
     let gate = chan<u8>(1)
@@ -2221,6 +2286,7 @@ func selfCheck() -> !void uses /fs:rw, /clock:ro {
     checkEdits()?
     checkExpiry()?
     checkPrepared()?
+    checkWideText()?
     checkRaft()?
     if !raft.RaftCheckMAC() { fail 164; }
     let lock = chan<u8>(1)
@@ -2293,6 +2359,25 @@ func checkSessions() -> !void uses /fs:rw, /clock:ro {
     if !expectPG(1,b"VEC_SEARCH(1,1,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1])",84) { fail 123; }
 }
 
+func checkWideText() -> !void uses /fs:rw, /clock:ro {
+    if !expectPG(1,b"CREATE TABLE wide (id INT PRIMARY KEY, c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT, c10 TEXT, c11 TEXT, c12 TEXT, c13 TEXT, c14 TEXT, c15 TEXT, c16 TEXT, c17 TEXT, c18 TEXT, c19 TEXT, c20 TEXT, c21 TEXT, c22 TEXT, c23 TEXT, c24 TEXT, body TEXT)",67) { fail 220; }
+    var stmt: [26000]u8
+    var p = copyAt(stmt,0,b"INSERT INTO wide VALUES (1,'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','q','r','s','t','u','v','w','x','")
+    for i in 0..24000 { stmt[p] = 65u8 + ((i % 26) as u8); p = p + 1; }
+    p = copyAt(stmt,p,b"')")
+    if !expectPG(1,stmt[0..p],67) { fail 221; }
+    checkpoint()?
+    recover()?
+    if !expectPG(1,b"SELECT body FROM wide WHERE id=1",84) { fail 222; }
+    let r = readBE(clients[1].output,1)+1
+    if clients[1].output[r] != 68 || readBE(clients[1].output,r+7) != 24000 { fail 223; }
+    if clients[1].output[r+11] != 65u8 || clients[1].output[r+11+23999] != 66u8 {
+        eprintln("wide mismatch first={} last={}", clients[1].output[r+11], clients[1].output[r+11+23999])
+        fail 224;
+    }
+    if !expectPG(1,b"DELETE FROM wide WHERE id=1",67) { fail 225; }
+}
+
 func checkRaft() -> !void {
     raft.ReplReset(1,1)
     var header: [56]u8
@@ -2333,6 +2418,266 @@ func validateAndLoadPeers(s: []u8) -> !void {
     }
 }
 
+func hexVal(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32; }
+    if c >= 97 && c <= 102 { return (c - 87) as i32; }
+    if c >= 65 && c <= 70 { return (c - 55) as i32; }
+    return -1
+}
+
+func putUtf8(mut dst: []mut u8, mut p: usize, cp: u32) -> !usize {
+    if cp == 39 {
+        if p + 2 > dst.len { fail 28; }
+        dst[p] = 39; dst[p+1] = 39; return p + 2
+    }
+    if cp < 0x80 {
+        if p + 1 > dst.len { fail 28; }
+        dst[p] = cp as u8; return p + 1
+    }
+    if cp < 0x800 {
+        if p + 2 > dst.len { fail 28; }
+        dst[p] = (0xc0 | (cp >> 6)) as u8
+        dst[p+1] = (0x80 | (cp & 0x3f)) as u8
+        return p + 2
+    }
+    if cp < 0x10000 {
+        if p + 3 > dst.len { fail 28; }
+        dst[p] = (0xe0 | (cp >> 12)) as u8
+        dst[p+1] = (0x80 | ((cp >> 6) & 0x3f)) as u8
+        dst[p+2] = (0x80 | (cp & 0x3f)) as u8
+        return p + 3
+    }
+    if p + 4 > dst.len { fail 28; }
+    dst[p] = (0xf0 | (cp >> 18)) as u8
+    dst[p+1] = (0x80 | ((cp >> 12) & 0x3f)) as u8
+    dst[p+2] = (0x80 | ((cp >> 6) & 0x3f)) as u8
+    dst[p+3] = (0x80 | (cp & 0x3f)) as u8
+    return p + 4
+}
+
+func isIdentChar(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+func matchAtCI(s: []u8, pos: usize, word: []u8) -> bool {
+    if pos + word.len > s.len { return false; }
+    return wire.PgwEq(s[pos..pos+word.len], word)
+}
+
+// Normalize SQLite .dump unistr('...') string expressions into standard SQL
+// single-quoted literals with UTF-8 bytes and doubled '' quotes.
+func normalizeDumpStmt(src: []u8, mut dst: []mut u8) -> !usize {
+    var i: usize = 0
+    var o: usize = 0
+    while i < src.len {
+        let prevOk = i == 0 || !isIdentChar(src[i-1])
+        if prevOk && matchAtCI(src, i, b"unistr('") {
+            i = i + 8
+            if o >= dst.len { fail 28; }
+            dst[o] = 39; o = o + 1
+            while i < src.len {
+                let ch = src[i]
+                if ch == 39 {
+                    if i + 1 < src.len && src[i+1] == 39 {
+                        if o + 2 > dst.len { fail 28; }
+                        dst[o] = 39; dst[o+1] = 39; o = o + 2
+                        i = i + 2
+                        continue
+                    }
+                    i = i + 1
+                    break
+                }
+                if ch == 92 && i + 1 < src.len {
+                    let nx = src[i+1]
+                    if nx == 92 {
+                        if o >= dst.len { fail 28; }
+                        dst[o] = 92; o = o + 1; i = i + 2; continue
+                    }
+                    if nx == 110 { o = putUtf8(dst, o, 10)?; i = i + 2; continue; }
+                    if nx == 114 { o = putUtf8(dst, o, 13)?; i = i + 2; continue; }
+                    if nx == 116 { o = putUtf8(dst, o, 9)?; i = i + 2; continue; }
+                    if nx == 117 && i + 6 <= src.len {
+                        var cp: u32 = 0
+                        var ok = true
+                        for k in 0..4 {
+                            let hv = hexVal(src[i+2+k])
+                            if hv < 0 { ok = false; break; }
+                            cp = (cp << 4) | (hv as u32)
+                        }
+                        if ok {
+                            i = i + 6
+                            if cp >= 0xd800 && cp <= 0xdbff && i + 6 <= src.len && src[i] == 92 && src[i+1] == 117 {
+                                var lo: u32 = 0
+                                var okLo = true
+                                for k in 0..4 {
+                                    let hv = hexVal(src[i+2+k])
+                                    if hv < 0 { okLo = false; break; }
+                                    lo = (lo << 4) | (hv as u32)
+                                }
+                                if okLo && lo >= 0xdc00 && lo <= 0xdfff {
+                                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                                    i = i + 6
+                                }
+                            }
+                            o = putUtf8(dst, o, cp)?; continue
+                        }
+                    }
+                    if nx == 85 && i + 10 <= src.len {
+                        var cp: u32 = 0
+                        var ok = true
+                        for k in 0..8 {
+                            let hv = hexVal(src[i+2+k])
+                            if hv < 0 { ok = false; break; }
+                            cp = (cp << 4) | (hv as u32)
+                        }
+                        if ok { o = putUtf8(dst, o, cp)?; i = i + 10; continue; }
+                    }
+                }
+                if o >= dst.len { fail 28; }
+                dst[o] = ch; o = o + 1; i = i + 1
+            }
+            if i < src.len && src[i] == 41 { i = i + 1; }
+            if o >= dst.len { fail 28; }
+            dst[o] = 39; o = o + 1
+            continue
+        }
+        if src[i] == 39 {
+            if o >= dst.len { fail 28; }
+            dst[o] = 39; o = o + 1; i = i + 1
+            while i < src.len {
+                let ch = src[i]
+                if o >= dst.len { fail 28; }
+                dst[o] = ch; o = o + 1; i = i + 1
+                if ch == 39 {
+                    if i < src.len && src[i] == 39 {
+                        if o >= dst.len { fail 28; }
+                        dst[o] = 39; o = o + 1; i = i + 1
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if o >= dst.len { fail 28; }
+        dst[o] = src[i]; o = o + 1; i = i + 1
+    }
+    return o
+}
+
+func tableAllowed(name: []u8) -> bool {
+    if restoreOnlyLen == 0 { return true; }
+    var start: usize = 0
+    let list = restoreOnly[0..restoreOnlyLen]
+    for i in 0..list.len+1 {
+        if i == list.len || list[i] == 44 {
+            if i > start && wire.PgwEq(list[start..i], name) { return true; }
+            start = i + 1
+        }
+    }
+    return false
+}
+
+func restoreSqlDump(path: str) -> !void uses /fs:rw, /clock:ro, /io/stdout:wo {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    if fsize > (restoreBuf.len as u64) { fail 28; }
+    let total = fsize as usize
+    var got: usize = 0
+    while got < total {
+        let n = fs.pread(fd, got as u64, restoreBuf[got..total])?
+        if n == 0 { fail 5; }
+        got = got + n
+    }
+    restoreTables = 0
+    restoreRows = 0
+    restoreSkipped = 0
+    let data = restoreBuf[0..total]
+    var pos: usize = 0
+    var inTrigger = false
+    while pos < total {
+        while pos < total && data[pos] <= 32 { pos = pos + 1; }
+        if pos >= total { break; }
+        if data[pos] == 45 && pos + 1 < total && data[pos+1] == 45 {
+            while pos < total && data[pos] != 10 { pos = pos + 1; }
+            continue
+        }
+        var slen: usize = 0
+        var inStr = false
+        var end = pos
+        while end < total {
+            let ch = data[end]
+            if slen >= restoreStmt.len { fail 28; }
+            restoreStmt[slen] = ch
+            slen = slen + 1
+            end = end + 1
+            if inStr {
+                if ch == 39 {
+                    if end < total && data[end] == 39 {
+                        if slen >= restoreStmt.len { fail 28; }
+                        restoreStmt[slen] = 39
+                        slen = slen + 1
+                        end = end + 1
+                    } else { inStr = false; }
+                }
+            } else {
+                if ch == 39 { inStr = true; }
+                else if ch == 59 { break; }
+            }
+        }
+        pos = end
+        var stmt = restoreStmt[0..slen]
+        while stmt.len > 0 && (stmt[stmt.len-1] <= 32 || stmt[stmt.len-1] == 59) {
+            stmt = stmt[0..stmt.len-1]
+        }
+        if stmt.len == 0 { continue; }
+        if inTrigger {
+            if stmt.len >= 3 && wire.PgwEq(stmt[stmt.len-3..stmt.len], b"end") { inTrigger = false; }
+            restoreSkipped = restoreSkipped + 1
+            continue
+        }
+        if matchAtCI(stmt, 0, b"pragma") || matchAtCI(stmt, 0, b"begin") || matchAtCI(stmt, 0, b"commit") || matchAtCI(stmt, 0, b"create trigger") {
+            if matchAtCI(stmt, 0, b"create trigger") { inTrigger = true; }
+            restoreSkipped = restoreSkipped + 1
+            continue
+        }
+        if matchAtCI(stmt, 0, b"create table ") {
+            let normLen = normalizeDumpStmt(stmt, restoreClean)?
+            let norm = restoreClean[0..normLen]
+            cursor = 0
+            take(norm, b"create"); take(norm, b"table"); take(norm, b"if"); take(norm, b"not"); take(norm, b"exists")
+            let tname = nextToken(norm)
+            if !tableAllowed(tname) || wire.PgwEq(tname, b"sqlite_sequence") {
+                restoreSkipped = restoreSkipped + 1
+                continue
+            }
+            mutateTable(norm)?
+            appendRecord(7, norm)?
+            restoreTables = restoreTables + 1
+            continue
+        }
+        if matchAtCI(stmt, 0, b"insert into ") {
+            let normLen = normalizeDumpStmt(stmt, restoreClean)?
+            let norm = restoreClean[0..normLen]
+            cursor = 0
+            take(norm, b"insert"); take(norm, b"into")
+            let tname = nextToken(norm)
+            if !tableAllowed(tname) || wire.PgwEq(tname, b"sqlite_sequence") {
+                restoreSkipped = restoreSkipped + 1
+                continue
+            }
+            mutateTable(norm)?
+            appendRecord(7, norm)?
+            restoreRows = restoreRows + 1
+            continue
+        }
+        restoreSkipped = restoreSkipped + 1
+    }
+    checkpoint()?
+    println("restored tables={restoreTables} rows={restoreRows} skipped={restoreSkipped}")
+}
+
 func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let envPassword = os.env("DELTADB_PASSWORD")
     var raftSecret: str = ""
@@ -2364,6 +2709,12 @@ func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo,
         else if storage.TblEqual(flag,b"--raft-secret") { raftSecret = value; }
         else if storage.TblEqual(flag,b"--password") { secret = value; }
         else if storage.TblEqual(flag,b"--peers") { peers = value; }
+        else if storage.TblEqual(flag,b"--restore-sql") { restoreSqlPath = value; }
+        else if storage.TblEqual(flag,b"--only-tables") {
+            let b = str.as_bytes(value)
+            if b.len > restoreOnly.len { fail 22; }
+            restoreOnlyLen = copyAt(restoreOnly, 0, b)
+        }
         else if storage.TblEqual(flag,b"--raft-id") {
             node = number(str.as_bytes(value))?
             if node == 0 { fail 22; }
@@ -2383,6 +2734,11 @@ func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo,
     if check {
         selfCheck()?
         println("DELTADB_SELF_CHECK_OK")
+    } else if str.as_bytes(restoreSqlPath).len > 0 {
+        if db.term == 0 { db.term = 1; }
+        db.leader = node
+        db.follower = false
+        restoreSqlDump(restoreSqlPath)?
     } else if peerCount > 0 {
         db.leader = 0
         db.follower = true
