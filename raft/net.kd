@@ -267,6 +267,7 @@ func frameVersion() -> u8 {
 }
 
 func constTimeEq(a: []u8, b: []u8) -> bool {
+    if a.len != 32 || b.len != 32 { return false; }
     var diff: u8 = 0
     for i in 0..32 { diff = diff | (a[i] ^ b[i]); }
     return diff == 0

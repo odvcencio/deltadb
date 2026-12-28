@@ -309,7 +309,7 @@ def test_standalone_and_crash_recovery(binary, work_dir):
         rc.close()
 
         pg = PgClient(pg_p)
-        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.3.0 (pure Kuda)"]]
+        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.4.0 (pure Kuda)"]]
         assert pg.query("SELECT v FROM kv WHERE k = 'alpha'")["rows"] == [["one"]]
         assert pg.query("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")["tag"] == "CREATE TABLE"
         assert pg.query("CREATE INDEX idx_users_name ON users (name)")["tag"] == "CREATE INDEX"
@@ -434,7 +434,7 @@ def test_standalone_and_crash_recovery(binary, work_dir):
             assert pg.query(f"INSERT INTO jb VALUES ({vals})")["tag"] == "INSERT 0 1"
         ovf = pg.query("SELECT * FROM ja JOIN jb ON ja.k = jb.k")
         assert ovf["err"] and ovf["err"].get("C") == "53100", f"expected 53100 on oversized JOIN, got {ovf}"
-        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.3.0 (pure Kuda)"]]
+        assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.4.0 (pure Kuda)"]]
         pg.close()
     finally:
         srv.kill()
@@ -1171,7 +1171,7 @@ def test_auth(binary, work_dir):
                 else:
                     raise AssertionError("invalid password accepted")
                 pg = PgClient(srv.pg_port, password=password)
-                assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.3.0 (pure Kuda)"]]
+                assert pg.query("SELECT version()")["rows"] == [["DeltaDB 0.4.0 (pure Kuda)"]]
                 pg.close()
             before = rc.info()
             meta = data / "raft_meta.dat"

@@ -322,6 +322,7 @@ func MvccTxCommit(slot: i32, now_ms: u64) -> u64 {
 }
 
 func mvcc_replay(f: []u8, size: usize) -> bool {
+    if size < 80 || size > f.len { return false; }
     if f[3] != 0x81 { return true; }
     let ts: u64 = wire.WireGetU64LE(f, 56)
     let seq: u64 = wire.WireGetU64LE(f, 16)
