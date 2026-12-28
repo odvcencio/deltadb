@@ -159,12 +159,12 @@ func verify_boundaries() -> i32 {
     if storage.TblCreateIndex(b"d1", t, 1, false) != 2 || storage.TblCreateIndex(b"d1", t, 1, true) != 2 { return 73 }
     let r: i32 = storage.TblInsert(t, -5)
     var large: [65]u8
-    if storage.TblSetCell(r, 0, large) != -53100 || storage.TblSetCell(r, 0, large[0..64]) != 0 { return 74 }
+    if storage.TblSetCell(r, 0, large) != 0 || storage.TblSetCell(r, 0, wide) != -53100 { return 74 }
     var ids: [2]u32
     var rhs: [1]i32
-    if storage.IdxLookup(1, large[0..64], ids) != 1 || storage.TblInsert(t, 2) < 0 { return 75 }
+    if storage.IdxLookup(1, large, ids) != 1 || storage.TblInsert(t, 2) < 0 { return 75 }
     if storage.TblSelectJoin(t, 1, t, 1, false, ids, rhs) != 1 || rhs[0] != r { return 76 }
-    if storage.TblDeleteWhere(t, 0, large[0..64]) != 1 || storage.IdxLookup(1, large[0..64], ids) != 0 { return 77 }
+    if storage.TblDeleteWhere(t, 0, large) != 1 || storage.IdxLookup(1, large, ids) != 0 { return 77 }
     if storage.IdxLookup(2, b"", ids) != 1 || ids[0] != 1 { return 78 }
     storage.TxReset()
     let a: i32 = storage.TxBegin()
@@ -191,16 +191,81 @@ func verify_restore() -> i32 {
     if storage.TblSelectEq(t,0,b"000",rows) != 1 || rows[0] != 0 { return 87 }
     var data: [128]u8
     let n = storage.TblSnapshotEncode(data)
-    if n != 48 || storage.TblSnapshotDecode(data[0..n]) != 0 { return 88 }
+    if n != 54 || wire.WireGetU16LE(data,4) != 2 || storage.TblSnapshotDecode(data[0..n]) != 0 { return 88 }
+    // A v1 row uses one byte for the length instead of four.
+    var legacy: [48]u8
+    for i in 0..18 { legacy[i] = data[i] }
+    wire.WirePutU16LE(legacy,4,1)
+    for i in 0..2 {
+        for j in 0..12 { legacy[18+i*13+j] = data[18+i*16+j] }
+        legacy[18+i*13+12] = data[18+i*16+15]
+    }
+    wire.WirePutU32LE(legacy,44,wire.WireCrc(legacy[0..44]))
+    if storage.TblSnapshotDecode(legacy) != 0 { return 137 }
     if storage.TblCreateIndex(b"idx",t,0,false) != 0 { return 89 }
     // TBS1 header + two four-byte schema entries + first row + slot/table.
-    let pk: usize = 10+4+4+13+3
+    let pk: usize = 10+4+4+16+3
     if wire.WireGetU64LE(data,pk) != 10946 { return 90 }
     wire.WirePutU64LE(data,pk,0)
     wire.WirePutU32LE(data,n-4,wire.WireCrc(data[0..n-4]))
     if storage.TblSnapshotDecode(data[0..n]) != -58030 { return 91 }
     if storage.TblSelectEq(t,0,b"01",rows) != 1 || !storage.TblLastUsedIndex() || rows[0] != 1 { return 92 }
     if storage.TblInsert(t,10946) != -23505 { return 93 }
+    return 0
+}
+
+// These buffers live outside the fiber stack. A full pool holds 256
+// maximum-length TEXT values. Inline values consume no pool space.
+var wide: [32769]u8
+var fullSnapshot: [8400000]u8
+
+func verify_pool() -> i32 {
+    storage.TblReset()
+    let t = storage.TblCreate(b"wide",false)
+    if storage.TblAddCol(t,b"value",storage.COL_TEXT,false) != 0 { return 123 }
+    if storage.TblAddCol(t,b"tail",storage.COL_TEXT,false) != 1 { return 138 }
+    let cap = storage.TBL_VAL_CAP
+    wide[0] = 65
+    wide[cap-1] = 90
+    let chunk = wide[0..cap]
+    for i in 0..255 {
+        if storage.TblInsert(t,i as i64) != i as i32 || storage.TblSetCell(i as i32,0,chunk) != 0 { return 124 }
+    }
+    for i in 255..257 {
+        if storage.TblInsert(t,i as i64) != i as i32 || storage.TblSetCell(i as i32,0,b"x") != 0 { return 125 }
+    }
+    // Only one chunk remains. A two-row update must change neither row.
+    if storage.TblUpdateWhere(t,0,b"x",0,chunk) != -53100 { return 126 }
+    var ids: [2]u32
+    if storage.TblSelectEq(t,0,b"x",ids) != 2 { return 127 }
+    if storage.TblSetCell(255,0,chunk) != 0 || storage.TblSetCell(256,0,wide[0..33]) != -53100 { return 128 }
+    if storage.TblUpdateWhere(t,0,b"x",0,b"y") != 1 { return 129 }
+    if storage.TblSetCell(256,1,b"7") != 0 { return 139 }
+    let n = storage.TblSnapshotEncode(fullSnapshot)
+    if n < 9 || storage.TblSnapshotDecode(fullSnapshot[0..n]) != 0 { return 130 }
+    if storage.TblSelectEq(t,0,b"y",ids) != 1 || ids[0] != 256 { return 131 }
+    if storage.TblGetCell(255,0,wide) != cap || wide[0] != 65 || wide[cap-1] != 90 { return 132 }
+
+    // Grow the last one-byte value past the inline limit, retaining a
+    // valid CRC. Rejection must preserve the current table and index.
+    if storage.TblSetCell(256,0,b"keep") != 0 || storage.TblCreateIndex(b"ix",t,0,false) != 0 { return 133 }
+    if n+32 > fullSnapshot.len { return 134 }
+    wire.WirePutU32LE(fullSnapshot,n-9,33)
+    for i in 0..32 { fullSnapshot[n-5+i] = 48 }
+    fullSnapshot[n+27] = 55
+    wire.WirePutU32LE(fullSnapshot,n+28,wire.WireCrc(fullSnapshot[0..n+28]))
+    if storage.TblSnapshotDecode(fullSnapshot[0..n+32]) != -58030 { return 135 }
+    if storage.IdxLookup(0,b"keep",ids) != 1 || ids[0] != 256 { return 136 }
+
+    // The same 33 bytes in an INT column normalize to a single byte.
+    // Header, table "wide" and column "value" precede the second type.
+    let tailType: usize = 10+7+8
+    if fullSnapshot[tailType] != storage.COL_TEXT { return 140 }
+    fullSnapshot[tailType] = storage.COL_INT
+    wire.WirePutU32LE(fullSnapshot,n+28,wire.WireCrc(fullSnapshot[0..n+28]))
+    if storage.TblSnapshotDecode(fullSnapshot[0..n+32]) != 0 { return 141 }
+    if storage.TblSelectEq(t,1,b"7",ids) != 1 || ids[0] != 256 { return 142 }
+    if storage.TblUpdateWhere(t,1,b"7",1,fullSnapshot[n-5..n+28]) != 1 { return 143 }
     return 0
 }
 
@@ -278,5 +343,7 @@ func main() -> i32 {
     let decimal = verify_decimal()
     if decimal != 0 { return decimal }
     if wire.PgwEq(b"[",b"{") || !wire.PgwEq(b"pInG",b"Ping") { return 122 }
-    return verify_frames()
+    let frames = verify_frames()
+    if frames != 0 { return frames }
+    return verify_pool()
 }
