@@ -67,6 +67,8 @@ struct QirStorage {
     product_id: [1024]u32,
     tag: [1024]u32,
     amount_micros: [1024]i64,
+    dense_amounts: [1024]i64,
+    dense_count: usize,
     hlc: [1024]u64,
     present: [1024]u8,
     join_ops: [5]u32,
@@ -179,6 +181,7 @@ func QirReset() {
     g_qir_hit = false
     g_qir_token = 0
     g_qir_index_epoch = 0
+    g_qir.dense_count = 0
     for k in 0..1024 { g_qir.present[k] = 0; }
     for i in 0..7 { g_qir.rows[i] = 0; }
     for j in 0..28 { g_qir.histogram[j] = 0; }
@@ -227,12 +230,15 @@ func QirSeedDemo() {
 
 // Refresh the covering projection after a write outside the QIR executor.
 func qir_refresh_index() {
+    g_qir.dense_count = 0
     for k in 0..1024 {
         let amount: u64 = storage.MvccGetAsOf(1, k as u64, 0xffffffffffffffffu64)
         g_qir.present[k] = 0
         if storage.MvccLastFound() {
             g_qir.present[k] = 1
             g_qir.amount_micros[k] = amount as i64
+            g_qir.dense_amounts[g_qir.dense_count] = amount as i64
+            g_qir.dense_count += 1
             g_qir.hlc[k] = storage.MvccLastHlc()
         }
     }
@@ -392,6 +398,49 @@ func qir_probe(j: usize, key: u32) -> bool {
 
 // Fetch a vector of visible versions, refine its selection mask per join,
 // then aggregate only surviving lanes.
+// The index holds one dense value per visible order. Skip row materialization
+// only when neither the predicate nor the result needs a key or a region.
+func qir_covering_aggregate(q: &QirQuery) -> bool {
+    if !q.covering || q.table_id != 1 || q.as_of_hlc != 0 || q.join_count != 0 ||
+       q.group_by_region || q.sum_only == q.count_only || q.filter_op > 3 { return false }
+    if q.filter_op != 0 && q.filter_col != 1 { return false }
+    let n = g_qir.dense_count
+    if q.count_only && q.filter_op == 0 {
+        qir_emit(0,n as i64)
+        return true
+    }
+    var accum: Vec<i64,8>
+    var zeros: Vec<i64,8>
+    let cutoff: Vec<i64,8> = simd.splat(q.filter_val)
+    let ones: Vec<i64,8> = simd.splat(1i64)
+    var base: usize = 0
+    while base + 8 <= n {
+        let values: Vec<i64,8> = simd.load(g_qir.dense_amounts[..],base)
+        if q.filter_op == 0 {
+            accum = accum + values
+        } else {
+            var mask: Mask<8>
+            if q.filter_op == 1 { mask = values > cutoff }
+            else if q.filter_op == 2 { mask = values >= cutoff }
+            else { mask = values == cutoff }
+            if q.count_only { accum = accum + simd.select(mask,ones,zeros) }
+            else { accum = accum + simd.select(mask,values,zeros) }
+        }
+        base += 8
+    }
+    var total = simd.reduce_add(accum)
+    while base < n {
+        let value = g_qir.dense_amounts[base]
+        if qir_filter(q,0,value) {
+            if q.count_only { total += 1 }
+            else { total += value }
+        }
+        base += 1
+    }
+    qir_emit(0,total)
+    return true
+}
+
 func qir_batch(q: &QirQuery, base: usize, ts: u64) {
     for lane in 0..32 {
         let k: usize = base + lane
@@ -502,7 +551,10 @@ func QirExec(q: &QirQuery, now_ms: u64) -> i64 {
     }
     if q.covering && t == 1 && g_qir_index_epoch != epoch { qir_refresh_index(); }
     for z in 0..q.join_count { qir_build_inner(z, q.join_tables[z], ts); }
-    for block in 0..32 { qir_batch(q, block * 32, ts); }
+    let aggregated = qir_covering_aggregate(q)
+    if !aggregated {
+        for block in 0..32 { qir_batch(q, block * 32, ts); }
+    }
     if q.group_by_region {
         for region in 1..5 {
             if g_qir.counts[region] > 0 {
@@ -512,12 +564,12 @@ func QirExec(q: &QirQuery, now_ms: u64) -> i64 {
             }
         }
     }
-    if q.sum_only && !q.group_by_region {
+    if !aggregated && q.sum_only && !q.group_by_region {
         let total: i64 = QirOutSum()
         g_qir_count = 0
         qir_emit(0, total)
     }
-    if q.count_only && !q.group_by_region {
+    if !aggregated && q.count_only && !q.group_by_region {
         let count: i64 = g_qir_count as i64
         g_qir_count = 0
         qir_emit(0, count)

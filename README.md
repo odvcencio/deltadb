@@ -114,6 +114,24 @@ kuda build -o ./tables-test tests/pure_tables_tx_test.kd && ./tables-test
 kuda build -o ./client-test client/client.kd tests/client_frames_test.kd && ./client-test
 ```
 
+### Compare covering aggregates with an MVCC scan
+
+In the query engine, `select sum(amount) from orders cover where amount >= 320`
+reads the current amounts from the covering index. A compact column stores
+up to 1,024 visible amounts and uses 8 KiB plus a length. A commit that
+changes the table invalidates the projection. `SUM` and `COUNT` can scan eight
+amounts at a time. Joins, historical reads, grouping and filters on other
+columns still use the general query path.
+
+Build the example with a self-hosted Kuda compiler that supports native
+vectors. It checks the covering path against the multi-version concurrency
+control (MVCC) scan, then prints times and checksums for 10,000 queries at
+each of four table sizes.
+
+```sh
+kuda build -o ./aggregate tests/native_aggregate && ./aggregate
+```
+
 ## Try indexed SQL on a live server
 
 Send each statement as a separate query through a PostgreSQL client. The
