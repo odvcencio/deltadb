@@ -2,6 +2,7 @@ pkg storage
 
 import (
     deltadb.wire
+    std.text
 )
 
 const (
@@ -49,6 +50,8 @@ struct TableStorage {
     row_pk: [8192]i64,
     row_vals: [4194304]u8,
     row_val_len: [65536]u8,
+    // Derived on writes and undo. Snapshots still store only cell bytes.
+    row_number: [65536]i64,
     idx_tbl: [16]u8,
     idx_col: [16]u8,
     // Zero ends a chain, 65535 marks a deletion, other entries are row + 1.
@@ -56,7 +59,8 @@ struct TableStorage {
     last_used_index: bool,
     explain_buf: [256]u8,
     explain_len: usize,
-    restore_records: [8192]usize,
+    // Zero is never a row offset. Snapshots fit in 8 MiB.
+    restore_records: [16384]u32,
 }
 
 var g_tbl: TableStorage
@@ -260,7 +264,9 @@ func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> 
 
 func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
     if iid < 0 || (iid as usize) >= g_tbl.indexes || val.len > TBL_VAL_CAP { return 0 }
-    let start: usize = IdxStart(val)
+    var scratch: [20]u8
+    let key = cellKey(g_tbl.idx_tbl[iid] as i32,g_tbl.idx_col[iid] as i32,val,scratch)
+    let start: usize = IdxStart(key)
     var n: usize = 0
     for j in 0..16384 {
         let p: usize = (iid as usize) * 16384 + ((start + j) & 16383)
@@ -268,7 +274,7 @@ func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
         if entry == 0 || n == out_rows.len { break }
         if entry != 65535 {
             let r: usize = (entry as usize) - 1
-            if TblEqual(tbl_cell(r, g_tbl.idx_col[iid] as usize), val) {
+            if TblEqual(tbl_cell(r, g_tbl.idx_col[iid] as usize), key) {
                 out_rows[n] = r as u32
                 n = n + 1
             }
@@ -373,7 +379,9 @@ func TblUndo() {
             for c in 0..8 {
                 let p = r*8+c
                 g_tbl.row_val_len[p] = undo.lengths[p]
-                tbl_copy(g_tbl.row_vals,p*64,tbl_slice(undo.values,p*64,undo.lengths[p] as usize))
+                let saved = tbl_slice(undo.values,p*64,undo.lengths[p] as usize)
+                tbl_copy(g_tbl.row_vals,p*64,saved)
+                refreshNumber(p,t as i32,c as i32,saved)
             }
             pk_link(r)
             tbl_reindex(r,-1,false)
@@ -433,6 +441,41 @@ func TblInsert(tid: i32, pk: i64) -> i32 {
     return free as i32
 }
 
+// Store and probe integer columns with the same decimal spelling. Old
+// snapshots also enter through TblSetCell, before their indexes are rebuilt.
+// Preserve empty cells and never reinterpret TEXT keys as numbers.
+func cellKey(tid: i32, cid: i32, val: []u8, mut scratch: []mut u8) -> []u8 {
+    if val.len < 2 || TblColPgOid(tid,cid) != 20 { return val }
+    if val[0] != 48 && val[0] != 43 && !(val[0] == 45 && val[1] == 48) { return val }
+    let parsed = text.ParseI64(val)
+    if !parsed.ok { return val }
+    let n = text.FmtI64(parsed.val,scratch)
+    return scratch[0..n]
+}
+
+// Decode each integer once. Restoring a snapshot also uses TblSetCell.
+// Empty cells have no sort key and compare before nonempty cells.
+func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
+    if value.len > 0 && TblColPgOid(tid,cid) == 20 {
+        let number = text.ParseI64(value)
+        g_tbl.row_number[p] = number.val
+    }
+}
+
+func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
+    if a < 0 || b < 0 || a >= 8192 || b >= 8192 || col < 0 || col >= 8 { return 0 }
+    let x = (a*8+col) as usize
+    let y = (b*8+col) as usize
+    if g_tbl.row_val_len[x] == 0 {
+        if g_tbl.row_val_len[y] == 0 { return 0 }
+        return -1
+    }
+    if g_tbl.row_val_len[y] == 0 { return 1 }
+    if g_tbl.row_number[x] < g_tbl.row_number[y] { return -1 }
+    if g_tbl.row_number[x] > g_tbl.row_number[y] { return 1 }
+    return 0
+}
+
 func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
     if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return -TBL_ERR_COL }
@@ -440,7 +483,10 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     let p: usize = (row * 8 + cid) as usize
     rememberRow(row as usize)
     tbl_reindex(row as usize, cid, true)
-    g_tbl.row_val_len[p] = tbl_copy(g_tbl.row_vals, p * 64, val) as u8
+    var scratch: [20]u8
+    let key = cellKey(g_tbl.row_tbl[row] as i32,cid,val,scratch)
+    refreshNumber(p,g_tbl.row_tbl[row] as i32,cid,key)
+    g_tbl.row_val_len[p] = tbl_copy(g_tbl.row_vals, p * 64, key) as u8
     tbl_reindex(row as usize, cid, false)
     return 0
 }
@@ -457,11 +503,13 @@ func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut 
     let i: i32 = TblFindIndex(tid, where_cid)
     g_tbl.last_used_index = i >= 0
     if i >= 0 { return IdxLookup(i, where_val, out_rows) }
-    if !tbl_column(tid, where_cid) { return 0 }
+    if !tbl_column(tid, where_cid) || where_val.len > TBL_VAL_CAP { return 0 }
+    var scratch: [20]u8
+    let key = cellKey(tid,where_cid,where_val,scratch)
     var n: usize = 0
     for r in 0..8192 {
         if n == out_rows.len { break }
-        if tbl_live(r, tid) && TblEqual(tbl_cell(r, where_cid as usize), where_val) {
+        if tbl_live(r, tid) && TblEqual(tbl_cell(r, where_cid as usize), key) {
             out_rows[n] = r as u32
             n = n + 1
         }
@@ -651,6 +699,9 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         if t >= tables || src[off + 1] >= src[schema[t]] { return false }
         off = end
     }
+    if !apply {
+        for i in 0..TBL_IDX_SLOTS { g_tbl.restore_records[i] = 0 }
+    }
     var lower: usize = 0
     for j in 0..rows {
         if off + 11 > src.len { return false }
@@ -659,7 +710,6 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         let key: u64 = wire.WireGetU64LE(src, off + 3)
         if r < lower || r >= 8192 || t >= tables { return false }
         lower = r + 1
-        g_tbl.restore_records[j] = off
         if apply {
             g_tbl.row_used[r] = true
             g_tbl.row_tbl[r] = t as u8
@@ -668,8 +718,16 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             g_tbl.counts[t] = g_tbl.counts[t] + 1
             for c in 0..8 { g_tbl.row_val_len[r * 8 + c] = 0 }
         } else {
-            for k in 0..j {
-                let p: usize = g_tbl.restore_records[k]
+            // Validate in scratch space without touching the live index.
+            // At most j slots are occupied, so j+1 probes always suffice.
+            let start = pk_bucket(t as u8,key as i64)
+            for k in 0..j+1 {
+                let slot = (start+k) & (TBL_IDX_SLOTS-1)
+                let p = g_tbl.restore_records[slot] as usize
+                if p == 0 {
+                    g_tbl.restore_records[slot] = off as u32
+                    break
+                }
                 if src[p + 2] == (t as u8) && wire.WireGetU64LE(src, p + 3) == key { return false }
             }
         }

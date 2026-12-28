@@ -1,6 +1,9 @@
 pkg wire
 
+import std.text
+
 const (
+    RespFrameCap: usize = 16384
     RespPing: u8 = 1
     RespGet: u8 = 2
     RespSet: u8 = 3
@@ -21,6 +24,7 @@ const (
 // Offsets borrow the input. Consumed stops before the next pipelined command.
 struct RespCommand {
     Kind: u8,
+    Invalid: bool,
     Count: usize,
     Consumed: usize,
     Start: [17]usize,
@@ -29,33 +33,64 @@ struct RespCommand {
 }
 
 func respKind(s: []u8) -> u8 {
-    if PgwEq(s, b"ping") { return RespPing; }
-    if PgwEq(s, b"auth") { return RespAuth; }
-    if PgwEq(s, b"quit") { return RespQuit; }
-    if PgwEq(s, b"get") { return RespGet; }
-    if PgwEq(s, b"set") { return RespSet; }
-    if PgwEq(s, b"del") { return RespDel; }
-    if PgwEq(s, b"expire") { return RespExpire; }
-    if PgwEq(s,b"pexpire") { return RespPExpire; }
-    if PgwEq(s,b"ttl") { return RespTTL; }
-    if PgwEq(s,b"pttl") { return RespPTTL; }
-    if PgwEq(s,b"mget") { return RespMGet; }
-    if PgwEq(s, b"incr") { return RespIncr; }
-    if PgwEq(s, b"info") { return RespInfo; }
-    if PgwEq(s, b"save") { return RespSave; }
-    if PgwEq(s, b"checkpoint") { return RespCheckpoint; }
+    if s.len == 0 { return 0; }
+    let first = PgwLower(s[0])
+    if first == 112 {
+        if PgwEq(s, b"ping") { return RespPing; }
+        if PgwEq(s,b"pexpire") { return RespPExpire; }
+        if PgwEq(s,b"pttl") { return RespPTTL; }
+        return 0
+    }
+    if first == 97 {
+        if PgwEq(s, b"auth") { return RespAuth; }
+        return 0
+    }
+    if first == 113 {
+        if PgwEq(s, b"quit") { return RespQuit; }
+        return 0
+    }
+    if first == 103 {
+        if PgwEq(s, b"get") { return RespGet; }
+        return 0
+    }
+    if first == 115 {
+        if PgwEq(s, b"set") { return RespSet; }
+        if PgwEq(s, b"save") { return RespSave; }
+        return 0
+    }
+    if first == 100 {
+        if PgwEq(s, b"del") { return RespDel; }
+        return 0
+    }
+    if first == 101 {
+        if PgwEq(s, b"expire") { return RespExpire; }
+        return 0
+    }
+    if first == 116 {
+        if PgwEq(s,b"ttl") { return RespTTL; }
+        return 0
+    }
+    if first == 109 {
+        if PgwEq(s,b"mget") { return RespMGet; }
+        return 0
+    }
+    if first == 105 {
+        if PgwEq(s, b"incr") { return RespIncr; }
+        if PgwEq(s, b"info") { return RespInfo; }
+        return 0
+    }
+    if first == 99 {
+        if PgwEq(s, b"checkpoint") { return RespCheckpoint; }
+        return 0
+    }
     return 0
 }
 
-func respMillis(s: []u8) -> u64 {
-    var n: u64 = 0
-    for i in 0..s.len {
-        if s[i] < 48 || s[i] > 57 { return 0; }
-        let d: u64 = (s[i] - 48) as u64
-        if n > (0xffffffffffffffffu64 - d) / 10 { return 0; }
-        n = n * 10 + d
-    }
-    return n
+// A split frame needs more bytes. Invalid framing cannot be resynchronized
+// safely because a bulk payload may itself contain command delimiters.
+func respInvalid(mut cmd: &mut RespCommand) -> usize {
+    cmd.Invalid = true
+    return 0
 }
 
 func respArray(s: []u8, mut cmd: &mut RespCommand) -> usize {
@@ -63,26 +98,41 @@ func respArray(s: []u8, mut cmd: &mut RespCommand) -> usize {
     var count: usize = 0
     var arg: usize = 0
     while arg <= count {
-        if p >= s.len || (arg != 0 && s[p] != 36) { return 0; }
+        if p == s.len { return 0; }
+        if arg != 0 && s[p] != 36 { return respInvalid(cmd); }
         p = p + 1
-        let start: usize = p
+        if p == s.len { return 0; }
+        // Both field limits admit every single digit. Longer numbers
+        // still use the overflow-checked scanner.
         var n: usize = 0
-        while p < s.len && s[p] >= 48 && s[p] <= 57 {
-            if n > 100000000 { return 0; }
-            n = n * 10 + ((s[p] - 48) as usize)
-            p = p + 1
+        if p+1 < s.len && s[p+1] == 13 && s[p] >= 48 && s[p] <= 57 {
+            n = (s[p]-48) as usize
+            p = p+1
+        } else {
+            var limit = RespFrameCap as u64
+            if arg == 0 { limit = 17; }
+            let field = text.ScanU64(s[p..s.len],limit)
+            if !field.ok { return respInvalid(cmd); }
+            n = field.val as usize
+            p = p + field.consumed
         }
-        if p == start || s.len - p < 2 || s[p] != 13 || s[p+1] != 10 { return 0; }
+        if p == s.len { return 0; }
+        if s[p] != 13 { return respInvalid(cmd); }
+        if p+1 == s.len { return 0; }
+        if s[p+1] != 10 { return respInvalid(cmd); }
         p = p + 2
         if arg == 0 {
-            if n == 0 || n > 17 { return 0; }
+            if n == 0 { return respInvalid(cmd); }
             count = n
         } else {
-            if n > s.len - p || s.len - p - n < 2 { return 0; }
+            if p > RespFrameCap-2 || n > RespFrameCap-p-2 { return respInvalid(cmd); }
+            if n >= s.len-p { return 0; }
             cmd.Start[arg-1] = p
             p = p + n
             cmd.End[arg-1] = p
-            if s[p] != 13 || s[p+1] != 10 { return 0; }
+            if s[p] != 13 { return respInvalid(cmd); }
+            if p+1 == s.len { return 0; }
+            if s[p+1] != 10 { return respInvalid(cmd); }
             p = p + 2
         }
         arg = arg + 1
@@ -91,35 +141,49 @@ func respArray(s: []u8, mut cmd: &mut RespCommand) -> usize {
     return count
 }
 
-func respInline(s: []u8, mut cmd: &mut RespCommand) -> usize {
+func respInline(s: []u8, mut cmd: &mut RespCommand, stream: bool) -> usize {
     var p: usize = 0
     var count: usize = 0
     while p < s.len {
         if s[p] == 13 {
-            if p + 1 >= s.len || s[p+1] != 10 { return 0; }
+            if p + 1 == s.len { return 0; }
+            if s[p+1] != 10 { return respInvalid(cmd); }
             p = p + 2
             break
         }
         if s[p] == 10 { p = p + 1; break; }
         if s[p] == 32 || s[p] == 9 { p = p + 1; continue; }
-        if count == 17 || s[p] < 32 { return 0; }
+        if count == 17 || s[p] < 32 { return respInvalid(cmd); }
         cmd.Start[count] = p
         while p < s.len && s[p] > 32 { p = p + 1; }
         cmd.End[count] = p
         count = count + 1
     }
+    if stream && s[p-1] != 10 { return 0; }
     cmd.Consumed = p
     return count
 }
 
+// A standalone inline command may omit its terminator. A TCP fragment
+// cannot be dispatched until we have seen the end of its line.
+func RespParseStream(s: []u8, mut cmd: &mut RespCommand) -> u8 {
+    return parseCommand(s,cmd,true)
+}
+
 func RespParse(s: []u8, mut cmd: &mut RespCommand) -> u8 {
+    return parseCommand(s,cmd,false)
+}
+
+func parseCommand(s: []u8, mut cmd: &mut RespCommand, stream: bool) -> u8 {
+    cmd.Invalid = false
+    cmd.Count = 0
     cmd.Kind = 0
     cmd.Millis = 0
     cmd.Consumed = 0
     if s.len == 0 { return 0; }
     var n: usize = 0
     if s[0] == 42 { n = respArray(s, cmd); }
-    else { n = respInline(s, cmd); }
+    else { n = respInline(s, cmd,stream); }
     if n == 0 { return 0; }
     let k: u8 = respKind(s[cmd.Start[0]..cmd.End[0]])
     cmd.Count = n
@@ -134,8 +198,9 @@ func RespParse(s: []u8, mut cmd: &mut RespCommand) -> u8 {
             ms = PgwEq(unit,b"px")
             if !ms && !PgwEq(unit,b"ex") { return 0; }
         } else if n != 3 { return 0; }
-        let amount = respMillis(s[cmd.Start[n-1]..cmd.End[n-1]])
-        if amount == 0 { return 0; }
+        let parsed = text.ParseU64(s[cmd.Start[n-1]..cmd.End[n-1]])
+        if !parsed.ok || parsed.val == 0 { return 0; }
+        let amount = parsed.val
         cmd.Millis = amount
         if !ms {
             if amount > 0x7fffffffffffffffu64/1000 { return 0; }
@@ -167,9 +232,15 @@ func respLine(mut dst: []mut u8, prefix: []u8, body: []u8) -> usize {
     return n + 2
 }
 
-func RespOK(mut dst: []mut u8) -> usize { return respLine(dst, b"+OK", b""); }
-func RespPong(mut dst: []mut u8) -> usize { return respLine(dst, b"+PONG", b""); }
-func RespNull(mut dst: []mut u8) -> usize { return respLine(dst, b"$-1", b""); }
+func fixedLine(mut dst: []mut u8, msg: []u8) -> usize {
+    if dst.len < msg.len { return 0; }
+    for i in 0..msg.len { dst[i] = msg[i]; }
+    return msg.len
+}
+
+func RespOK(mut dst: []mut u8) -> usize { return fixedLine(dst,b"+OK\r\n"); }
+func RespPong(mut dst: []mut u8) -> usize { return fixedLine(dst,b"+PONG\r\n"); }
+func RespNull(mut dst: []mut u8) -> usize { return fixedLine(dst,b"$-1\r\n"); }
 
 func respErrorLine(mut dst: []mut u8, prefix: []u8, msg: []u8) -> usize {
     for i in 0..msg.len {
@@ -181,29 +252,26 @@ func respErrorLine(mut dst: []mut u8, prefix: []u8, msg: []u8) -> usize {
 func RespError(mut dst: []mut u8, msg: []u8) -> usize { return respErrorLine(dst, b"-ERR ", msg); }
 func RespReadonly(mut dst: []mut u8, msg: []u8) -> usize { return respErrorLine(dst, b"-READONLY ", msg); }
 
-func respNumber(mut dst: []mut u8, prefix: u8, value: u64, negative: bool) -> usize {
-    var digits: [22]u8
-    var p: usize = 22
-    var n: u64 = value
-    while true {
-        p = p - 1
-        digits[p] = (48 + n % 10) as u8
-        n = n / 10
-        if n == 0 { break; }
-    }
-    if negative { p = p - 1; digits[p] = 45; }
-    p = p - 1
-    digits[p] = prefix
-    return respLine(dst, digits[p..22], b"")
-}
-
 func RespInteger(mut dst: []mut u8, n: i64) -> usize {
-    if n < 0 { return respNumber(dst, 58, ((0 - (n + 1)) as u64) + 1, true); }
-    return respNumber(dst, 58, n as u64, false)
+    if dst.len < 4 { return 0; }
+    let size = text.FmtI64(n,dst[1..dst.len-2])
+    if size == 0 { return 0; }
+    dst[0] = 58
+    dst[1+size] = 13
+    dst[2+size] = 10
+    return size+3
 }
 
 func RespBulk(mut dst: []mut u8, data: []u8) -> usize {
-    let p: usize = respNumber(dst, 36, data.len as u64, false)
-    if p == 0 || dst.len - p < data.len + 2 { return 0; }
-    return p + respLine(dst[p..dst.len], b"", data)
+    if dst.len < 6 || data.len > dst.len-6 { return 0; }
+    let size = text.FmtU64(data.len as u64,dst[1..dst.len-data.len-4])
+    if size == 0 { return 0; }
+    dst[0] = 36
+    dst[1+size] = 13
+    dst[2+size] = 10
+    let p = size+3
+    for i in 0..data.len { dst[p+i] = data[i]; }
+    dst[p+data.len] = 13
+    dst[p+data.len+1] = 10
+    return p+data.len+2
 }

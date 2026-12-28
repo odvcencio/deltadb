@@ -16,6 +16,7 @@ struct DiskWal {
     dirLen: usize,
     base: u64,
     baseTerm: u64,
+    covered: u64,
     wal_corrupt_skipped: u64,
     indices: [8192]u64,
     offsets: [8192]u64,
@@ -178,6 +179,7 @@ func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap
     syncFile(writer)?
     fs.sync_dir(dir)?
     disk.bytes = 0
+    disk.covered = 0
     disk.baseTerm = term
     disk.base = snap_lsn
     disk.end = snap_lsn
@@ -201,17 +203,19 @@ func remember(seq: u64, off: u64, term: u64) {
 func locate(seq: u64) -> !u64 uses /fs:rw {
     if disk.blocked || seq <= disk.base || seq > disk.end { fail 22; }
     if disk.indices[seq & 8191] == seq { return disk.offsets[seq & 8191]; }
-    var p: u64 = 0
+    var p = disk.covered
+    var last = disk.base
     while p < disk.bytes {
-        let n = readFrame(p, disk.frame)?
-        if n == 0 { p = p+1; continue; }
+        let start = findFrame(p, last)?
+        if start == disk.bytes { break; }
         let found = wire.WireGetU64LE(disk.frame,16)
         if found == seq {
-            remember(seq,p,wire.WireGetU64LE(disk.frame,32))
-            return p
+            remember(seq,start,wire.WireGetU64LE(disk.frame,32))
+            return start
         }
         if found > seq { break; }
-        p = p+(n as u64)
+        last = found
+        p = start+(wire.WireGetU32LE(disk.frame,8) as u64)
     }
     fail 5
 }
@@ -265,19 +269,30 @@ func WalAppendDurable(kind: u8, tx_id: u64, payload: []u8) -> !u64 uses /fs:rw {
     return seq
 }
 
-// A short file or failed checksum returns zero. I/O errors propagate
-// separately so a transient read failure never causes truncation.
-func readFrame(offset: u64, mut f: []mut u8) -> !usize uses /fs:rw {
-    if disk.bytes - offset < 80 { return 0; }
-    readAll(reader, offset, f[0..80])?
-    if wire.WireGetU16LE(f, 0) != WalMagic || f[2] != 1 || wire.WireGetU16LE(f, 6) != 80 { return 0; }
-    if wire.WireGetU32LE(f, 76) != wire.WireCrc(f[0..76]) { return 0; }
-    let size = wire.WireGetU32LE(f, 8) as usize
-    if size < 80 || (size as u64) > disk.bytes - offset || wire.WireGetU32LE(f, 12) != (size - 80) as u32 { return 0; }
-    if size > f.len { return 0; }
+// Validate the entire header before using its length. A short file or
+// failed checksum returns zero. Propagate I/O errors separately so a
+// transient read failure never causes truncation.
+func frameSize(h: []u8, remaining: u64) -> usize {
+    if wire.WireGetU16LE(h, 0) != WalMagic || h[2] != 1 || wire.WireGetU16LE(h, 6) != 80 { return 0; }
+    if wire.WireGetU32LE(h, 76) != wire.WireCrc(h[0..76]) { return 0; }
+    let size = wire.WireGetU32LE(h, 8) as usize
+    if size < 80 || size > disk.frame.len || (size as u64) > remaining { return 0; }
+    if wire.WireGetU32LE(h, 12) != (size - 80) as u32 { return 0; }
+    return size
+}
+
+func readPayload(offset: u64, mut f: []mut u8, size: usize) -> !usize uses /fs:rw {
+    if size == 0 || size > f.len { return 0; }
     readAll(reader, offset + 80, f[80..size])?
     if wire.WireGetU32LE(f, 72) != wire.WireCrc(f[80..size]) { return 0; }
     return size
+}
+
+func readFrame(offset: u64, mut f: []mut u8) -> !usize uses /fs:rw {
+    if offset > disk.bytes || disk.bytes - offset < 80 { return 0; }
+    readAll(reader, offset, f[0..80])?
+    let size = frameSize(f[0..80], disk.bytes-offset)
+    return readPayload(offset, f, size)?
 }
 
 func trimTail(offset: u64, last: u64) -> !void uses /fs:rw {
@@ -306,10 +321,13 @@ func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut 
         replayLSN = disk.base
     }
     if offset != replayOffset { fail 22; }
-    if offset == disk.bytes { return 0; }
-    let start = findFrame(offset,replayLSN)?
+    var from = offset
+    if from == 0 { from = disk.covered; }
+    if from > disk.bytes { fail 5; }
+    if from == disk.bytes { return 0; }
+    let start = findFrame(from,replayLSN)?
     if start == disk.bytes {
-        trimTail(offset,replayLSN)?
+        trimTail(from,replayLSN)?
         return 0
     }
     let size = wire.WireGetU32LE(disk.frame,8) as usize
@@ -328,24 +346,67 @@ func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut 
     return replayOffset as i64
 }
 
-// Validate both checksums before trusting a candidate's length. Count a
-// damaged region once at open, even when replay traverses it again.
-func findFrame(offset: u64, last: u64) -> !u64 uses /fs:rw {
-    var p = offset
-    while disk.bytes-p >= 80 {
-        let n = readFrame(p,disk.frame)?
-        if n != 0 {
-            let seq = wire.WireGetU64LE(disk.frame,16)
-            if seq > last && wire.WireGetU64LE(disk.frame,24) == seq-1 { return p; }
+// A published checkpoint may still have its complete, pre-truncation WAL
+// after a crash. Only skip a contiguous verified prefix ending at its exact
+// (index, term). A partial or conflicting prefix still takes the damage path.
+func coveredPrefix() -> !u64 uses /fs:rw {
+    if disk.base == 0 { return 0; }
+    var p: u64 = 0
+    var last: u64 = 0
+    while p < disk.bytes {
+        let n = readFrame(p, disk.frame)?
+        if n == 0 { return 0; }
+        let seq = wire.WireGetU64LE(disk.frame, 16)
+        if seq == 0 || seq > disk.base || (p != 0 && seq != last+1) { return 0; }
+        if wire.WireGetU64LE(disk.frame, 24) != seq-1 { return 0; }
+        p = p + (n as u64)
+        if seq == disk.base {
+            if wire.WireGetU64LE(disk.frame, 32) != disk.baseTerm { return 0; }
+            return p
         }
-        p = p+1
+        last = seq
+    }
+    return 0
+}
+
+func follows(last: u64) -> bool {
+    let seq = wire.WireGetU64LE(disk.frame, 16)
+    return seq > last && wire.WireGetU64LE(disk.frame, 24) == seq-1
+}
+
+// Normal replay reads the expected frame directly. After a miss, scan the
+// existing I/O buffer for complete headers. Keep 79 bytes of overlap so the
+// next read includes every possible header split across the boundary.
+func findFrame(offset: u64, last: u64) -> !u64 uses /fs:rw {
+    if offset >= disk.bytes || disk.bytes-offset < 80 { return disk.bytes; }
+    let n = readFrame(offset, disk.frame)?
+    if n != 0 && follows(last) { return offset; }
+    var pos = offset+1
+    while disk.bytes-pos >= 80 {
+        var count = disk.bytes-pos
+        if count > disk.ioBuf.len as u64 { count = disk.ioBuf.len as u64; }
+        readAll(reader, pos, disk.ioBuf[0..count as usize])?
+        let starts = (count as usize)-79
+        for i in 0..starts {
+            if disk.ioBuf[i] != 0x57 || disk.ioBuf[i+1] != 0x43 || disk.ioBuf[i+2] != 1 { continue; }
+            let candidate = pos+(i as u64)
+            let header = disk.ioBuf[i..i+80]
+            let size = frameSize(header, disk.bytes-candidate)
+            if size == 0 { continue; }
+            for j in 0..80 { disk.frame[j] = header[j]; }
+            if !follows(last) { continue; }
+            let valid = readPayload(candidate, disk.frame, size)?
+            if valid != 0 { return candidate; }
+        }
+        pos = pos+(starts as u64)
     }
     return disk.bytes
 }
 
 func scanWal(cluster: bool) -> !void uses /fs:rw {
     disk.bytes = fs.fsize(reader)?
-    var p: u64 = 0
+    disk.covered = coveredPrefix()?
+    var p = disk.covered
     var last = disk.base
     while p < disk.bytes {
         let start = findFrame(p,last)?
