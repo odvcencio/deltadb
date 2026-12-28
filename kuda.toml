@@ -1,10 +1,11 @@
 [package]
 name = "deltadb"
-version = "0.3.0"
+module = "github.com/odvcencio/deltadb"
+version = "0.5.0"
 edition = "2026"
 
 [targets]
 enabled = ["native", "wasm32"]
 
 [capabilities]
-allow = ["/env:ro", "/net/tcp:rw", "/fs:rw", "/clock:ro", "/io/stdout:wo", "/io/stderr:wo", "/db/main:rw"]
+allow = ["/env:ro", "/net:rw", "/net/tcp:rw", "/fs:rw", "/clock:ro", "/io/stdout:wo", "/io/stderr:wo", "/db/main:rw"]
