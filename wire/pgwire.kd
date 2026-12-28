@@ -137,23 +137,28 @@ func PgwCatalogHasIndex(table_oid: u32) -> bool {
     return PgwCatalogAttrCount(table_oid) > 0
 }
 
+// Why an extended message cannot be read. Binary means a format code other
+// than text.
+enum FrameErr { Short, Unterminated, TooMany, Binary, }
+
 // Extended messages use big-endian counts and NUL-terminated names.
-func PgwCount(s: []u8, p: usize) -> !usize {
-    if p+2 > s.len { fail 8; }
+func PgwCount(s: []u8, p: usize) -> usize ! FrameErr {
+    if p+2 > s.len { fail FrameErr.Short; }
     return (s[p] as usize)*256+(s[p+1] as usize)
 }
 
-func PgwEnd(s: []u8, start: usize) -> !usize {
+func PgwEnd(s: []u8, start: usize) -> usize ! FrameErr {
     for i in start..s.len { if s[i] == 0 { return i; } }
-    fail 8
+    fail FrameErr.Unterminated
 }
 
-func PgwTextFormats(s: []u8, p: usize, max: usize) -> !usize {
+func PgwTextFormats(s: []u8, p: usize, max: usize) -> usize ! FrameErr {
     let n = PgwCount(s,p)?
-    if n > max || p+2+n*2 > s.len { fail 8; }
+    if n > max { fail FrameErr.TooMany; }
+    if p+2+n*2 > s.len { fail FrameErr.Short; }
     for i in 0..n {
         let fmt = PgwCount(s,p+2+i*2)?
-        if fmt != 0 { fail 8; }
+        if fmt != 0 { fail FrameErr.Binary; }
     }
     return p+2+n*2
 }

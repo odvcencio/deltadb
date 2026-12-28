@@ -308,23 +308,27 @@ func RaftNetPayloadLen() -> u32 { return lastRPC.length; }
 func RaftNetListen(addr: str) -> !i32 uses /net/tcp:rw { return net.listen(addr)?; }
 func RaftNetDial(addr: str) -> !i32 uses /net/tcp:rw { return net.dial(addr)?; }
 
-func sendAll(fd: i32, data: []u8) -> !void uses /net/tcp:rw {
+// Why a frame did not arrive or cannot be trusted. Close the stream after any
+// of these. A number is an error of the socket.
+enum RpcErr { Closed, Timeout, BadHeader, TooLarge, WrongLength, BadTag, BadChecksum, }
+
+func sendAll(fd: i32, data: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw {
     var p: usize = 0
     while p < data.len {
         let n = net.write(fd, data[p..data.len])?
-        if n == 0 { fail 5; }
+        if n == 0 { fail RpcErr.Closed; }
         p = p + n
     }
 }
 
-func recvAll(fd: i32, deadline: u64, mut dst: []mut u8) -> !void uses /net/tcp:rw, /clock:ro {
+func recvAll(fd: i32, deadline: u64, mut dst: []mut u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < dst.len {
         let now = clock.mono_ns() as u64
-        if now >= deadline { fail 110; }
+        if now >= deadline { fail RpcErr.Timeout; }
         let ms = ((deadline - now + 999999) / 1000000) as u32
         let n = net.read_timeout(fd, dst[p..dst.len], ms)?
-        if n == 0 { fail 5; }
+        if n == 0 { fail RpcErr.Closed; }
         p = p + n
     }
 }
@@ -349,15 +353,11 @@ func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u6
     return true
 }
 
-func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> !void uses /net/tcp:rw {
+func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw {
     var h: [56]u8
-    if !RaftEncodeHeader(h, kind, term, from, index, log_term, commit, payload) { fail 22; }
-    let rh = sendAll(fd, h)
-    if rh.err != 0 { fail rh.err; }
-    if payload.len > 0 {
-        let rp = sendAll(fd, payload)
-        if rp.err != 0 { fail rp.err; }
-    }
+    if !RaftEncodeHeader(h, kind, term, from, index, log_term, commit, payload) { fail RpcErr.BadHeader; }
+    sendAll(fd, h)?
+    if payload.len > 0 { sendAll(fd, payload)?; }
     if authenticated {
         var mac: Sha256Digest
         frameMAC(h,payload,&mut mac)
@@ -367,7 +367,7 @@ func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_t
 
 // Close the stream after a framing error. Only successful receives publish
 // metadata. Consume the getters before yielding to another receiver.
-func RaftNetRecvFrame(fd: i32, timeout_ms: u32, mut out_payload: []mut u8) -> !i32 uses /net/tcp:rw, /clock:ro {
+func RaftNetRecvFrame(fd: i32, timeout_ms: u32, mut out_payload: []mut u8) -> i32 ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     var h: [56]u8
     let n = RaftReceive(fd,timeout_ms,h,out_payload)?
     return RaftDecodeFrame(h,out_payload[0..n as usize])?
@@ -375,43 +375,43 @@ func RaftNetRecvFrame(fd: i32, timeout_ms: u32, mut out_payload: []mut u8) -> !i
 
 // The daemon has concurrent inbound and outbound sockets. Keep each
 // verified header in caller-owned memory across yields.
-func RaftReceive(fd: i32, timeout_ms: u32, mut h: []mut u8, mut out_payload: []mut u8) -> !i32 uses /net/tcp:rw, /clock:ro {
-    if h.len != 56 { fail 22; }
+func RaftReceive(fd: i32, timeout_ms: u32, mut h: []mut u8, mut out_payload: []mut u8) -> i32 ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
+    if h.len != 56 { fail RpcErr.BadHeader; }
     let deadline = (clock.mono_ns() as u64) + (timeout_ms as u64) * 1000000
     recvAll(fd, deadline, h)?
     let size = frameSize(h)?
-    if size > out_payload.len { fail 22; }
+    if size > out_payload.len { fail RpcErr.TooLarge; }
     recvAll(fd, deadline, out_payload[0..size])?
     if authenticated {
         var tag: [32]u8
         recvAll(fd,deadline,tag)?
         var mac: Sha256Digest
         frameMAC(h,out_payload[0..size],&mut mac)
-        if !constTimeEq(mac.bytes,tag) { fail 13; }
+        if !constTimeEq(mac.bytes,tag) { fail RpcErr.BadTag; }
     }
     return verifyFrame(h,out_payload[0..size])?
 }
 
-func frameSize(h: []u8) -> !usize {
-    if h.len != 56 { fail 22; }
-    if wire.WireGetU32LE(h, 0) != 0x54464152 || h[4] != frameVersion() || h[5] < 1 || h[5] > 5 || wire.WireGetU16LE(h, 6) != 24 { fail 22; }
+func frameSize(h: []u8) -> usize ! RpcErr {
+    if h.len != 56 { fail RpcErr.BadHeader; }
+    if wire.WireGetU32LE(h, 0) != 0x54464152 || h[4] != frameVersion() || h[5] < 1 || h[5] > 5 || wire.WireGetU16LE(h, 6) != 24 { fail RpcErr.BadHeader; }
     let size = wire.WireGetU32LE(h, 8) as usize
-    if size > 0x7fffffff { fail 22; }
+    if size > 0x7fffffff { fail RpcErr.TooLarge; }
     return size
 }
 
-func verifyFrame(mut h: []mut u8, payload: []u8) -> !i32 {
+func verifyFrame(mut h: []mut u8, payload: []u8) -> i32 ! RpcErr {
     let size = frameSize(h)?
-    if payload.len != size { fail 22; }
+    if payload.len != size { fail RpcErr.WrongLength; }
     let expected = wire.WireGetU32LE(h, 12)
     wire.WirePutU32LE(h, 12, 0)
     let crc = wire.WireCrcExtend(wire.WireCrc(h), payload)
     wire.WirePutU32LE(h, 12, expected)
-    if crc != expected { fail 74; }
+    if crc != expected { fail RpcErr.BadChecksum; }
     return size as i32
 }
 
-func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> !i32 {
+func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> i32 ! RpcErr {
     let size = verifyFrame(h,payload)?
     lastRPC.kind = h[5]
     lastRPC.term = wire.WireGetU64LE(h, 16)

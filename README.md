@@ -25,6 +25,17 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
+### Errors
+
+Each package names its errors with an enum: `wire.FrameErr`, `raft.RpcErr`,
+`storage.WalErr`, `client.ClientErr`, and the types at the top of
+`cmd/deltadbd/main.kd` and `extended.kd`. A function that also calls the
+operating system has `Errno` in its error set. The code of a named error changes
+from build to build, so the server never stores or sends it. `queryError` and
+`pgMessage` choose the SQLSTATE of a reply; `respRefused` and `respUnconfirmed`
+choose the RESP error text. The table and transaction engines still return
+negative codes.
+
 ## Recovery after a crash
 
 On startup, DeltaDB checks each write-ahead log (WAL) header and payload with CRC-32C. If a crash leaves the old WAL after a checkpoint was published, DeltaDB skips a contiguous, verified prefix only when it ends at the checkpoint's index and term. The server can then replay later writes without repeating an increment already in the snapshot.
@@ -34,7 +45,8 @@ In standalone mode, the server scans past damaged records in overlapping 4 KiB b
 ## Build & Run
 
 Use the [standalone Linux/amd64 Kuda compiler](https://github.com/odvcencio/kuda/tree/main/kudac/standalone)
-with native sockets, fibers, durable files and optional numeric parse results.
+with native sockets, fibers, durable files, optional numeric parse results
+and typed error results.
 Put its `bin` directory first on your path. The compiler embeds its library
 and creates a new executable at the requested path. Choose a new output
 name for each build. The standalone compiler is a preview. Keep the full

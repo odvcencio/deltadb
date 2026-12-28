@@ -56,9 +56,27 @@ const PG_READY: u8 = 90u8
 
 const PG_PASS: u8 = 112u8
 
+// Why an operation gave no result. A number in the same set is an error of the
+// socket. Match the variants: the code in .err changes from build to build.
+enum ClientErr {
+    Disabled, // the address of the config is empty
+    BadAddress,
+    BadArgument, // a key, a value, a name or an expiry is out of range
+    Timeout, // the operation took longer than 3 seconds
+    Closed, // the server closed the connection
+    Incomplete, // RespParse needs more bytes
+    Malformed, // the reply does not follow the protocol
+    ShortOutput, // the caller's buffer is too small for the reply
+    Nil, // the key does not exist
+    NoAuth, // the server wants a password first
+    WrongPassword,
+    Refused, // any other error reply of the server
+    Duplicate, // SQLSTATE 23505
+    BadSQL, // SQLSTATE 42601
+}
+
 // One endpoint per config. Use the RESP listener for counters and KV, PG for SQL.
-// Each public operation owns its socket. Errors include 107 (disabled), 71 (wire
-// error), 28 (short output), 2 (nil bulk), 401 (NOAUTH) and 13 (bad password).
+// Each public operation owns its socket.
 struct Config {
     addr: []u8,
     user: []u8,
@@ -105,44 +123,44 @@ func Port(addr: []u8) -> usize {
     return PortOpt(addr) ?? 0
 }
 
-func connect(addr: []u8) -> !Conn uses /net:rw, /clock:ro {
+func connect(addr: []u8) -> Conn ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     guard addr.len != 0 else {
-        fail 107
+        fail ClientErr.Disabled
     }
     guard Port(addr) != 0 else {
-        fail 22
+        fail ClientErr.BadAddress
     }
     let fd = net.dial_timeout(addr.as_str(), 1000)?
     return Conn.{ fd: fd, deadline: (clock.mono_ns() as i64) + 3000000000i64 }
 }
 
-func remaining(c: &Conn) -> !i32 uses /clock:ro {
+func remaining(c: &Conn) -> i32 ! (ClientErr | Errno) uses /clock:ro {
     let ns = c.deadline - (clock.mono_ns() as i64)
     guard ns > 0 else {
-        fail 110
+        fail ClientErr.Timeout
     }
     return (ns / 1000000i64 + 1) as i32
 }
 
-func send(c: &Conn, data: []u8) -> !void uses /net:rw, /clock:ro {
+func send(c: &Conn, data: []u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var pos: usize = 0
     while pos < data.len {
         let ms = remaining(c)?
         let n = net.write_timeout(c.fd, data[pos..data.len], ms)?
         guard n != 0 else {
-            fail 5
+            fail ClientErr.Closed
         }
         pos = pos + n
     }
 }
 
-func receive(c: &Conn, mut out: []mut u8) -> !void uses /net:rw, /clock:ro {
+func receive(c: &Conn, mut out: []mut u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var pos: usize = 0
     while pos < out.len {
         let ms = remaining(c)?
         let n = net.read_timeout(c.fd, out[pos..out.len], ms)?
         guard n != 0 else {
-            fail 5
+            fail ClientErr.Closed
         }
         pos = pos + n
     }
@@ -202,14 +220,14 @@ struct Reply {
     size: usize,
 }
 
-// Parse one exact frame. A short frame returns 11 so the transport can retry.
-func RespParse(frame: []u8, mut out: []mut u8) -> !Reply {
+// Parse one exact frame. A short frame is Incomplete so the transport can retry.
+func RespParse(frame: []u8, mut out: []mut u8) -> Reply ! ClientErr {
     let end = text.IndexOfSub(frame, b"\r\n")
     guard end >= 0 else {
-        fail 11
+        fail ClientErr.Incomplete
     }
     guard end >= 1 else {
-        fail 71
+        fail ClientErr.Malformed
     }
     let line = frame[1..end as usize]
     let kind = frame[0]
@@ -219,66 +237,66 @@ func RespParse(frame: []u8, mut out: []mut u8) -> !Reply {
     if kind == BYTE_DOLLAR && !text.Equal(line, b"-1") {
         let sizeOpt = text.ParseU64(line)
         guard sizeOpt.is_some() else {
-            fail 71
+            fail ClientErr.Malformed
         }
         let size = sizeOpt.val
         guard size.consumed == line.len && line.len != 0 else {
-            fail 71
+            fail ClientErr.Malformed
         }
         guard size.val <= (out.len as u64) else {
-            fail 28
+            fail ClientErr.ShortOutput
         }
         r.size = size.val as usize
         guard frame.len - start >= r.size + 2 else {
-            fail 11
+            fail ClientErr.Incomplete
         }
         guard frame.len - start == r.size + 2 && frame[start + r.size] == BYTE_CR && frame[start + r.size + 1] == BYTE_LF else {
-            fail 71
+            fail ClientErr.Malformed
         }
         text.Put(out, 0, frame[start..start + r.size])
         return r
     }
     guard frame.len == start else {
-        fail 71
+        fail ClientErr.Malformed
     }
     guard !(kind == BYTE_DOLLAR || (kind == BYTE_UNDER && line.len == 0)) else {
-        fail 2
+        fail ClientErr.Nil
     }
     if kind == BYTE_MINUS {
         if line.len >= 6 && text.Equal(line[0..6], b"NOAUTH") {
-            fail 401
+            fail ClientErr.NoAuth
         }
         if line.len >= 9 && text.Equal(line[0..9], b"WRONGPASS") {
-            fail 13
+            fail ClientErr.WrongPassword
         }
-        fail 5
+        fail ClientErr.Refused
     }
     if kind == BYTE_COLON {
         let vOpt = text.ParseI64(line)
         guard vOpt.is_some() else {
-            fail 71
+            fail ClientErr.Malformed
         }
         let v = vOpt.val
         guard v.consumed == line.len && line.len != 0 else {
-            fail 71
+            fail ClientErr.Malformed
         }
         r.number = v.val
     } else if kind == BYTE_PLUS {
         r.size = text.Put(out, 0, line)
         guard r.size <= out.len else {
-            fail 28
+            fail ClientErr.ShortOutput
         }
     } else {
-        fail 71
+        fail ClientErr.Malformed
     }
     return r
 }
 
-func exchange(c: &Conn, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []mut u8) -> !Reply uses /net:rw, /clock:ro {
+func exchange(c: &Conn, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []mut u8) -> Reply ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var buf: [1024]u8
     let size = RespFrame(buf[..], cmd, key, value, ttl)
     guard size <= buf.len else {
-        fail 28
+        fail ClientErr.BadArgument
     }
     send(c, buf[0..size])?
     var n: usize = 0
@@ -286,31 +304,29 @@ func exchange(c: &Conn, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []
         let ms = remaining(c)?
         let got = net.read_timeout(c.fd, buf[n..buf.len], ms)?
         guard got != 0 else {
-            fail 5
+            fail ClientErr.Closed
         }
         n = n + got
         let r = RespParse(buf[0..n], out)
-        if r.err == 0 {
-            return r.val
-        }
-        guard r.err == 11 else {
-            fail r.err
+        match r {
+            ClientErr.Incomplete => {},
+            _ => { return r },
         }
     }
-    fail 28
+    fail ClientErr.ShortOutput
 }
 
-func login(c: &Conn, password: []u8) -> !void uses /net:rw, /clock:ro {
+func login(c: &Conn, password: []u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var buf: [8]u8
     let r = exchange(c, b"AUTH", password, b"", 0, buf[..])?
     guard r.kind == BYTE_PLUS && text.Equal(buf[0..r.size], b"OK") else {
-        fail 71
+        fail ClientErr.Malformed
     }
 }
 
-func command(cfg: &Config, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []mut u8) -> !Reply uses /net:rw, /clock:ro {
+func command(cfg: &Config, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out: []mut u8) -> Reply ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     guard key.len <= 64 && value.len <= 256 else {
-        fail 22
+        fail ClientErr.BadArgument
     }
     let c = connect(cfg.addr)?
     defer net.close(c.fd)
@@ -320,121 +336,121 @@ func command(cfg: &Config, cmd: []u8, key: []u8, value: []u8, ttl: u64, mut out:
     return exchange(&c, cmd, key, value, ttl, out)?
 }
 
-func setValue(cfg: &Config, key: []u8, value: []u8, ttl: u64) -> !void uses /net:rw, /clock:ro {
+func setValue(cfg: &Config, key: []u8, value: []u8, ttl: u64) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var buf: [8]u8
     let r = command(cfg, b"SET", key, value, ttl, buf[..])?
     guard r.kind == BYTE_PLUS && text.Equal(buf[0..r.size], b"OK") else {
-        fail 71
+        fail ClientErr.Malformed
     }
 }
 
-func integer(cfg: &Config, cmd: []u8, key: []u8, ttl: u64) -> !i64 uses /net:rw, /clock:ro {
+func integer(cfg: &Config, cmd: []u8, key: []u8, ttl: u64) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var buf: [8]u8
     let r = command(cfg, cmd, key, b"", ttl, buf[..])?
     guard r.kind == BYTE_COLON else {
-        fail 71
+        fail ClientErr.Malformed
     }
     return r.number
 }
 
-func (cfg: &Config) Auth() -> !void uses /net:rw, /clock:ro {
+func (cfg: &Config) Auth() -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     let c = connect(cfg.addr)?
     defer net.close(c.fd)
     login(&c, cfg.password)?
 }
 
-func (cfg: &Config) Ping() -> !void uses /net:rw, /clock:ro {
+func (cfg: &Config) Ping() -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var buf: [8]u8
     let r = command(cfg, b"PING", b"", b"", 0, buf[..])?
     guard r.kind == BYTE_PLUS && text.Equal(buf[0..r.size], b"PONG") else {
-        fail 71
+        fail ClientErr.Malformed
     }
 }
 
-func (cfg: &Config) Get(key: []u8, mut out: []mut u8) -> !usize uses /net:rw, /clock:ro {
+func (cfg: &Config) Get(key: []u8, mut out: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     let r = command(cfg, b"GET", key, b"", 0, out)?
     guard r.kind == BYTE_DOLLAR else {
-        fail 71
+        fail ClientErr.Malformed
     }
     return r.size
 }
 
-func (cfg: &Config) Set(key: []u8, value: []u8) -> !void uses /net:rw, /clock:ro {
+func (cfg: &Config) Set(key: []u8, value: []u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     setValue(cfg, key, value, 0)?
 }
 
-func (cfg: &Config) SetEx(key: []u8, value: []u8, ttl: u64) -> !void uses /net:rw, /clock:ro {
+func (cfg: &Config) SetEx(key: []u8, value: []u8, ttl: u64) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     guard ttl != 0 else {
-        fail 22
+        fail ClientErr.BadArgument
     }
     setValue(cfg, key, value, ttl)?
 }
 
-func (cfg: &Config) Del(key: []u8) -> !i64 uses /net:rw, /clock:ro {
+func (cfg: &Config) Del(key: []u8) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return integer(cfg, b"DEL", key, 0)?
 }
 
-func (cfg: &Config) Incr(key: []u8) -> !i64 uses /net:rw, /clock:ro {
+func (cfg: &Config) Incr(key: []u8) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return integer(cfg, b"INCR", key, 0)?
 }
 
-func (cfg: &Config) Expire(key: []u8, ttl: u64) -> !i64 uses /net:rw, /clock:ro {
+func (cfg: &Config) Expire(key: []u8, ttl: u64) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     guard ttl != 0 else {
-        fail 22
+        fail ClientErr.BadArgument
     }
     return integer(cfg, b"EXPIRE", key, ttl)?
 }
 
-func (cfg: &Config) TTL(key: []u8) -> !i64 uses /net:rw, /clock:ro {
+func (cfg: &Config) TTL(key: []u8) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return integer(cfg, b"TTL", key, 0)?
 }
 
-func (cfg: &Config) QueryScratch(sql: []u8, mut frame: []mut u8, mut rows: []mut u8) -> !usize uses /net:rw, /clock:ro {
+func (cfg: &Config) QueryScratch(sql: []u8, mut frame: []mut u8, mut rows: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return pgRunBuf(cfg, sql, frame, rows, false)?
 }
 
-func (cfg: &Config) Query(sql: []u8, mut rows: []mut u8) -> !usize uses /net:rw, /clock:ro {
+func (cfg: &Config) Query(sql: []u8, mut rows: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return pgRun(cfg, sql, rows, false)?
 }
 
-func (cfg: &Config) Exec(sql: []u8) -> !usize uses /net:rw, /clock:ro {
+func (cfg: &Config) Exec(sql: []u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var unused: [1]u8
     return pgRun(cfg, sql, unused[..], true)?
 }
 
-func RespAuth(cfg: &Config) -> !void uses /net:rw, /clock:ro {
+func RespAuth(cfg: &Config) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     cfg.Auth()?
 }
 
-func RespPing(cfg: &Config) -> !void uses /net:rw, /clock:ro {
+func RespPing(cfg: &Config) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     cfg.Ping()?
 }
 
-func RespGet(cfg: &Config, key: []u8, mut out: []mut u8) -> !usize uses /net:rw, /clock:ro {
+func RespGet(cfg: &Config, key: []u8, mut out: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Get(key, out)?
 }
 
-func RespSet(cfg: &Config, key: []u8, value: []u8) -> !void uses /net:rw, /clock:ro {
+func RespSet(cfg: &Config, key: []u8, value: []u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     cfg.Set(key, value)?
 }
 
-func RespSetEx(cfg: &Config, key: []u8, value: []u8, ttl: u64) -> !void uses /net:rw, /clock:ro {
+func RespSetEx(cfg: &Config, key: []u8, value: []u8, ttl: u64) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     cfg.SetEx(key, value, ttl)?
 }
 
-func RespDel(cfg: &Config, key: []u8) -> !i64 uses /net:rw, /clock:ro {
+func RespDel(cfg: &Config, key: []u8) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Del(key)?
 }
 
-func RespIncr(cfg: &Config, key: []u8) -> !i64 uses /net:rw, /clock:ro {
+func RespIncr(cfg: &Config, key: []u8) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Incr(key)?
 }
 
-func RespExpire(cfg: &Config, key: []u8, ttl: u64) -> !i64 uses /net:rw, /clock:ro {
+func RespExpire(cfg: &Config, key: []u8, ttl: u64) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Expire(key, ttl)?
 }
 
-func RespTTL(cfg: &Config, key: []u8) -> !i64 uses /net:rw, /clock:ro {
+func RespTTL(cfg: &Config, key: []u8) -> i64 ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.TTL(key)?
 }
 
@@ -463,9 +479,9 @@ func be(mut out: []mut u8, i: usize, n: usize) -> bool {
     return true
 }
 
-func readBE(data: []u8, i: usize) -> !usize {
+func readBE(data: []u8, i: usize) -> usize ! ClientErr {
     guard i <= data.len && data.len - i >= 4 else {
-        fail 71
+        fail ClientErr.Malformed
     }
     return (data[i] as usize) * 16777216 + (data[i + 1] as usize) * 65536 + (data[i + 2] as usize) * 256 + (data[i + 3] as usize)
 }
@@ -553,37 +569,37 @@ func PgIterRows(rows: []u8, pos: usize, row: &mut PgRow) -> bool {
     return true
 }
 
-func pgRead(c: &Conn, mut frame: []mut u8) -> !usize uses /net:rw, /clock:ro {
-    guard frame.len >= 5 else { fail 22 }
+func pgRead(c: &Conn, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    guard frame.len >= 5 else { fail ClientErr.ShortOutput }
     receive(c, frame[0..5])?
     let size = readBE(frame, 1)?
     guard size >= 4 && size < frame.len else {
-        fail 71
+        fail ClientErr.Malformed
     }
     receive(c, frame[5..size + 1])?
     if frame[0] == PG_ERR {
         let data = frame[5..size + 1]
         if text.IndexOfSub(data, b"C28P01\x00") >= 0 {
-            fail 13
+            fail ClientErr.WrongPassword
         }
         if text.IndexOfSub(data, b"C23505\x00") >= 0 {
-            fail 23505
+            fail ClientErr.Duplicate
         }
         if text.IndexOfSub(data, b"C42601\x00") >= 0 {
-            fail 42601
+            fail ClientErr.BadSQL
         }
-        fail 5
+        fail ClientErr.Refused
     }
     guard !(frame[0] == PG_READY && (size != 5 || frame[5] != PG_IDLE)) else {
-        fail 71
+        fail ClientErr.Malformed
     }
     return size + 1
 }
 
-func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> !void uses /net:rw, /clock:ro {
+func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     let n = PgStartup(buf, cfg.user, cfg.database)
     guard n <= buf.len else {
-        fail 22
+        fail ClientErr.BadArgument
     }
     send(c, buf[0..n])?
     var sent = false
@@ -597,7 +613,7 @@ func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> !void uses /net:rw, /
             continue
         }
         guard buf[0] == PG_AUTH && size == 9 && !ok else {
-            fail 71
+            fail ClientErr.Malformed
         }
         let code = readBE(buf, 5)?
         if code == 0 {
@@ -605,11 +621,11 @@ func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> !void uses /net:rw, /
             continue
         }
         guard code == 3 && !sent && cfg.password.len != 0 else {
-            fail 13
+            fail ClientErr.WrongPassword
         }
         let end = PgMessage(buf, PG_PASS, cfg.password)
         guard end <= buf.len else {
-            fail 22
+            fail ClientErr.BadArgument
         }
         send(c, buf[0..end])?
         sent = true
@@ -621,9 +637,9 @@ func terminate(c: &Conn) uses /net:rw, /clock:ro {
 }
 
 // CommandComplete ends with a decimal row count for INSERT/UPDATE/DELETE.
-func PgAffected(tag: []u8) -> !usize {
+func PgAffected(tag: []u8) -> usize ! ClientErr {
     guard tag.len >= 2 && tag[tag.len - 1] == 0 else {
-        fail 71
+        fail ClientErr.Malformed
     }
     let i = text.LastIndexOfByte(tag, BYTE_SPACE)
     guard i >= 0 else {
@@ -635,23 +651,23 @@ func PgAffected(tag: []u8) -> !usize {
     }
     let nOpt = text.ParseU64(tail)
     guard nOpt.is_some() else {
-        fail 71
+        fail ClientErr.Malformed
     }
     let n = nOpt.val
     guard n.consumed == tail.len else {
-        fail 71
+        fail ClientErr.Malformed
     }
     return n.val as usize
 }
 
-func pgRunBuf(cfg: &Config, sql: []u8, mut buf: []mut u8, mut rows: []mut u8, exec: bool) -> !usize uses /net:rw, /clock:ro {
+func pgRunBuf(cfg: &Config, sql: []u8, mut buf: []mut u8, mut rows: []mut u8, exec: bool) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     let c = connect(cfg.addr)?
     defer net.close(c.fd)
     pgLogin(&c, cfg, buf)?
     defer terminate(&c)
     let n = PgMessage(buf, PG_QUERY, sql)
     guard n <= buf.len else {
-        fail 22
+        fail ClientErr.BadArgument
     }
     send(&c, buf[0..n])?
     var used: usize = 0
@@ -670,7 +686,7 @@ func pgRunBuf(cfg: &Config, sql: []u8, mut buf: []mut u8, mut rows: []mut u8, ex
             return used
         }
         guard !complete else {
-            fail 71
+            fail ClientErr.Malformed
         }
         if kind == PG_ROWDESC {
             continue
@@ -678,38 +694,38 @@ func pgRunBuf(cfg: &Config, sql: []u8, mut buf: []mut u8, mut rows: []mut u8, ex
         if kind == PG_ROW {
             var row: PgRow
             guard PgIterRows(buf[0..size], 0, &mut row) else {
-                fail 71
+                fail ClientErr.Malformed
             }
             if !exec {
                 used = text.Put(rows, used, buf[0..size])
                 guard used <= rows.len else {
-                    fail 28
+                    fail ClientErr.ShortOutput
                 }
             }
         } else if kind == PG_CMDCOMPLETE {
             affected = PgAffected(buf[5..size])?
             complete = true
         } else {
-            fail 71
+            fail ClientErr.Malformed
         }
     }
 }
 
-func pgRun(cfg: &Config, sql: []u8, mut rows: []mut u8, exec: bool) -> !usize uses /net:rw, /clock:ro {
+func pgRun(cfg: &Config, sql: []u8, mut rows: []mut u8, exec: bool) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     var buf: [32768]u8
     return pgRunBuf(cfg, sql, buf[..], rows, exec)?
 }
 
 // Returns bytes written. Caller provides frame scratch (e.g. 64 KiB) for wide rows.
-func PgQueryScratch(cfg: &Config, sql: []u8, mut frame: []mut u8, mut rows: []mut u8) -> !usize uses /net:rw, /clock:ro {
+func PgQueryScratch(cfg: &Config, sql: []u8, mut frame: []mut u8, mut rows: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.QueryScratch(sql, frame, rows)?
 }
 
 // Returns bytes written. Pass rows[0..n] to PgIterRows, advancing by row.next.
-func PgQuery(cfg: &Config, sql: []u8, mut rows: []mut u8) -> !usize uses /net:rw, /clock:ro {
+func PgQuery(cfg: &Config, sql: []u8, mut rows: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Query(sql, rows)?
 }
 
-func PgExec(cfg: &Config, sql: []u8) -> !usize uses /net:rw, /clock:ro {
+func PgExec(cfg: &Config, sql: []u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Exec(sql)?
 }

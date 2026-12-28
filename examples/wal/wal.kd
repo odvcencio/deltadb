@@ -6,12 +6,26 @@ import (
     std.text
 )
 
+// What the example found wrong. An error of the log or the file system passes
+// through unchanged. The exit status is the position of the error type in the
+// set of main, in alphabetical order: 1 Errno, 2 WalDemoErr, 3 storage.WalErr.
+enum WalDemoErr {
+    Usage,
+    DirectoryExists,
+    Sequence,
+    Snapshot,
+    Checkpoint,
+    TornWrite,
+    Recovery,
+    Record,
+}
+
 // Use a new subdirectory of a private scratch directory. The regular server
 // can open the result. GET k reads the checkpoint and GET v reads the WAL.
-func main() ! uses /fs:rw, /env:ro {
-    if os.argc() != 2 { fail 22 }
+func main() -> void ! (WalDemoErr | storage.WalErr | Errno) uses /fs:rw, /env:ro {
+    if os.argc() != 2 { fail WalDemoErr.Usage }
     let dir = os.argv(1)
-    if fs.exists(dir) { fail 17 }
+    if fs.exists(dir) { fail WalDemoErr.DirectoryExists }
     let _fd = storage.WalOpen(dir)?
     defer storage.WalClose()
 
@@ -22,7 +36,7 @@ func main() ! uses /fs:rw, /env:ro {
     for i in 1..65 {
         let n = text.FmtU64(i as u64,payload[2..22])
         let seq = storage.WalAppendDurable(5,1,payload[0..2+n])?
-        if seq != (i as u64) { fail 101 }
+        if seq != (i as u64) { fail WalDemoErr.Sequence }
     }
 
     // DDV3 has one key without an expiry, 64 empty vector slots and
@@ -34,25 +48,25 @@ func main() ! uses /fs:rw, /env:ro {
     for i in 0..4 { image[18+i] = payload[i] }
     storage.TblReset()
     let tables = storage.TblSnapshotEncode(image[150..256])
-    if tables == 0 { fail 102 }
+    if tables == 0 { fail WalDemoErr.Snapshot }
     storage.WalCompactCheckpoint(dir,"state.snap",64,image[0..150+tables])?
     let seq = storage.WalAppendDurable(5,2,b"\x01vnew")?
-    if seq != 65 { fail 103 }
+    if seq != 65 { fail WalDemoErr.Sequence }
     storage.WalClose()
 
     let reopened = storage.WalOpen(dir)?
     var data: [256]u8
     let size = storage.WalLoadCheckpoint(dir,data)?
-    if size != ((150+tables) as i64) || !storage.TblEqual(data[0..150+tables],image[0..150+tables]) { fail 104 }
+    if size != ((150+tables) as i64) || !storage.TblEqual(data[0..150+tables],image[0..150+tables]) { fail WalDemoErr.Checkpoint }
     let torn = fs.append(reopened,b"incomplete")?
-    if torn != 10 { fail 105 }
+    if torn != 10 { fail WalDemoErr.TornWrite }
     fs.fsync(reopened)?
     storage.WalClose()
 
     let _again = storage.WalOpen(dir)?
-    if storage.WalBaseLSN() != 64 || storage.WalDurableLSN() != 65 { fail 106 }
-    if storage.WalBytes() != 85 { fail 107 }
+    if storage.WalBaseLSN() != 64 || storage.WalDurableLSN() != 65 { fail WalDemoErr.Recovery }
+    if storage.WalBytes() != 85 { fail WalDemoErr.Recovery }
     var kind: u8
     let got = storage.WalReadSeq(65,&mut kind,data)?
-    if kind != 5 || got != 5 || !storage.TblEqual(data[0..5],b"\x01vnew") { fail 108 }
+    if kind != 5 || got != 5 || !storage.TblEqual(data[0..5],b"\x01vnew") { fail WalDemoErr.Record }
 }
