@@ -66,6 +66,19 @@ See [`RESULTS.md`](RESULTS.md) for measurements from the published release. For 
 
 *(The prior Go-hosted `v0.1.0` release remains tagged at `v0.1.0`.)*
 
+## Table storage limits
+
+The table API stores up to 32,768 bytes per cell. Values up to 32 bytes
+fit inline. Longer values append to a shared 8 MiB pool. Overwriting or
+deleting a cell does not reclaim its previous allocation. Restoring a
+snapshot rebuilds the pool from the live values.
+
+`TblUpdateWhere` returns `-53100` before changing any matching row if
+the update cannot fit. `TblSnapshotDecode` rejects oversized snapshots
+with `-58030` and keeps the current tables and indexes. These limits
+apply to the storage API. The transaction staging buffer still accepts
+at most 64 bytes per value.
+
 ## Try the engine in pure Kuda
 
 The server, storage engine, SQL parser, replication and both network protocols
@@ -77,7 +90,7 @@ are Kuda source. Try the following programs without a running server.
 | [Transactions](examples/transactions/transactions.kd) | Observe a serialization conflict and retry the transaction from a new snapshot. |
 | [Index churn](examples/churn/churn.kd) | Check 65,536 writes against an array, including rollbacks and 16 snapshot restores. |
 | [Client frames](tests/client_frames_test.kd) | Check truncated fields, exact fits and PostgreSQL null values without a server. |
-| [Engine tests](tests/pure_tables_tx_test.kd) | Exercise full tables, colliding keys, malformed snapshots, transactions and wire boundaries. |
+| [Engine tests](tests/pure_tables_tx_test.kd) | Fill the text pool, reject partial updates, restore v1 and v2 snapshots, and check transactions and wire boundaries. |
 
 Run from the project root. Each program exits with zero on success.
 
