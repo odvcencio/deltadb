@@ -25,18 +25,20 @@ func prepare(request: []u8, width: usize, keys: usize) -> usize {
     return p
 }
 
-func reader(fd: i32, size: usize, reply: usize, batches: usize) -> !void uses /net/tcp:rw {
+enum PipelineErr { Usage, ShortWrite, Closed, WrongReply, }
+
+func reader(fd: i32, size: usize, reply: usize, batches: usize) -> void ! (PipelineErr | Errno) uses /net/tcp:rw {
     var buf: [541312]u8
     for i in 0..batches {
         let sent = net.write_timeout(fd,requests[0..size],5000)?
-        if sent != size { fail 5 }
+        if sent != size { fail PipelineErr.ShortWrite }
         var used: usize = 0
         while used < reply {
             let n = net.read_timeout(fd,buf[used..reply],5000)?
-            if n == 0 { fail 5 }
+            if n == 0 { fail PipelineErr.Closed }
             used = used+n
         }
-        if !str.eq(buf[0..reply].as_str(),expected[0..reply].as_str()) { fail 71 }
+        if !str.eq(buf[0..reply].as_str(),expected[0..reply].as_str()) { fail PipelineErr.WrongReply }
     }
 }
 
@@ -45,8 +47,8 @@ func checked(fd: i32, size: usize, reply: usize, batches: usize) uses /net/tcp:r
     assert(result.err == 0)
 }
 
-func measure(fds: []i32, name: str, command: []u8, width: usize, keys: usize, batches: usize) ! uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
-    guard fds.len == 1 || fds.len == 4 else { fail 22 }
+func measure(fds: []i32, name: str, command: []u8, width: usize, keys: usize, batches: usize) -> void ! PipelineErr uses /net/tcp:rw, /clock:ro, /io/stdout:wo {
+    guard fds.len == 1 || fds.len == 4 else { fail PipelineErr.Usage }
     let reply = prepare(command,width,keys)
     let size = width*command.len
     var times: [5]u64
@@ -77,8 +79,8 @@ func measure(fds: []i32, name: str, command: []u8, width: usize, keys: usize, ba
 }
 
 @budget(threads = 4)
-func main() ! uses /net/tcp:rw, /clock:ro, /env:ro, /io/stdout:wo {
-    if os.argc() != 2 { fail 22 }
+func main() -> void ! (PipelineErr | Errno) uses /net/tcp:rw, /clock:ro, /env:ro, /io/stdout:wo {
+    if os.argc() != 2 { fail PipelineErr.Usage }
     var fds: [4]i32
     for i in 0..4 { fds[i] = net.dial(os.argv(1))? }
     for i in 0..2 {

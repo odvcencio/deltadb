@@ -2,6 +2,19 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## Unreleased
+
+### Changed
+
+- Errors inside DeltaDB have names. Each package declares its own error type: `wire.FrameErr`, `raft.RpcErr`, `storage.WalErr` and `client.ClientErr`, and in `cmd/deltadbd` `StmtErr`, `DbErr`, `StartErr`, `LinkErr`, `CheckErr` and `ExtErr`. They replace 447 places that failed with a number. `queryError` and `pgMessage` turn a named error into a SQLSTATE, and `respRefused` and `respUnconfirmed` turn it into a RESP error text. The build needs a Kuda compiler with typed error results (Kuda pull request 199).
+- The Kuda client returns `client.ClientErr` or an error number of the socket. A caller that compares `.err` with a number such as `23505` must match the variant instead. The compiler does not report the old comparison: it compiles and is never true.
+- A `Bind` that asks for a binary format gets SQLSTATE `0A000` with the text `binary format is not supported`. It was `08P01`.
+- `deltadbd` names the reason when it does not start, for example `--peers needs up to 4 host:port pairs, separated by commas`. A number appears only for an error of the operating system. The exit status is still 1.
+
+### Fixed
+
+- After a failed write to the log, the server answered later valid statements with `42601 invalid or unsupported statement`. It now answers `58030 storage failure`.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

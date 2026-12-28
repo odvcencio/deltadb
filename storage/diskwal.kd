@@ -47,36 +47,50 @@ func WalClose() uses /fs:rw {
     reader = -1
 }
 
-func pathJoin(mut buf: []mut u8, dir: str, name: []u8) -> !usize {
+// Why the log or a checkpoint cannot be read or written. A number is an error
+// of the file system.
+enum WalErr {
+    Blocked, // the log is closed, or an earlier write failed
+    BadPath,
+    CutShort, // a file ends before its header says
+    NotWritten, // the system took no byte of a write
+    Damaged, // a checksum, a size or a header is wrong
+    TooLarge, // an entry or a checkpoint does not fit
+    WrongPosition, // the log is not at the index that the caller named
+    NoEntry, // no such index in the log
+    OldFormat, // a data directory of version 0.1.0
+}
+
+func pathJoin(mut buf: []mut u8, dir: str, name: []u8) -> usize ! WalErr {
     let d = str.as_bytes(dir)
-    if d.len == 0 || name.len == 0 || d.len + name.len + 1 > buf.len { fail 22; }
-    if TblEqual(name, b".") || TblEqual(name, b"..") { fail 22; }
+    if d.len == 0 || name.len == 0 || d.len + name.len + 1 > buf.len { fail WalErr.BadPath; }
+    if TblEqual(name, b".") || TblEqual(name, b"..") { fail WalErr.BadPath; }
     for i in 0..d.len {
-        if d[i] == 0 { fail 22; }
+        if d[i] == 0 { fail WalErr.BadPath; }
         buf[i] = d[i]
     }
     buf[d.len] = 47
     for j in 0..name.len {
-        if name[j] == 0 || name[j] == 47 { fail 22; }
+        if name[j] == 0 || name[j] == 47 { fail WalErr.BadPath; }
         buf[d.len+1+j] = name[j]
     }
     return d.len + 1 + name.len
 }
 
-func readAll(fd: i32, off: u64, mut dst: []mut u8) -> !void uses /fs:rw {
+func readAll(fd: i32, off: u64, mut dst: []mut u8) -> void ! (WalErr | Errno) uses /fs:rw {
     var p: usize = 0
     while p < dst.len {
         let n = fs.pread(fd, off + (p as u64), dst[p..dst.len])?
-        if n == 0 { fail 5; }
+        if n == 0 { fail WalErr.CutShort; }
         p = p + n
     }
 }
 
-func writeAll(fd: i32, off: u64, data: []u8) -> !void uses /fs:rw {
+func writeAll(fd: i32, off: u64, data: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
     var p: usize = 0
     while p < data.len {
         let n = fs.pwrite(fd, off + (p as u64), data[p..data.len])?
-        if n == 0 { fail 5; }
+        if n == 0 { fail WalErr.NotWritten; }
         p = p + n
     }
 }
@@ -89,16 +103,16 @@ func syncFile(fd: i32) -> !void uses /fs:rw {
 // checkpoint.ref holds the basename plus CRC. Publish it only after the
 // snapshot itself is durable. A crash before WAL truncation leaves a
 // covered prefix, which open skips after verifying the checkpoint.
-func loadSnapshot(dir: str, mut dst: []mut u8, scan: bool) -> !i64 uses /fs:rw {
+func loadSnapshot(dir: str, mut dst: []mut u8, scan: bool) -> i64 ! (WalErr | Errno) uses /fs:rw {
     let n = pathJoin(disk.path, dir, b"checkpoint.ref")?
     let refFd = fs.open_rw(disk.path[0..n].as_str())?
     defer fs.close(refFd)
     let len = fs.fsize(refFd)?
     if len == 0 { return 0; }
-    if len <= 4 || len > 4096 { fail 22; }
+    if len <= 4 || len > 4096 { fail WalErr.Damaged; }
     let end = len as usize
     readAll(refFd, 0, disk.refBuf[0..end])?
-    if wire.WireGetU32LE(disk.refBuf, 0) != wire.WireCrc(disk.refBuf[4..end]) { fail 5; }
+    if wire.WireGetU32LE(disk.refBuf, 0) != wire.WireCrc(disk.refBuf[4..end]) { fail WalErr.Damaged; }
     let m = pathJoin(disk.path, dir, disk.refBuf[4..end])?
     let fd = fs.open_ro(disk.path[0..m].as_str())?
     defer fs.close(fd)
@@ -108,12 +122,13 @@ func loadSnapshot(dir: str, mut dst: []mut u8, scan: bool) -> !i64 uses /fs:rw {
     var header: u64 = 24
     if wire.WireGetU32LE(h, 0) == 0x32504e53 {
         readAll(fd, 24, h[24..32])?
-        if wire.WireGetU32LE(h, 28) != wire.WireCrc(h[0..28]) { fail 5; }
+        if wire.WireGetU32LE(h, 28) != wire.WireCrc(h[0..28]) { fail WalErr.Damaged; }
         if scan { disk.baseTerm = wire.WireGetU64LE(h, 20); }
         header = 32
-    } else if wire.WireGetU32LE(h, 0) != 0x31504e53 || wire.WireGetU32LE(h, 20) != wire.WireCrc(h[0..20]) { fail 5; }
+    } else if wire.WireGetU32LE(h, 0) != 0x31504e53 || wire.WireGetU32LE(h, 20) != wire.WireCrc(h[0..20]) { fail WalErr.Damaged; }
     let bytes = wire.WireGetU32LE(h, 12) as usize
-    if size != (bytes as u64) + header || (!scan && bytes > dst.len) { fail 22; }
+    if size != (bytes as u64) + header { fail WalErr.Damaged; }
+    if !scan && bytes > dst.len { fail WalErr.TooLarge; }
     var crc: u32 = 0
     var p: usize = 0
     while p < bytes {
@@ -126,16 +141,16 @@ func loadSnapshot(dir: str, mut dst: []mut u8, scan: bool) -> !i64 uses /fs:rw {
         }
         p = p + chunk
     }
-    if crc != wire.WireGetU32LE(h, 16) { fail 5; }
+    if crc != wire.WireGetU32LE(h, 16) { fail WalErr.Damaged; }
     if scan { disk.base = wire.WireGetU64LE(h, 4); }
     return bytes as i64
 }
 
-func WalLoadCheckpoint(dir: str, mut dst: []mut u8) -> !i64 uses /fs:rw {
+func WalLoadCheckpoint(dir: str, mut dst: []mut u8) -> i64 ! (WalErr | Errno) uses /fs:rw {
     return loadSnapshot(dir, dst, false)?
 }
 
-func publishFile(dir: str, name: []u8, hdr: []u8, data: []u8) -> !void uses /fs:rw {
+func publishFile(dir: str, name: []u8, hdr: []u8, data: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
     let a = pathJoin(disk.tmpPath, dir, b"checkpoint.tmp")?
     let b = pathJoin(disk.dstPath, dir, name)?
     let fd = fs.open_rw(disk.tmpPath[0..a].as_str())?
@@ -148,22 +163,26 @@ func publishFile(dir: str, name: []u8, hdr: []u8, data: []u8) -> !void uses /fs:
     fs.sync_dir(dir)?
 }
 
-func WalCompactCheckpoint(dir: str, snap_path: str, snap_lsn: u64, snap_bytes: []u8) -> !void uses /fs:rw {
-    if writer < 0 || disk.blocked || snap_lsn != disk.durable || snap_bytes.len > 0xffffffff { fail 22; }
+func WalCompactCheckpoint(dir: str, snap_path: str, snap_lsn: u64, snap_bytes: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
+    if writer < 0 || disk.blocked { fail WalErr.Blocked; }
+    if snap_lsn != disk.durable { fail WalErr.WrongPosition; }
+    if snap_bytes.len > 0xffffffff { fail WalErr.TooLarge; }
     let term = WalTermAt(snap_lsn)?
     WalInstallSnapshot(dir, snap_path, snap_lsn, term, snap_bytes)?
 }
 
-func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap_bytes: []u8) -> !void uses /fs:rw {
-    if writer < 0 || disk.blocked || snap_lsn < disk.durable || snap_bytes.len > 0xffffffff { fail 22; }
-    if !TblEqual(disk.dir[0..disk.dirLen], str.as_bytes(dir)) { fail 22; }
+func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap_bytes: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
+    if writer < 0 || disk.blocked { fail WalErr.Blocked; }
+    if snap_lsn < disk.durable { fail WalErr.WrongPosition; }
+    if snap_bytes.len > 0xffffffff { fail WalErr.TooLarge; }
+    if !TblEqual(disk.dir[0..disk.dirLen], str.as_bytes(dir)) { fail WalErr.BadPath; }
     let path = str.as_bytes(snap_path)
     var start: usize = 0
     if path.len > disk.dirLen && path[disk.dirLen] == 47 && TblEqual(path[0..disk.dirLen], str.as_bytes(dir)) {
         start = disk.dirLen + 1
     }
     let name = path[start..path.len]
-    if name.len > 4092 || TblEqual(name, b"active.wal") || TblEqual(name, b"checkpoint.tmp") || TblEqual(name, b"checkpoint.ref") { fail 22; }
+    if name.len > 4092 || TblEqual(name, b"active.wal") || TblEqual(name, b"checkpoint.tmp") || TblEqual(name, b"checkpoint.ref") { fail WalErr.BadPath; }
     var h: [32]u8
     wire.WirePutU32LE(h, 0, 0x32504e53)
     wire.WirePutU64LE(h, 4, snap_lsn)
@@ -200,8 +219,9 @@ func remember(seq: u64, off: u64, term: u64) {
     disk.terms[slot] = term
 }
 
-func locate(seq: u64) -> !u64 uses /fs:rw {
-    if disk.blocked || seq <= disk.base || seq > disk.end { fail 22; }
+func locate(seq: u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
+    if disk.blocked { fail WalErr.Blocked; }
+    if seq <= disk.base || seq > disk.end { fail WalErr.NoEntry; }
     if disk.indices[seq & 8191] == seq { return disk.offsets[seq & 8191]; }
     var p = disk.covered
     var last = disk.base
@@ -217,29 +237,30 @@ func locate(seq: u64) -> !u64 uses /fs:rw {
         last = found
         p = start+(wire.WireGetU32LE(disk.frame,8) as u64)
     }
-    fail 5
+    fail WalErr.NoEntry
 }
 
-func WalTermAt(index: u64) -> !u64 uses /fs:rw {
+func WalTermAt(index: u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
     if index == 0 { return 0; }
     if index == disk.base { return disk.baseTerm; }
     let _off = locate(index)?
     return disk.terms[index & 8191]
 }
 
-func WalTruncateFrom(index: u64) -> !void uses /fs:rw {
+func WalTruncateFrom(index: u64) -> void ! (WalErr | Errno) uses /fs:rw {
     let offset = locate(index)?
     trimTail(offset,index-1)?
     replayOffset = 0
     replayLSN = disk.base
 }
 
-func WalReadSeq(target_seq: u64, mut out_kind: &mut u8, mut out_payload: []mut u8) -> !i64 uses /fs:rw {
+func WalReadSeq(target_seq: u64, mut out_kind: &mut u8, mut out_payload: []mut u8) -> i64 ! (WalErr | Errno) uses /fs:rw {
     if target_seq <= disk.base { return -1; }
     if target_seq > disk.end { return -2; }
     let off = locate(target_seq)?
     let size = readFrame(off,disk.frame)?
-    if size == 0 || wire.WireGetU64LE(disk.frame,16) != target_seq || size-80 > out_payload.len { fail 5; }
+    if size == 0 || wire.WireGetU64LE(disk.frame,16) != target_seq { fail WalErr.Damaged; }
+    if size-80 > out_payload.len { fail WalErr.TooLarge; }
     let k = out_kind as *mut u8
     k[0] = disk.frame[3]
     for i in 80..size { out_payload[i-80] = disk.frame[i]; }
@@ -248,16 +269,17 @@ func WalReadSeq(target_seq: u64, mut out_kind: &mut u8, mut out_payload: []mut u
 
 // Single frame is bounded by disk.frame (64 KiB); cumulative ceiling matches main() (1 GiB).
 @budget(disk_write = 1GiB)
-func WalAppendDurable(kind: u8, tx_id: u64, payload: []u8) -> !u64 uses /fs:rw {
-    if writer < 0 || disk.blocked || disk.end == 0xffffffffffffffffu64 { fail 22; }
+func WalAppendDurable(kind: u8, tx_id: u64, payload: []u8) -> u64 ! (WalErr | Errno) uses /fs:rw {
+    if writer < 0 || disk.blocked { fail WalErr.Blocked; }
+    if disk.end == 0xffffffffffffffffu64 { fail WalErr.WrongPosition; }
     let seq = disk.end + 1
     let size = wire.WireEncodeWal(disk.frame, kind, seq, tx_id, 0, 0, 0, 0, payload)
-    if size == 0 { fail 22; }
+    if size == 0 { fail WalErr.TooLarge; }
     disk.blocked = true
     var p: usize = 0
     while p < size {
         let n = fs.append(writer, disk.frame[p..size])?
-        if n == 0 { fail 5; }
+        if n == 0 { fail WalErr.NotWritten; }
         p = p + n
     }
     remember(seq,disk.bytes,tx_id)
@@ -282,21 +304,21 @@ func frameSize(h: []u8, remaining: u64) -> usize {
     return size
 }
 
-func readPayload(offset: u64, mut f: []mut u8, size: usize) -> !usize uses /fs:rw {
+func readPayload(offset: u64, mut f: []mut u8, size: usize) -> usize ! (WalErr | Errno) uses /fs:rw {
     if size == 0 || size > f.len { return 0; }
     readAll(reader, offset + 80, f[80..size])?
     if wire.WireGetU32LE(f, 72) != wire.WireCrc(f[80..size]) { return 0; }
     return size
 }
 
-func readFrame(offset: u64, mut f: []mut u8) -> !usize uses /fs:rw {
+func readFrame(offset: u64, mut f: []mut u8) -> usize ! (WalErr | Errno) uses /fs:rw {
     if offset > disk.bytes || disk.bytes - offset < 80 { return 0; }
     readAll(reader, offset, f[0..80])?
     let size = frameSize(f[0..80], disk.bytes-offset)
     return readPayload(offset, f, size)?
 }
 
-func trimTail(offset: u64, last: u64) -> !void uses /fs:rw {
+func trimTail(offset: u64, last: u64) -> void ! (WalErr | Errno) uses /fs:rw {
     disk.blocked = true
     fs.truncate(writer, offset)?
     syncFile(writer)?
@@ -313,18 +335,18 @@ var (
 
 // Start at zero, then pass the previous return value. The payload length
 // comes from WalPayloadLen because recovery may cross a damaged region. Reject unverified offsets before any truncation.
-func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut out_tx: &mut u64, mut out_payload: []mut u8) -> !i64 uses /fs:rw {
-    if reader < 0 || disk.blocked { fail 22; }
+func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut out_tx: &mut u64, mut out_payload: []mut u8) -> i64 ! (WalErr | Errno) uses /fs:rw {
+    if reader < 0 || disk.blocked { fail WalErr.Blocked; }
     disk.bytes = fs.fsize(reader)?
-    if offset > disk.bytes { fail 22; }
+    if offset > disk.bytes { fail WalErr.WrongPosition; }
     if offset == 0 {
         replayOffset = 0
         replayLSN = disk.base
     }
-    if offset != replayOffset { fail 22; }
+    if offset != replayOffset { fail WalErr.WrongPosition; }
     var from = offset
     if from == 0 { from = disk.covered; }
-    if from > disk.bytes { fail 5; }
+    if from > disk.bytes { fail WalErr.CutShort; }
     if from == disk.bytes { return 0; }
     let start = findFrame(from,replayLSN)?
     if start == disk.bytes {
@@ -333,7 +355,7 @@ func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut 
     }
     let size = wire.WireGetU32LE(disk.frame,8) as usize
     disk.payloadLen = size-80
-    if disk.payloadLen > out_payload.len { fail 22; }
+    if disk.payloadLen > out_payload.len { fail WalErr.TooLarge; }
     // Explicit mutable pointers preserve scalar stores in the C23 backend.
     let k = out_kind as *mut u8
     let l = out_lsn as *mut u64
@@ -350,7 +372,7 @@ func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut 
 // A published checkpoint may still have its complete, pre-truncation WAL
 // after a crash. Only skip a contiguous verified prefix ending at its exact
 // (index, term). A partial or conflicting prefix still takes the damage path.
-func coveredPrefix() -> !u64 uses /fs:rw {
+func coveredPrefix() -> u64 ! (WalErr | Errno) uses /fs:rw {
     if disk.base == 0 { return 0; }
     var p: u64 = 0
     var last: u64 = 0
@@ -378,7 +400,7 @@ func follows(last: u64) -> bool {
 // Normal replay reads the expected frame directly. After a miss, scan the
 // existing I/O buffer for complete headers. Keep 79 bytes of overlap so the
 // next read includes every possible header split across the boundary.
-func findFrame(offset: u64, last: u64) -> !u64 uses /fs:rw {
+func findFrame(offset: u64, last: u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
     if offset >= disk.bytes || disk.bytes-offset < 80 { return disk.bytes; }
     let n = readFrame(offset, disk.frame)?
     if n != 0 && follows(last) { return offset; }
@@ -404,7 +426,7 @@ func findFrame(offset: u64, last: u64) -> !u64 uses /fs:rw {
     return disk.bytes
 }
 
-func scanWal(cluster: bool) -> !void uses /fs:rw {
+func scanWal(cluster: bool) -> void ! (WalErr | Errno) uses /fs:rw {
     disk.bytes = fs.fsize(reader)?
     disk.covered = coveredPrefix()?
     var p = disk.covered
@@ -433,16 +455,16 @@ func scanWal(cluster: bool) -> !void uses /fs:rw {
     replayLSN = disk.base
 }
 
-func WalOpen(dir: str) -> !i32 uses /fs:rw {
+func WalOpen(dir: str) -> i32 ! (WalErr | Errno) uses /fs:rw {
     return WalOpenMode(dir,false)?
 }
 
-func WalOpenMode(dir: str, cluster: bool) -> !i32 uses /fs:rw {
+func WalOpenMode(dir: str, cluster: bool) -> i32 ! (WalErr | Errno) uses /fs:rw {
     WalClose()
     fs.mkdir_all(dir)?
     let legacyLen = pathJoin(disk.path,dir,b"checkpoint.snap")?
     let legacy = fs.open_ro(disk.path[0..legacyLen].as_str())
-    if legacy.err == 0 { fs.close(legacy.val); fail 7102; }
+    if legacy.err == 0 { fs.close(legacy.val); fail WalErr.OldFormat; }
     if legacy.err != 2 { fail legacy.err; }
     disk.syncs = 0
     disk.baseTerm = 0
@@ -467,7 +489,7 @@ func WalOpenMode(dir: str, cluster: bool) -> !i32 uses /fs:rw {
 
 // Close before rename. A failed publication blocks further log changes
 // until the next verified open.
-func writeState(path: str, data: []u8) -> !void uses /fs:rw {
+func writeState(path: str, data: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
     let fd = fs.open_rw(path)?
     defer fs.close(fd)
     fs.truncate(fd,0)?
@@ -475,8 +497,8 @@ func writeState(path: str, data: []u8) -> !void uses /fs:rw {
     syncFile(fd)?
 }
 
-func saveState(tmp: []u8, name: []u8, data: []u8) -> !void uses /fs:rw {
-    if disk.blocked { fail 5; }
+func saveState(tmp: []u8, name: []u8, data: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
+    if disk.blocked { fail WalErr.Blocked; }
     disk.blocked = true
     let dir = disk.dir[0..disk.dirLen].as_str()
     let a = pathJoin(disk.tmpPath,dir,tmp)?
@@ -487,19 +509,19 @@ func saveState(tmp: []u8, name: []u8, data: []u8) -> !void uses /fs:rw {
     disk.blocked = false
 }
 
-func loadState(name: []u8, mut data: []mut u8) -> !bool uses /fs:rw {
+func loadState(name: []u8, mut data: []mut u8) -> bool ! (WalErr | Errno) uses /fs:rw {
     let n = pathJoin(disk.path,disk.dir[0..disk.dirLen].as_str(),name)?
     let fd = fs.open_rw(disk.path[0..n].as_str())?
     defer fs.close(fd)
     let size = fs.fsize(fd)?
     if size == 0 { return false; }
-    if size != data.len as u64 { fail 5; }
+    if size != data.len as u64 { fail WalErr.Damaged; }
     readAll(fd,0,data)?
-    if wire.WireGetU32LE(data,data.len-4) != wire.WireCrc(data[0..data.len-4]) { fail 5; }
+    if wire.WireGetU32LE(data,data.len-4) != wire.WireCrc(data[0..data.len-4]) { fail WalErr.Damaged; }
     return true
 }
 
-func RaftSaveMeta(term: u64, vote: u64) -> !void uses /fs:rw {
+func RaftSaveMeta(term: u64, vote: u64) -> void ! (WalErr | Errno) uses /fs:rw {
     var h: [32]u8
     wire.WirePutU32LE(h,0,0x4d544652)
     wire.WirePutU32LE(h,4,1)
@@ -510,32 +532,32 @@ func RaftSaveMeta(term: u64, vote: u64) -> !void uses /fs:rw {
     saveState(b"raft_meta.tmp",b"raft_meta.dat",h)?
 }
 
-func RaftLoadMeta(mut vote: &mut u64) -> !u64 uses /fs:rw {
+func RaftLoadMeta(mut vote: &mut u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
     var h: [32]u8
     let v = vote as *mut u64
     v[0] = 0
     let found = loadState(b"raft_meta.dat",h)?
     if !found { return 0; }
-    if wire.WireGetU32LE(h,0) != 0x4d544652 || wire.WireGetU32LE(h,4) != 1 || wire.WireGetU32LE(h,24) != 0 { fail 5; }
+    if wire.WireGetU32LE(h,0) != 0x4d544652 || wire.WireGetU32LE(h,4) != 1 || wire.WireGetU32LE(h,24) != 0 { fail WalErr.Damaged; }
     v[0] = wire.WireGetU64LE(h,16)
     return wire.WireGetU64LE(h,8)
 }
 
 // Durable entries can outlive a failed quorum round. Only replay the
 // published prefix after restart, even before the first heartbeat.
-func RaftSaveCommit(index: u64) -> !void uses /fs:rw {
+func RaftSaveCommit(index: u64) -> void ! (WalErr | Errno) uses /fs:rw {
     var h: [12]u8
     wire.WirePutU64LE(h,0,index)
     wire.WirePutU32LE(h,8,wire.WireCrc(h[0..8]))
     saveState(b"raft_commit.tmp",b"raft_commit.dat",h)?
 }
 
-func RaftLoadCommit() -> !u64 uses /fs:rw {
+func RaftLoadCommit() -> u64 ! (WalErr | Errno) uses /fs:rw {
     var h: [12]u8
     let found = loadState(b"raft_commit.dat",h)?
     if !found { return disk.base; }
     let index = wire.WireGetU64LE(h,0)
-    if index > disk.durable { fail 5; }
+    if index > disk.durable { fail WalErr.NoEntry; }
     if index < disk.base { return disk.base; }
     return index
 }

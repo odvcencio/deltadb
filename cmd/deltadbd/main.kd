@@ -89,22 +89,70 @@ var (
     password: [16384]u8
 )
 
+// Why a statement is refused: the text is wrong, or it does not fit the schema.
+enum StmtErr {
+    Syntax,
+    NoTable,
+    NoColumn,
+    RepeatedColumn,
+    MissingKey,
+    BadType,
+    BadValue,
+    TooLong,
+    Refused, // the table engine did not take the change
+    InTransaction, // BEGIN or CHECKPOINT inside a transaction
+    Describing, // a write under Describe
+}
+
+// Why a good statement cannot run now. queryError and respRefused turn these
+// into replies.
+enum DbErr {
+    Full, // a fixed table has no free slot
+    ReplyTooLarge,
+    Duplicate, // the primary key exists
+    Conflict, // another transaction wins
+    Aborted, // an earlier statement of the transaction failed
+    NotLeader,
+    NoQuorum,
+    Halted, // an earlier write failed, or the state cannot be restored
+    LostEntry, // the log has no entry that it should have
+    BadRecord, // a logged record or a snapshot does not decode
+}
+
+// Why the program does not start.
+enum StartErr {
+    Option,
+    Peers,
+    PasswordTooLong,
+    NotEmpty, // the self-check needs a new data directory
+    DamagedLog,
+    OldRecords,
+    DumpTooLarge,
+    DumpCut,
+}
+
+// Why a connection ends.
+enum LinkErr { Closed, BadStartup, BadLength, }
+
+// The self-check that failed. The number is unique in this file.
+enum CheckErr { Failed(u32), }
+
 func copyAt(mut dst: []mut u8, p: usize, s: []u8) -> usize {
     for i in 0..s.len { dst[p+i] = s[i]; }
     return p + s.len
 }
 
-func number(s: []u8) -> !u64 {
+func number(s: []u8) -> u64 ! StmtErr {
     let parsed = text.ParseU64(s)
-    if parsed.is_none() { fail 22; }
+    if parsed.is_none() { fail StmtErr.BadValue; }
     return (parsed ?? text.Parsed.{ val: 0u64, consumed: 0 }).val
 }
 
-func signed(s: []u8) -> !i64 {
+func signed(s: []u8) -> i64 ! StmtErr {
     // Keep the wire grammar strict even though ParseI64 accepts a plus.
-    if s.len > 0 && s[0] == 43 { fail 22; }
+    if s.len > 0 && s[0] == 43 { fail StmtErr.BadValue; }
     let parsed = text.ParseI64(s)
-    if parsed.is_none() { fail 22; }
+    if parsed.is_none() { fail StmtErr.BadValue; }
     return (parsed ?? text.Parsed.{ val: 0i64, consumed: 0 }).val
 }
 
@@ -154,15 +202,15 @@ func put(i: usize, key: []u8, val: []u8) {
     db.state[i] = KV_LIVE
 }
 
-func appendRecord(kind: u8, payload: []u8) -> !void uses /fs:rw {
-    if halted { fail 5; }
-    if peerCount > 0 && db.commit_lsn != storage.WalDurableLSN() { fail 113; }
+func appendRecord(kind: u8, payload: []u8) -> void ! (DbErr | storage.WalErr | Errno) uses /fs:rw {
+    if halted { fail DbErr.Halted; }
+    if peerCount > 0 && db.commit_lsn != storage.WalDurableLSN() { fail DbErr.NoQuorum; }
     let seq = storage.WalAppendDurable(kind,db.term,payload)?
     if peerCount == 0 { markCommitted(seq); }
     refreshLog()?
 }
 
-func refreshLog() -> !void uses /fs:rw {
+func refreshLog() -> void ! (storage.WalErr | Errno) uses /fs:rw {
     db.last_log_term = storage.WalTermAt(storage.WalDurableLSN())?
 }
 
@@ -172,50 +220,50 @@ func markCommitted(index: u64) {
     db.published_lsn = index
 }
 
-func applyEntry(kind: u8, data: []u8) -> !void {
+func applyEntry(kind: u8, data: []u8) -> void ! (StmtErr | DbErr) {
     if kind == 9 { applyBatch(data)?; }
     else if kind != 10 || data.len != 0 { applyRecord(kind,data)?; }
 }
 
-func publishThrough(index: u64) -> !void uses /fs:rw {
+func publishThrough(index: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
     if index <= db.commit_lsn { return; }
-    if index > storage.WalDurableLSN() { fail 5; }
+    if index > storage.WalDurableLSN() { fail DbErr.LostEntry; }
     storage.RaftSaveCommit(index)?
     var kind: u8 = 0
     var seq = db.commit_lsn
     while seq < index {
         seq = seq+1
         let n = storage.WalReadSeq(seq,&mut kind,replay)?
-        if n < 0 { fail 5; }
+        if n < 0 { fail DbErr.LostEntry; }
         applyEntry(kind,replay[0..n as usize])?
     }
     markCommitted(index)
 }
 
 // KV records start with one byte of key length. The WAL supplies the end.
-func packKV(mut dst: []mut u8, key: []u8, val: []u8) -> !usize {
-    if key.len > 64 || val.len > 256 { fail 22; }
-    if dst.len < 1+key.len+val.len { fail 28; }
+func packKV(mut dst: []mut u8, key: []u8, val: []u8) -> usize ! (StmtErr | DbErr) {
+    if key.len > 64 || val.len > 256 { fail StmtErr.TooLong; }
+    if dst.len < 1+key.len+val.len { fail DbErr.Full; }
     dst[0] = key.len as u8
     return copyAt(dst, copyAt(dst, 1, key), val)
 }
 
-func certify(tx: i32) -> !void {
+func certify(tx: i32) -> void ! DbErr {
     let result = storage.TxCommitCheckSsi(tx)
     if result != 0 {
         storage.TxRollback(tx)
-        if result == 40001 { fail 40001; }
-        fail 28
+        if result == 40001 { fail DbErr.Conflict; }
+        fail DbErr.Full
     }
 }
 
-func writeKV(kind: u8, key: []u8, val: []u8) -> !void uses /fs:rw, /clock:ro {
+func writeKV(kind: u8, key: []u8, val: []u8) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     writeTimedKV(kind,key,val,0)?
 }
 
 // At capacity log the victim key in the same batch as the replacement.
 // Followers and recovery never use their local clock to decide what to evict.
-func reclaimBatch(kind: u8, payload: []u8, now: u64, mut dst: []mut u8) -> !usize {
+func reclaimBatch(kind: u8, payload: []u8, now: u64, mut dst: []mut u8) -> usize ! (StmtErr | DbErr) {
     for i in 0..KV_CAP {
         if db.state[i] == KV_LIVE && db.expiresMs[i] != 0 && db.expiresMs[i] <= now {
             dst[0] = 6
@@ -226,10 +274,10 @@ func reclaimBatch(kind: u8, payload: []u8, now: u64, mut dst: []mut u8) -> !usiz
             return copyAt(dst,6+n,payload)
         }
     }
-    fail 28
+    fail DbErr.Full
 }
 
-func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> !void uses /fs:rw, /clock:ro {
+func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     var buf: [329]u8
     var start: usize = 0
     if kind == 10 || kind == 11 {
@@ -244,7 +292,7 @@ func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> !void uses /
         size = reclaimBatch(kind,buf[0..n],nowMs(),batch)?
     }
     let tx = storage.TxBegin()
-    if tx < 0 { fail 28; }
+    if tx < 0 { fail DbErr.Full; }
     storage.TxStagePut(tx, 1, 0, storage.TxHashBytes(key), b"")
     if size > 0 {
         storage.TxStageDel(tx,1,0,storage.TxHashBytes(batch[4..4+(batch[3] as usize)]))
@@ -261,7 +309,7 @@ func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> !void uses /
 
 // A snapshot contains length-prefixed KV pairs, original vector commands,
 // and the table engine's checksummed image.
-func encode() -> !usize {
+func encode() -> usize ! (StmtErr | DbErr) {
     wire.WirePutU32LE(snapshot,4,0x33564444)
     var p: usize = 8
     for i in 0..KV_CAP {
@@ -279,45 +327,45 @@ func encode() -> !usize {
         p = copyAt(snapshot, p+2, db.vectors[j*1024..j*1024+n])
     }
     let size = storage.TblSnapshotEncode(snapshot[p..16777216])
-    if size == 0 { fail 28; }
+    if size == 0 { fail DbErr.Full; }
     return p+size
 }
 
-func decode(s: []u8) -> !void {
-    if s.len < 8 || wire.WireGetU32LE(s,4) != 0x33564444 { fail 22; }
+func decode(s: []u8) -> void ! (StmtErr | DbErr) {
+    if s.len < 8 || wire.WireGetU32LE(s,4) != 0x33564444 { fail DbErr.BadRecord; }
     let end = wire.WireGetU32LE(s, 0) as usize
-    if end < 8 || end > s.len { fail 22; }
+    if end < 8 || end > s.len { fail DbErr.BadRecord; }
     for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
     vector.VecReset()
     var p: usize = 8
     while p < end {
-        if p+2 > end { fail 22; }
+        if p+2 > end { fail DbErr.BadRecord; }
         let size = wire.WireGetU16LE(s, p) as usize
         p = p+2
-        if p+size > end { fail 22; }
+        if p+size > end { fail DbErr.BadRecord; }
         applyRecord(10, s[p..p+size])?
         p = p+size
     }
     for j in 0..64 {
         db.vecSize[j] = 0
-        if p+2 > s.len { fail 22; }
+        if p+2 > s.len { fail DbErr.BadRecord; }
         let n = wire.WireGetU16LE(s, p) as usize
         p = p+2
-        if p+n > s.len { fail 22; }
+        if p+n > s.len { fail DbErr.BadRecord; }
         if n > 0 { applyRecord(8, s[p..p+n])?; }
         p = p+n
     }
-    if storage.TblSnapshotDecode(s[p..s.len]) != 0 { fail 22; }
+    if storage.TblSnapshotDecode(s[p..s.len]) != 0 { fail DbErr.BadRecord; }
 }
 
-func checkpoint() -> !void uses /fs:rw {
+func checkpoint() -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
     let n = encode()?
     storage.WalCompactCheckpoint(dataDir, "state.snap", db.commit_lsn, snapshot[0..n])?
 }
 
-func recover() -> !void uses /fs:rw {
+func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
     let _fd = storage.WalOpenMode(dataDir,peerCount > 0)?
-    if peerCount > 0 && storage.WalCorruptSkipped() > 0 { storage.WalClose(); fail 7101; }
+    if peerCount > 0 && storage.WalCorruptSkipped() > 0 { storage.WalClose(); fail StartErr.DamagedLog; }
     db.term = storage.RaftLoadMeta(&mut votedFor)?
     var committed = storage.WalDurableLSN()
     if peerCount > 0 { committed = storage.RaftLoadCommit()?; }
@@ -341,7 +389,7 @@ func recover() -> !void uses /fs:rw {
         if kind == 5 && storage.WalBaseLSN() == 0 && seq == 1 && n == 0 && payload.len >= 9 && !validKV(payload) {
             let k = wire.WireGetU32LE(payload,0) as u64
             let v = wire.WireGetU32LE(payload,4) as u64
-            if k > 0 && k+v+8 == (payload.len as u64) { fail 7103; }
+            if k > 0 && k+v+8 == (payload.len as u64) { fail StartErr.OldRecords; }
         }
         if seq > committed { break; }
         applyEntry(kind,payload)?
@@ -423,24 +471,24 @@ func skipParens(s: []u8) -> bool {
     return true
 }
 
-func defineTable(s: []u8) -> !void {
+func defineTable(s: []u8) -> void ! StmtErr {
     var ifne = false
     if take(s, b"if") {
-        if !take(s, b"not") || !take(s, b"exists") { fail 22; }
+        if !take(s, b"not") || !take(s, b"exists") { fail StmtErr.Syntax; }
         ifne = true
     }
     let name = nextToken(s)
-    if !take(s, b"(") { fail 22; }
+    if !take(s, b"(") { fail StmtErr.Syntax; }
     let tid = storage.TblCreate(name, ifne)
-    if tid < 0 { fail 22; }
+    if tid < 0 { fail StmtErr.Refused; }
     while true {
         if take(s, b"primary") {
-            if !take(s, b"key") || !skipParens(s) { fail 22; }
+            if !take(s, b"key") || !skipParens(s) { fail StmtErr.Syntax; }
             if !take(s, b",") { break; }
             continue
         }
         if take(s, b"check") {
-            if !skipParens(s) { fail 22; }
+            if !skipParens(s) { fail StmtErr.Syntax; }
             if !take(s, b",") { break; }
             continue
         }
@@ -450,71 +498,72 @@ func defineTable(s: []u8) -> !void {
         if wire.PgwEq(typ,b"int") || wire.PgwEq(typ,b"integer") || wire.PgwEq(typ,b"bigint") { code = 1; }
         else if wire.PgwEq(typ,b"float") || wire.PgwEq(typ,b"real") { code = 3; }
         else if wire.PgwEq(typ,b"bool") || wire.PgwEq(typ,b"boolean") { code = 4; }
-        else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"varchar") && !wire.PgwEq(typ,b"datetime") && !wire.PgwEq(typ,b"timestamp") && !wire.PgwEq(typ,b"json") && !wire.PgwEq(typ,b"blob") { fail 22; }
+        else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"varchar") && !wire.PgwEq(typ,b"datetime") && !wire.PgwEq(typ,b"timestamp") && !wire.PgwEq(typ,b"json") && !wire.PgwEq(typ,b"blob") { fail StmtErr.BadType; }
         var pk = false
         while true {
             if take(s, b"primary") {
-                if !take(s, b"key") { fail 22; }
+                if !take(s, b"key") { fail StmtErr.Syntax; }
                 pk = true
                 take(s, b"autoincrement")
             } else if take(s, b"not") {
-                if !take(s, b"null") { fail 22; }
+                if !take(s, b"null") { fail StmtErr.Syntax; }
             } else if take(s, b"unique") {
             } else if take(s, b"default") {
                 if !skipParens(s) {
                     let _d = nextToken(s)
-                    if eof { fail 22; }
+                    if eof { fail StmtErr.Syntax; }
                 }
             } else if take(s, b"check") {
-                if !skipParens(s) { fail 22; }
+                if !skipParens(s) { fail StmtErr.Syntax; }
             } else { break; }
         }
-        if storage.TblAddCol(tid,col,code,pk) < 0 { fail 22; }
+        if storage.TblAddCol(tid,col,code,pk) < 0 { fail StmtErr.Refused; }
         if !take(s,b",") { break; }
     }
-    if !take(s,b")") || !done(s) { fail 22; }
+    if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
 }
 
-func checkValue(tid: i32, cid: i32, v: []u8) -> !i64 {
+func checkValue(tid: i32, cid: i32, v: []u8) -> i64 ! StmtErr {
     let oid = storage.TblColPgOid(tid,cid)
     var integer: i64 = 0
     if oid == 20 { integer = signed(v)?; }
     if oid == 700 { let _float = decimal(v)?; }
-    if oid == 16 && !wire.PgwEq(v,b"true") && !wire.PgwEq(v,b"false") && !storage.TblEqual(v,b"0") && !storage.TblEqual(v,b"1") { fail 22; }
+    if oid == 16 && !wire.PgwEq(v,b"true") && !wire.PgwEq(v,b"false") && !storage.TblEqual(v,b"0") && !storage.TblEqual(v,b"1") { fail StmtErr.BadValue; }
     return integer
 }
 
-func insertRow(s: []u8) -> !void {
+func insertRow(s: []u8) -> void ! (StmtErr | DbErr) {
     let tid = storage.TblFind(nextToken(s))
-    if tid < 0 { fail 22; }
+    if tid < 0 { fail StmtErr.NoTable; }
     var cols: [32]i32
     var count: usize = 0
     if take(s,b"(") {
         while true {
-            if count >= 32 { fail 22; }
+            if count >= 32 { fail StmtErr.NoColumn; }
             let cid = storage.TblFindCol(tid,nextToken(s))
-            if cid < 0 { fail 22; }
-            for j in 0..count { if cols[j] == cid { fail 22; } }
+            if cid < 0 { fail StmtErr.NoColumn; }
+            for j in 0..count { if cols[j] == cid { fail StmtErr.RepeatedColumn; } }
             cols[count] = cid
             count = count+1
             if !take(s,b",") { break; }
         }
-        if !take(s,b")") { fail 22; }
+        if !take(s,b")") { fail StmtErr.Syntax; }
     } else {
         while count < 32 && storage.TblColPgOid(tid,count as i32) != 0 {
             cols[count] = count as i32
             count = count+1
         }
     }
-    if !take(s,b"values") || !take(s,b"(") { fail 22; }
+    if !take(s,b"values") || !take(s,b"(") { fail StmtErr.Syntax; }
     let start = cursor
     let primary = storage.TblPrimaryColumn(tid)
     var pk: i64 = storage.TblRowCount(tid) as i64
     var found: bool = false
     for i in 0..count {
-        if i > 0 && !take(s,b",") { fail 22; }
+        if i > 0 && !take(s,b",") { fail StmtErr.Syntax; }
         let v = nextToken(s)
-        if eof || v.len > storage.TBL_VAL_CAP || (!quoted && punctuation(v[0])) { fail 22; }
+        if eof || (!quoted && punctuation(v[0])) { fail StmtErr.Syntax; }
+        if v.len > storage.TBL_VAL_CAP { fail StmtErr.TooLong; }
         let isNull = !quoted && wire.PgwEq(v, b"null")
         var integer: i64 = 0
         if !isNull { integer = checkValue(tid,cols[i],v)?; }
@@ -524,43 +573,46 @@ func insertRow(s: []u8) -> !void {
             else { pk = storage.TxHashBytes(v) as i64; }
         }
     }
-    if (primary >= 0 && !found) || !take(s,b")") || !done(s) { fail 22; }
+    if primary >= 0 && !found { fail StmtErr.MissingKey; }
+    if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
     var row: i32 = -1
     if primary < 0 { row = storage.TblInsertAuto(tid); }
     else { row = storage.TblInsert(tid,pk); }
-    if row == -storage.TBL_ERR_DUP_PK { fail 23505; }
-    if row == -storage.TBL_ERR_FULL { fail 28; }
-    if row < 0 { fail 22; }
+    if row == -storage.TBL_ERR_DUP_PK { fail DbErr.Duplicate; }
+    if row == -storage.TBL_ERR_FULL { fail DbErr.Full; }
+    if row < 0 { fail StmtErr.Refused; }
     cursor = start
     for i in 0..count {
         if i > 0 { take(s,b","); }
         let v = nextToken(s)
         if !quoted && wire.PgwEq(v, b"null") {
-            if storage.TblSetCell(row,cols[i],b"") != 0 { fail 22; }
+            if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused; }
         } else {
-            if storage.TblSetCell(row,cols[i],v) != 0 { fail 22; }
+            if storage.TblSetCell(row,cols[i],v) != 0 { fail StmtErr.Refused; }
         }
     }
 }
 
 // Resolve all assignments and collect matches before moving any index entry.
-func editRows(s: []u8, deleting: bool) -> !void {
-    if deleting && !take(s,b"from") { fail 22; }
+func editRows(s: []u8, deleting: bool) -> void ! (StmtErr | DbErr) {
+    if deleting && !take(s,b"from") { fail StmtErr.Syntax; }
     let tid = storage.TblFind(nextToken(s))
-    if tid < 0 { fail 22; }
+    if tid < 0 { fail StmtErr.NoTable; }
     var cols: [32]i32
     var count: usize = 0
     var used: usize = 0
     var rekey = false
     var pk: i64 = 0
     if !deleting {
-        if !take(s,b"set") { fail 22; }
+        if !take(s,b"set") { fail StmtErr.Syntax; }
         while true {
             let cid = storage.TblFindCol(tid,nextToken(s))
-            if count == 32 || cid < 0 || !take(s,b"=") { fail 22; }
-            for i in 0..count { if cols[i] == cid { fail 22; } }
+            if count == 32 || cid < 0 { fail StmtErr.NoColumn; }
+            if !take(s,b"=") { fail StmtErr.Syntax; }
+            for i in 0..count { if cols[i] == cid { fail StmtErr.RepeatedColumn; } }
             let v = nextToken(s)
-            if eof || v.len > storage.TBL_VAL_CAP || (!quoted && punctuation(v[0])) { fail 22; }
+            if eof || (!quoted && punctuation(v[0])) { fail StmtErr.Syntax; }
+            if v.len > storage.TBL_VAL_CAP { fail StmtErr.TooLong; }
             let isNull = !quoted && wire.PgwEq(v, b"null")
             var integer: i64 = 0
             if !isNull { integer = checkValue(tid,cid,v)?; }
@@ -571,7 +623,7 @@ func editRows(s: []u8, deleting: bool) -> !void {
             }
             var storeVal = v
             if isNull { storeVal = b""; }
-            if used + storeVal.len > editBuf.len { fail 28; }
+            if used + storeVal.len > editBuf.len { fail DbErr.Full; }
             cols[count] = cid
             editOff[count] = used
             editLen[count] = storeVal.len
@@ -582,45 +634,47 @@ func editRows(s: []u8, deleting: bool) -> !void {
     }
     if take(s,b"where") {
         let filter = storage.TblFindCol(tid,nextToken(s))
-        if filter < 0 || !take(s,b"=") { fail 22; }
+        if filter < 0 { fail StmtErr.NoColumn; }
+        if !take(s,b"=") { fail StmtErr.Syntax; }
         let val = nextToken(s)
-        if eof || (!quoted && punctuation(val[0])) { fail 22; }
+        if eof || (!quoted && punctuation(val[0])) { fail StmtErr.Syntax; }
         affected = storage.TblSelectEq(tid,filter,val,queryRows) as usize
     } else { affected = storage.TblScan(tid,queryRows); }
-    if !done(s) { fail 22; }
-    if rekey && affected > 1 { fail 23505; }
+    if !done(s) { fail StmtErr.Syntax; }
+    if rekey && affected > 1 { fail DbErr.Duplicate; }
     for j in 0..affected {
         let row = queryRows[j] as usize
         if deleting { storage.TblDeleteRow(row); }
         else {
-            if rekey && storage.TblRekey(row,pk) != 0 { fail 23505; }
+            if rekey && storage.TblRekey(row,pk) != 0 { fail DbErr.Duplicate; }
             for k in 0..count {
                 let start = editOff[k]
-                if storage.TblSetCell(row as i32,cols[k],editBuf[start..start+editLen[k]]) != 0 { fail 22; }
+                if storage.TblSetCell(row as i32,cols[k],editBuf[start..start+editLen[k]]) != 0 { fail StmtErr.Refused; }
             }
         }
     }
 }
 
-func mutateTable(s: []u8) -> !void {
+func mutateTable(s: []u8) -> void ! (StmtErr | DbErr) {
     cursor = 0
     if take(s,b"create") {
         if take(s,b"table") { defineTable(s)?; }
         else if take(s,b"index") {
             let name = nextToken(s)
-            if !take(s,b"on") { fail 22; }
+            if !take(s,b"on") { fail StmtErr.Syntax; }
             let t = storage.TblFind(nextToken(s))
-            if !take(s,b"(") { fail 22; }
+            if !take(s,b"(") { fail StmtErr.Syntax; }
             let c = storage.TblFindCol(t,nextToken(s))
-            if !take(s,b")") || !done(s) || storage.TblCreateIndex(name,t,c,false) < 0 { fail 22; }
-        } else { fail 22; }
+            if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
+            if storage.TblCreateIndex(name,t,c,false) < 0 { fail StmtErr.Refused; }
+        } else { fail StmtErr.Syntax; }
     } else if take(s,b"update") { editRows(s,false)?; }
     else if take(s,b"delete") { editRows(s,true)?; }
     else if take(s,b"insert") && take(s,b"into") { insertRow(s)?; }
-    else { fail 22; }
+    else { fail StmtErr.Syntax; }
 }
 
-func decimal(s: []u8) -> !f32 {
+func decimal(s: []u8) -> f32 ! StmtErr {
     var v: f32 = 0.0f32
     var scale: f32 = 1.0f32
     var dot: bool = false
@@ -630,35 +684,38 @@ func decimal(s: []u8) -> !f32 {
         if i == 0 && s[i] == 45 { neg = true; }
         else if !dot && s[i] == 46 { dot = true; }
         else {
-            if s[i] < 48 || s[i] > 57 || count >= 16 { fail 22; }
+            if s[i] < 48 || s[i] > 57 || count >= 16 { fail StmtErr.BadValue; }
             v = v*10.0f32+((s[i]-48) as f32)
             count = count+1
             if dot { scale = scale*10.0f32; }
         }
     }
-    if count == 0 { fail 22; }
+    if count == 0 { fail StmtErr.BadValue; }
     if neg { return -v/scale; }
     return v/scale
 }
 
-func upsert(s: []u8, validateOnly: bool) -> !void {
+func upsert(s: []u8, validateOnly: bool) -> void ! StmtErr {
     cursor = 0
     take(s,b"select")
-    if s.len > 1024 || !take(s,b"vec_upsert") || !take(s,b"(") { fail 22; }
+    if s.len > 1024 { fail StmtErr.TooLong; }
+    if !take(s,b"vec_upsert") || !take(s,b"(") { fail StmtErr.Syntax; }
     let id = number(nextToken(s))?
-    if id >= 64 || !take(s,b",") { fail 22; }
+    if id >= 64 { fail StmtErr.BadValue; }
+    if !take(s,b",") { fail StmtErr.Syntax; }
     let norm = decimal(nextToken(s))?
-    if norm < 0.0f32 || !take(s,b",") { fail 22; }
+    if norm < 0.0f32 { fail StmtErr.BadValue; }
+    if !take(s,b",") { fail StmtErr.Syntax; }
     let meta = number(nextToken(s))?
-    if !take(s,b",") || !take(s,b"[") { fail 22; }
+    if !take(s,b",") || !take(s,b"[") { fail StmtErr.Syntax; }
     var codes: [32]u8
     for i in 0..32 {
-        if i > 0 && !take(s,b",") { fail 22; }
+        if i > 0 && !take(s,b",") { fail StmtErr.Syntax; }
         let c = number(nextToken(s))?
-        if c > 15 { fail 22; }
+        if c > 15 { fail StmtErr.BadValue; }
         codes[i] = c as u8
     }
-    if !take(s,b"]") || !take(s,b")") || !done(s) { fail 22; }
+    if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
     if validateOnly { return; }
     vector.VecPut(id as u32,codes,norm,meta)
     if preview {
@@ -675,19 +732,19 @@ func validKV(s: []u8) -> bool {
     return p <= 65 && p <= s.len && s.len-p <= 256
 }
 
-func applyRecord(kind: u8, s: []u8) -> !void {
+func applyRecord(kind: u8, s: []u8) -> void ! (StmtErr | DbErr) {
     if kind == 7 { mutateTable(s)?; }
     else if kind == 8 { upsert(s,false)?; }
     else {
         var start: usize = 0
         if kind == 10 || kind == 11 { start = 8; }
-        else if kind != 5 && kind != 6 { fail 22; }
-        if s.len <= start || !validKV(s[start..s.len]) { fail 22; }
+        else if kind != 5 && kind != 6 { fail DbErr.BadRecord; }
+        if s.len <= start || !validKV(s[start..s.len]) { fail DbErr.BadRecord; }
         let p = start+1+(s[start] as usize)
         let key = s[start+1..p]
         let i = lookup(key)
         if kind == 5 || kind == 10 {
-            if i >= KV_CAP { fail 28; }
+            if i >= KV_CAP { fail DbErr.Full; }
             if preview { rememberKV(i)?; }
             put(i,key,s[p..s.len])
             if kind == 10 { db.expiresMs[i] = wire.WireGetU64LE(s,0); }
@@ -700,7 +757,7 @@ func applyRecord(kind: u8, s: []u8) -> !void {
 }
 
 // This batch was validated under the same lock before its WAL append.
-func persistVectors(s: []u8) -> !void {
+func persistVectors(s: []u8) -> void ! StmtErr {
     var p: usize = 0
     while p < s.len {
         let end = p+3+(wire.WireGetU16LE(s,p+1) as usize)
@@ -709,12 +766,12 @@ func persistVectors(s: []u8) -> !void {
     }
 }
 
-func applyBatch(s: []u8) -> !void {
+func applyBatch(s: []u8) -> void ! (StmtErr | DbErr) {
     var p: usize = 0
     while p < s.len {
-        if p+3 > s.len { fail 22; }
+        if p+3 > s.len { fail DbErr.BadRecord; }
         let end = p+3+(wire.WireGetU16LE(s,p+1) as usize)
-        if end > s.len { fail 22; }
+        if end > s.len { fail DbErr.BadRecord; }
         applyRecord(s[p],s[p+3..end])?
         p = end
     }
@@ -789,6 +846,14 @@ func readOnly(k: u8) -> bool {
     return k == wire.RespPing || k == wire.RespGet || k == wire.RespMGet
 }
 
+// The only place that turns an error into a RESP error text.
+func respRefused(r: void ! (StmtErr | DbErr | storage.WalErr | Errno), text: []u8, mut out: []mut u8) -> usize {
+    return match r {
+        DbErr.NoQuorum => wire.RespError(out,b"no quorum"),
+        _ => wire.RespError(out,text),
+    }
+}
+
 func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
     let k = cmd.Kind
     if readOnly(k) { return respRead(s,cmd,out); }
@@ -826,16 +891,14 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
     if k == wire.RespExpire || k == wire.RespPExpire {
         if !hit { return wire.RespInteger(out,0); }
         let changed = writeTimedKV(11,key,b"",now+cmd.Millis)
-        if changed.err == 113 { return wire.RespError(out,b"no quorum"); }
-        if changed.err != 0 { return wire.RespError(out,b"expire failed"); }
+        if changed.err != 0 { return respRefused(changed,b"expire failed",out); }
         return wire.RespInteger(out,1)
     }
     var kind: u8 = 5
     var deadline: u64 = 0
     if k == 4 {
         let removed = writeKV(6,key,b"")
-        if removed.err == 113 { return wire.RespError(out,b"no quorum"); }
-        if removed.err != 0 { return wire.RespError(out,b"delete failed"); }
+        if removed.err != 0 { return respRefused(removed,b"delete failed",out); }
         if hit { return wire.RespInteger(out,1); }
         return wire.RespInteger(out,0)
     }
@@ -849,14 +912,12 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
         let end = wire.RespInteger(out,n)
         if hit && db.expiresMs[i] != 0 { kind = 10; deadline = db.expiresMs[i]; }
         let added = writeTimedKV(kind,key,out[1..end-2],deadline)
-        if added.err == 113 { return wire.RespError(out,b"no quorum"); }
-        if added.err != 0 { return wire.RespError(out,b"increment failed"); }
+        if added.err != 0 { return respRefused(added,b"increment failed",out); }
         return end
     }
     if cmd.Millis > 0 { kind = 10; deadline = now+cmd.Millis; }
     let saved = writeTimedKV(kind,key,s[cmd.Start[2]..cmd.End[2]],deadline)
-    if saved.err == 113 { return wire.RespError(out,b"no quorum"); }
-    if saved.err != 0 { return wire.RespError(out,b"write failed"); }
+    if saved.err != 0 { return respRefused(saved,b"write failed",out); }
     return wire.RespOK(out)
 }
 
@@ -949,20 +1010,21 @@ func status(mut out: []mut u8) -> usize {
     return selected(out,p,12)
 }
 
-func search(s: []u8, mut out: []mut u8) -> !usize {
-    if !take(s,b"(") { fail 22; }
+func search(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
+    if !take(s,b"(") { fail StmtErr.Syntax; }
     let mask = number(nextToken(s))?
-    if !take(s,b",") { fail 22; }
+    if !take(s,b",") { fail StmtErr.Syntax; }
     let k = number(nextToken(s))?
-    if k == 0 || k > 64 || !take(s,b",") || !take(s,b"[") { fail 22; }
+    if k == 0 || k > 64 { fail StmtErr.BadValue; }
+    if !take(s,b",") || !take(s,b"[") { fail StmtErr.Syntax; }
     var n: usize = 0
     while true {
-        if n >= 512 { fail 22; }
+        if n >= 512 { fail StmtErr.BadValue; }
         lut[n] = decimal(nextToken(s))?
         n = n+1
         if !take(s,b",") { break; }
     }
-    if !take(s,b"]") || !take(s,b")") || !done(s) { fail 22; }
+    if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
     // Accept either a full ADC table or 32 weights for centered codes.
     if n == 32 {
         while n > 0 {
@@ -970,7 +1032,7 @@ func search(s: []u8, mut out: []mut u8) -> !usize {
             let weight = lut[n]
             for j in 0..16 { lut[n*16+j] = weight*((j as f32)-7.5f32); }
         }
-    } else if n != 512 { fail 22; }
+    } else if n != 512 { fail StmtErr.BadValue; }
     var ids: [64]u32
     var scores: [64]f32
     let count = vector.VecScoreMipsFiltered(lut,mask,ids[0..k as usize],scores[0..k as usize])
@@ -983,7 +1045,7 @@ func search(s: []u8, mut out: []mut u8) -> !usize {
         let offset = p
         p = p+4
         if v < 0.0f32 { out[p] = 45; p = p+1; v = -v; }
-        if !(v < 1.0e12f32) { fail 22; }
+        if !(v < 1.0e12f32) { fail StmtErr.BadValue; }
         let scaled = (v*1000000.0f32+0.5f32) as u64
         p = digits(out,p,scaled/1000000)
         out[p] = 46
@@ -996,8 +1058,8 @@ func search(s: []u8, mut out: []mut u8) -> !usize {
     return selected(out,p,count as usize)
 }
 
-func track(tx: i32, kind: u8, hash: u64) -> !void {
-    if tx >= 0 && storage.TxReadTrack(tx,kind,0,hash) != 0 { fail 28; }
+func track(tx: i32, kind: u8, hash: u64) -> void ! DbErr {
+    if tx >= 0 && storage.TxReadTrack(tx,kind,0,hash) != 0 { fail DbErr.Full; }
 }
 
 func stripQual(s: []u8) -> []u8 {
@@ -1049,20 +1111,20 @@ func (order: &RowOrder) less(a: u32, b: u32) -> bool {
     return joinRight[a] < joinRight[b]
 }
 
-func orderRows(s: []u8, left: i32, right: i32, n: usize) -> !usize {
+func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | DbErr) {
     var order: RowOrder
     let ordered = take(s,b"order")
     if ordered {
-        if !take(s,b"by") { fail 22; }
+        if !take(s,b"by") { fail StmtErr.Syntax; }
         let token = nextToken(s)
         let name = stripQual(token)
         var tid = left
         if token.len != name.len {
             tid = storage.TblFind(token[0..token.len-name.len-1])
-            if tid < 0 || (tid != left && tid != right) { fail 22; }
+            if tid < 0 || (tid != left && tid != right) { fail StmtErr.NoTable; }
         } else if storage.TblFindCol(left,name) < 0 { tid = right; }
         order.col = storage.TblFindCol(tid,name)
-        if order.col < 0 { fail 22; }
+        if order.col < 0 { fail StmtErr.NoColumn; }
         order.joined = right >= 0
         order.rightSide = tid == right
         order.numeric = storage.TblColPgOid(tid,order.col) == 20
@@ -1074,25 +1136,26 @@ func orderRows(s: []u8, left: i32, right: i32, n: usize) -> !usize {
         let limit = number(nextToken(s))?
         if limit < (n as u64) { count = limit as usize; }
     }
-    if !done(s) { fail 22; }
+    if !done(s) { fail StmtErr.Syntax; }
     if describing { return 0; }
     for i in 0..n { positions[i] = i as u32; }
     if ordered && count > 0 {
         // Break ties by physical row IDs, including both sides of a join.
         // A short LIMIT only needs a heap of the requested positions.
         if count <= n/4 {
-            if !sort.PartialSortBy(&order,positions[0..n],count) { fail 28; }
-        } else if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail 28; }
+            if !sort.PartialSortBy(&order,positions[0..n],count) { fail DbErr.Full; }
+        } else if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail DbErr.Full; }
     }
     return count
 }
 
-func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mut u8) -> !usize {
+func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
     let rightName = nextToken(s)
     let rightTid = storage.TblFind(rightName)
-    if rightTid < 0 || !take(s,b"on") { fail 22; }
+    if rightTid < 0 { fail StmtErr.NoTable; }
+    if !take(s,b"on") { fail StmtErr.Syntax; }
     let ltok = stripQual(nextToken(s))
-    if !take(s,b"=") { fail 22; }
+    if !take(s,b"=") { fail StmtErr.Syntax; }
     let rtok = stripQual(nextToken(s))
     var lcid = storage.TblFindCol(leftTid,ltok)
     var rcid = storage.TblFindCol(rightTid,rtok)
@@ -1100,7 +1163,7 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
         lcid = storage.TblFindCol(leftTid,rtok)
         rcid = storage.TblFindCol(rightTid,ltok)
     }
-    if lcid < 0 || rcid < 0 { fail 22; }
+    if lcid < 0 || rcid < 0 { fail StmtErr.NoColumn; }
     var matches: usize = 0
     if !explain && !describing {
         matches = storage.TblSelectJoin(leftTid,lcid,rightTid,rcid,outer,joinLeft,joinRight) as usize
@@ -1115,28 +1178,28 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
     var rcols: usize = 0
     while lcols < 32 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
     while rcols < 32 && storage.TblColPgOid(rightTid,rcols as i32) != 0 { rcols = rcols+1; }
-    if 7 + (lcols+rcols)*128 + 64 > out.len { fail 28; }
+    if 7 + (lcols+rcols)*128 + 64 > out.len { fail DbErr.ReplyTooLarge; }
     var p = beginRow(out,0,84,lcols+rcols)
     for i in 0..lcols { p = column(out,p,storage.TblColumnName(leftTid,i as i32),storage.TblColPgOid(leftTid,i as i32)); }
     for j in 0..rcols { p = column(out,p,storage.TblColumnName(rightTid,j as i32),storage.TblColPgOid(rightTid,j as i32)); }
     be(out,1,p-1)
     for pos in 0..n {
         let r = positions[pos]
-        if p + 7 + (lcols+rcols)*4 + 64 > out.len { fail 28; }
+        if p + 7 + (lcols+rcols)*4 + 64 > out.len { fail DbErr.ReplyTooLarge; }
         let base = p
         p = beginRow(out,p,68,lcols+rcols)
         for i in 0..lcols {
             let size = storage.TblGetCell(joinLeft[r] as i32,i as i32,sqlCell)
-            if p + 4 + size + 64 > out.len { fail 28; }
+            if p + 4 + size + 64 > out.len { fail DbErr.ReplyTooLarge; }
             p = field(out,p,sqlCell[0..size])
         }
         for j in 0..rcols {
             if joinRight[r] < 0 {
-                if p + 4 + 64 > out.len { fail 28; }
+                if p + 4 + 64 > out.len { fail DbErr.ReplyTooLarge; }
                 be(out,p,0xffffffff); p = p+4;
             } else {
                 let size = storage.TblGetCell(joinRight[r],j as i32,sqlCell)
-                if p + 4 + size + 64 > out.len { fail 28; }
+                if p + 4 + size + 64 > out.len { fail DbErr.ReplyTooLarge; }
                 p = field(out,p,sqlCell[0..size])
             }
         }
@@ -1145,32 +1208,32 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
     return selected(out,p,n)
 }
 
-func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize uses /clock:ro {
+func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
     let start = cursor
     let star = take(s,b"*")
     var count: usize = 0
     if !star {
         while true {
-            if count >= 32 || nextToken(s).len == 0 { fail 22; }
+            if count >= 32 || nextToken(s).len == 0 { fail StmtErr.Syntax; }
             count = count+1
             if !take(s,b",") { break; }
         }
     }
-    if !take(s,b"from") { fail 22; }
+    if !take(s,b"from") { fail StmtErr.Syntax; }
     let name = nextToken(s)
     if wire.PgwEq(name,b"kv") {
-        if !take(s,b"where") || !take(s,b"k") || !take(s,b"=") { fail 22; }
+        if !take(s,b"where") || !take(s,b"k") || !take(s,b"=") { fail StmtErr.Syntax; }
         let key = nextToken(s)
-        if eof || !done(s) { fail 22; }
+        if eof || !done(s) { fail StmtErr.Syntax; }
         cursor = start
-        if !star && (count != 1 || !take(s,b"v")) { fail 22; }
+        if !star && (count != 1 || !take(s,b"v")) { fail StmtErr.Syntax; }
         track(tx,1,storage.TxHashBytes(key))?
         let slot = lookup(key)
         if liveKV(slot,nowMs()) { return single(out,b"v",valueAt(slot),true); }
         return single(out,b"v",b"",false)
     }
     let tid = storage.TblFind(name)
-    if tid < 0 { fail 22; }
+    if tid < 0 { fail StmtErr.NoTable; }
     track(tx,2,0)?
     let suffix = cursor
     let outer = take(s,b"left")
@@ -1191,7 +1254,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
         for i in 0..count {
             if i > 0 { take(s,b","); }
             cols[i] = storage.TblFindCol(tid,nextToken(s))
-            if cols[i] < 0 { fail 22; }
+            if cols[i] < 0 { fail StmtErr.NoColumn; }
         }
     }
     cursor = suffix
@@ -1199,9 +1262,10 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
     var filter: i32 = -1
     if take(s,b"where") {
         filter = storage.TblFindCol(tid,nextToken(s))
-        if filter < 0 || !take(s,b"=") { fail 22; }
+        if filter < 0 { fail StmtErr.NoColumn; }
+        if !take(s,b"=") { fail StmtErr.Syntax; }
         let val = nextToken(s)
-        if eof { fail 22; }
+        if eof { fail StmtErr.Syntax; }
         n = storage.TblSelectEq(tid,filter,val,queryRows) as usize
     } else { n = storage.TblScan(tid,queryRows); }
     n = orderRows(s,tid,-1,n)?
@@ -1211,7 +1275,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
         let size = storage.TblExplain(tid,filter,plan)
         return single(out,b"QUERY PLAN",plan[0..size],true)
     }
-    if 7 + count*128 + 64 > out.len { fail 28; }
+    if 7 + count*128 + 64 > out.len { fail DbErr.ReplyTooLarge; }
     var p = beginRow(out,0,84,count)
     for i in 0..count {
         p = column(out,p,storage.TblColumnName(tid,cols[i]),storage.TblColPgOid(tid,cols[i]))
@@ -1219,12 +1283,12 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
     be(out,1,p-1)
     for pos in 0..n {
         let r = positions[pos]
-        if p + 7 + count*4 + 64 > out.len { fail 28; }
+        if p + 7 + count*4 + 64 > out.len { fail DbErr.ReplyTooLarge; }
         let base = p
         p = beginRow(out,p,68,count)
         for j in 0..count {
             let size = storage.TblGetCell(queryRows[r] as i32,cols[j],sqlCell)
-            if p + 4 + size + 64 > out.len { fail 28; }
+            if p + 4 + size + 64 > out.len { fail DbErr.ReplyTooLarge; }
             p = field(out,p,sqlCell[0..size])
         }
         be(out,base+1,p-base-1)
@@ -1232,14 +1296,14 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> !usize u
     return selected(out,p,n)
 }
 
-func qirRead(s: []u8, mut out: []mut u8) -> !usize uses /clock:ro {
+func qirRead(s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
     var q: sql.QirQuery
-    if sql.DsqlParse(s,&mut q) != 0 && sql.DqlParse(s,&mut q) != 0 { fail 22; }
-    if q.is_write || sql.QirExec(&q,(clock.mono_ns() as u64)/1000000) < 0 { fail 22; }
+    if sql.DsqlParse(s,&mut q) != 0 && sql.DqlParse(s,&mut q) != 0 { fail StmtErr.Syntax; }
+    if q.is_write || sql.QirExec(&q,(clock.mono_ns() as u64)/1000000) < 0 { fail StmtErr.Refused; }
     var p = pairHeader(out,b"id",b"value")
     let count = sql.QirOutCount()
     for i in 0..count {
-        if p+64 > out.len { fail 28; }
+        if p+64 > out.len { fail DbErr.ReplyTooLarge; }
         let base = p
         p = beginRow(out,p,68,2)
         p = numeric(out,p,sql.QirOutID(i as u32))
@@ -1270,9 +1334,9 @@ var (
     stagedVectors: bool = false
 )
 
-func rememberKV(i: usize) -> !void {
+func rememberKV(i: usize) -> void ! DbErr {
     for j in 0..savedCount { if savedKV[j].slot == i { return; } }
-    if savedCount == 33 { fail 28; }
+    if savedCount == 33 { fail DbErr.Full; }
     savedKV[savedCount].slot = i
     savedKV[savedCount].deadline = db.expiresMs[i]
     savedKV[savedCount].state = db.state[i]
@@ -1283,7 +1347,7 @@ func rememberKV(i: usize) -> !void {
     savedCount = savedCount+1
 }
 
-func undoPreview() -> !void {
+func undoPreview() -> void ! StmtErr {
     storage.TblUndo()
     for j in 0..savedCount {
         let i = savedKV[j].slot
@@ -1304,18 +1368,18 @@ func undoPreview() -> !void {
     }
 }
 
-func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> !void uses /fs:rw {
-    if db.follower { fail 30; }
-    if describing { fail 22; }
+func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+    if db.follower { fail DbErr.NotLeader; }
+    if describing { fail StmtErr.Describing; }
     let p = clients[id].pending
     if clients[id].tx < 0 {
-        if payload.len > 65400 { fail 28; }
-    } else if p+3+payload.len > 65536 { fail 28; }
+        if payload.len > 65400 { fail DbErr.Full; }
+    } else if p+3+payload.len > 65536 { fail DbErr.Full; }
     if kind == 8 { upsert(payload,true)?; }
     else { applyEntry(kind,payload)?; }
     var tx = clients[id].tx
     if tx < 0 { tx = storage.TxBegin(); }
-    if tx < 0 { fail 28; }
+    if tx < 0 { fail DbErr.Full; }
     var staged: i32 = 0
     if kind == 9 {
         let victim = payload[4..4+(payload[3] as usize)]
@@ -1323,7 +1387,7 @@ func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> !void
     }
     if staged != 0 || storage.TxStagePut(tx,keyKind,0,hash,b"") != 0 {
         if clients[id].tx < 0 { storage.TxRollback(tx); }
-        fail 28
+        fail DbErr.Full
     }
     if clients[id].tx < 0 {
         certify(tx)?
@@ -1341,16 +1405,26 @@ func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> !void
     }
 }
 
-func statement(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
+// One arm for every variant: `match` has no arm for a whole enum.
+func refusesText(r: usize ! (StmtErr | DbErr)) -> bool {
+    return match r {
+        StmtErr.Syntax | StmtErr.NoTable | StmtErr.NoColumn | StmtErr.RepeatedColumn => true,
+        StmtErr.MissingKey | StmtErr.BadType | StmtErr.BadValue | StmtErr.TooLong => true,
+        StmtErr.Refused | StmtErr.InTransaction | StmtErr.Describing => true,
+        _ => false,
+    }
+}
+
+func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     let tx = clients[id].tx
     cursor = 0
     if take(s,b"show") && take(s,b"deltadb.status") && done(s) { return status(out); }
     cursor = 0
     if take(s,b"set") {
         let key = nextToken(s)
-        if eof || !take(s,b"=") { fail 22; }
+        if eof || !take(s,b"=") { fail StmtErr.Syntax; }
         let val = nextToken(s)
-        if eof || !done(s) { fail 22; }
+        if eof || !done(s) { fail StmtErr.Syntax; }
         var buf: [321]u8
         let n = packKV(buf,key,val)?
         if lookup(key) == KV_CAP {
@@ -1389,12 +1463,11 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /cl
     }
     if select {
         if take(s,b"version") {
-            if !take(s,b"(") || !take(s,b")") || !done(s) { fail 22; }
+            if !take(s,b"(") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
             return single(out,b"version",b"DeltaDB 0.4.0 (pure Kuda)",true)
         }
         let result = selectTable(s,tx,explain,out)
-        if result.err == 0 { return result.val; }
-        if result.err != 22 { fail 28; }
+        if !refusesText(result) { return result; }
     }
     return qirRead(s,out)?
 }
@@ -1406,12 +1479,12 @@ func rollback(id: usize) {
     clients[id].failed = false
 }
 
-func runQuery(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clock:ro {
+func runQuery(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     cursor = 0
     if take(s,b"begin") && done(s) {
-        if clients[id].tx >= 0 { fail 22; }
+        if clients[id].tx >= 0 { fail StmtErr.InTransaction; }
         clients[id].tx = storage.TxBegin()
-        if clients[id].tx < 0 { fail 28; }
+        if clients[id].tx < 0 { fail DbErr.Full; }
         return complete(out,0,b"BEGIN")
     }
     cursor = 0
@@ -1426,7 +1499,7 @@ func runQuery(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clo
         clients[id].tx = -1
         clients[id].pending = 0
         if tx >= 0 {
-            if pending > 0 && db.follower { storage.TxRollback(tx); fail 30; }
+            if pending > 0 && db.follower { storage.TxRollback(tx); fail DbErr.NotLeader; }
             certify(tx)?
             if pending > 0 {
                 let batch = clients[id].batch[0..pending]
@@ -1440,10 +1513,10 @@ func runQuery(id: usize, s: []u8, mut out: []mut u8) -> !usize uses /fs:rw, /clo
         }
         return complete(out,0,b"COMMIT")
     }
-    if clients[id].failed { fail 25; }
+    if clients[id].failed { fail DbErr.Aborted; }
     cursor = 0
     if take(s,b"checkpoint") && done(s) {
-        if clients[id].tx >= 0 { fail 22; }
+        if clients[id].tx >= 0 { fail StmtErr.InTransaction; }
         checkpoint()?
         return complete(out,0,b"CHECKPOINT")
     }
@@ -1464,35 +1537,53 @@ func pgQuery(id: usize, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock
         if restored.err != 0 { halted = true; return pgError(out,b"XX000",b"restore failed"); }
     } else { storage.TblRelease(); }
     if res.err == 0 { return res.val; }
-    return queryError(id,res.err,out)
+    return queryError(id,res,out)
 }
 
-func queryError(id: usize, err: i32, mut out: []mut u8) -> usize {
+// The only place that turns an error into a SQLSTATE. The error code itself
+// depends on the build and never leaves the program.
+func queryError(id: usize, r: usize ! (StmtErr | DbErr | storage.WalErr | Errno), mut out: []mut u8) -> usize {
     clients[id].failed = clients[id].tx >= 0
-    if err == 23505 { return pgError(out,b"23505",b"duplicate primary key"); }
-    if err == 40001 { return pgError(out,b"40001",b"serialization failure"); }
-    if err == 113 { return pgError(out,b"58030",b"no quorum"); }
-    if err == 30 { return pgError(out,b"25006",b"write requires leader"); }
-    if err == 25 { return pgError(out,b"25P02",b"transaction aborted"); }
-    if err == 28 { return pgError(out,b"53100",b"capacity exceeded"); }
-    if err != 22 { return pgError(out,b"58030",b"storage failure"); }
+    return match r {
+        Result.Ok(size) => size,
+        DbErr.Duplicate => pgError(out,b"23505",b"duplicate primary key"),
+        DbErr.Conflict => pgError(out,b"40001",b"serialization failure"),
+        DbErr.NoQuorum => pgError(out,b"58030",b"no quorum"),
+        DbErr.NotLeader => pgError(out,b"25006",b"write requires leader"),
+        DbErr.Aborted => pgError(out,b"25P02",b"transaction aborted"),
+        DbErr.Full | DbErr.ReplyTooLarge => pgError(out,b"53100",b"capacity exceeded"),
+        .Errno(code) => systemError(code,out),
+        DbErr.Halted | DbErr.LostEntry | DbErr.BadRecord => pgError(out,b"58030",b"storage failure"),
+        StmtErr.Syntax | StmtErr.NoTable | StmtErr.NoColumn | StmtErr.RepeatedColumn => badStatement(out),
+        StmtErr.MissingKey | StmtErr.BadType | StmtErr.BadValue | StmtErr.TooLong => badStatement(out),
+        StmtErr.Refused | StmtErr.InTransaction | StmtErr.Describing => badStatement(out),
+        _ => pgError(out,b"58030",b"storage failure"), // storage.WalErr
+    }
+}
+
+func badStatement(mut out: []mut u8) -> usize {
     return pgError(out,b"42601",b"invalid or unsupported statement")
 }
 
-func send(fd: i32, data: []u8) -> !void uses /net/tcp:rw {
+func systemError(code: i32, mut out: []mut u8) -> usize {
+    if code == 28 { return pgError(out,b"53100",b"capacity exceeded"); } // no space on the disk
+    return pgError(out,b"58030",b"storage failure")
+}
+
+func send(fd: i32, data: []u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw {
     var p: usize = 0
     while p < data.len {
         let n = net.write(fd,data[p..data.len])?
-        if n == 0 { fail 5; }
+        if n == 0 { fail LinkErr.Closed; }
         p = p+n
     }
 }
 
-func receive(fd: i32, mut dst: []mut u8) -> !void uses /net/tcp:rw, /clock:ro {
+func receive(fd: i32, mut dst: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < dst.len {
         let n = net.read_timeout(fd,dst[p..dst.len],60000)?
-        if n == 0 { fail 5; }
+        if n == 0 { fail LinkErr.Closed; }
         p = p+n
     }
 }
@@ -1527,15 +1618,15 @@ func pgPasswordValid(frame: []u8, mut scratch: []mut u8) -> bool {
     return passwordMatches(frame[5..frame.len-1],scratch)
 }
 
-func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     while true {
         receive(fd,buf[0..4])?
         let n = readBE(buf,0)
-        if n < 8 || n > buf.len { fail 22; }
+        if n < 8 || n > buf.len { fail LinkErr.BadLength; }
         receive(fd,buf[4..n])?
         let code = readBE(buf,4)
         if code == 196608 { break; }
-        if code != 80877103 || n != 8 { fail 22; }
+        if code != 80877103 || n != 8 { fail LinkErr.BadStartup; }
         send(fd,b"N")?
     }
     if passwordSet {
@@ -1558,7 +1649,7 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
     while true {
         receive(fd,buf[0..5])?
         let n = readBE(buf,1)
-        if n < 4 || n >= buf.len { fail 22; }
+        if n < 4 || n >= buf.len { fail LinkErr.BadLength; }
         if buf[0] == 88 { break; }
         receive(fd,buf[5..n+1])?
         var size: usize = 0
@@ -1568,8 +1659,8 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
         let before = storage.WalDurableLSN()
         size = pgMessage(id,buf[0],buf[5..n+1],out)
         if peerCount > 0 && storage.WalDurableLSN() > before {
-            let err = confirmWrite(lock)
-            if err != 0 { size = queryError(id,err,out); }
+            let done = confirmWrite(lock)
+            if done.err != 0 { size = queryError(id,done,out); }
         }
         if peerCount > 0 { gate <- permit; }
         size = pgFinish(id,buf[0],size,out)
@@ -1605,7 +1696,7 @@ func endRead(lock: chan<u8>) {
     }
 }
 
-func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var authed = !passwordSet
     var size: usize = 0
     var cmd: wire.RespCommand
@@ -1680,10 +1771,8 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
             if halted { len = wire.RespError(dst,b"storage failure"); }
             else { len = resp(buf[p..size],&cmd,dst); }
             if peerCount > 0 && storage.WalDurableLSN() > before {
-                let err = confirmWrite(lock)
-                if err == 30 { len = wire.RespReadonly(dst,b"write requires leader"); }
-                else if err == 113 { len = wire.RespError(dst,b"no quorum"); }
-                else if err != 0 { len = wire.RespError(dst,b"storage failure"); }
+                let done = confirmWrite(lock)
+                if done.err != 0 { len = respUnconfirmed(done,dst); }
             }
             if peerCount > 0 { gate <- permit; }
             lock <- token
@@ -1698,6 +1787,14 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
     }
 }
 
+func respUnconfirmed(r: usize ! (StmtErr | DbErr | storage.WalErr | Errno), mut out: []mut u8) -> usize {
+    return match r {
+        DbErr.NotLeader => wire.RespReadonly(out,b"write requires leader"),
+        DbErr.NoQuorum => wire.RespError(out,b"no quorum"),
+        _ => wire.RespError(out,b"storage failure"),
+    }
+}
+
 func electionTimeoutNs() -> u64 {
     return ((180 + (node % 5) * 160) as u64) * 1000000
 }
@@ -1707,7 +1804,7 @@ func peerAddr(p: usize) -> str {
 }
 
 // Term and vote transitions become visible only after directory sync.
-func stepDown(term: u64) -> !void uses /fs:rw, /clock:ro {
+func stepDown(term: u64) -> void ! (storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     storage.RaftSaveMeta(term,0)?
     db.term = term
     votedFor = 0
@@ -1716,7 +1813,7 @@ func stepDown(term: u64) -> !void uses /fs:rw, /clock:ro {
     electionDeadline = (clock.mono_ns() as u64)+electionTimeoutNs()
 }
 
-func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, commit: u64, payload: []u8) -> !u8 uses /fs:rw, /clock:ro {
+func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, commit: u64, payload: []u8) -> u8 ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     if term < db.term { return 0; }
     if term > db.term { stepDown(term)?; }
     if from == 0 || from == node || logTerm > term { return 0; }
@@ -1784,25 +1881,25 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
     return 1
 }
 
-func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var h: [56]u8
     let n = raft.RaftReceive(fd,5000,h,rpc)?
     if h[5] == 4 { return; }
     let index = wire.WireGetU64LE(h,32)
     let logTerm = wire.WireGetU64LE(h,40)
     let token = <-lock
-    if halted { lock <- token; fail 5; }
+    if halted { lock <- token; fail DbErr.Halted; }
     let res = applyRaftRequest(h[5],wire.WireGetU64LE(h,16),wire.WireGetU64LE(h,24),index,logTerm,wire.WireGetU64LE(h,48),rpc[0..n as usize])
     if res.err != 0 {
         halted = true
         lock <- token
-        fail res.err
     }
+    let vote = res?
     var reply: [1]u8
-    reply[0] = res.val
+    reply[0] = vote
     var matched = index
     var matchedTerm = logTerm
-    if res.val == 1 && h[5] == 2 && n > 0 {
+    if vote == 1 && h[5] == 2 && n > 0 {
         matched = index+1
         matchedTerm = wire.WireGetU64LE(rpc,0)
     }
@@ -1812,32 +1909,32 @@ func raftSession(fd: i32, lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, 
     raft.RaftNetSendFrame(fd,4,current,node,matched,matchedTerm,committed,reply)?
 }
 
-func exchange(p: usize, kind: u8, term: u64, index: u64, logTerm: u64, commit: u64, data: []u8, mut h: []mut u8) -> !u8 uses /net/tcp:rw, /clock:ro {
-    if h.len != 56 { fail 22; }
+func exchange(p: usize, kind: u8, term: u64, index: u64, logTerm: u64, commit: u64, data: []u8, mut h: []mut u8) -> u8 ! (raft.RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
+    if h.len != 56 { fail raft.RpcErr.BadHeader; }
     let fd = raft.RaftNetDial(peerAddr(p))?
     defer net.close(fd)
     raft.RaftNetSendFrame(fd,kind,term,node,index,logTerm,commit,data)?
     var reply: [1]u8
     let n = raft.RaftReceive(fd,200,h,reply)?
-    if h[5] != 4 || n != 1 { fail 22; }
+    if h[5] != 4 || n != 1 { fail raft.RpcErr.BadHeader; }
     return reply[0]
 }
 
 // The outbound gate protects outBuf and serializes proposals. Inbound
 // requests take only lock. Always reacquire it before inspecting the reply.
-func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, size: usize) -> !u64 uses /net/tcp:rw, /clock:ro, /fs:rw {
+func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, size: usize) -> u64 ! (DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     let term = db.term
     let commit = db.commit_lsn
     var h: [56]u8
     lock <- 1
     let res = exchange(p,kind,term,index,logTerm,commit,outBuf[0..size],h)
     let _token = <-lock
-    if halted { fail 5; }
+    if halted { fail DbErr.Halted; }
     if res.err == 0 {
         let remote = wire.WireGetU64LE(h,16)
         if remote > db.term { stepDown(remote)?; }
     }
-    if db.term != term || (kind != 1 && db.follower) || (kind == 1 && db.leader != 0) { fail 30; }
+    if db.term != term || (kind != 1 && db.follower) || (kind == 1 && db.leader != 0) { fail DbErr.NotLeader; }
     if res.err != 0 || wire.WireGetU64LE(h,16) != term { return 0; }
     let id = wire.WireGetU64LE(h,24)
     if id == 0 || id == node { return 0; }
@@ -1857,12 +1954,12 @@ func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, s
     return id
 }
 
-func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> !u64 uses /net/tcp:rw, /clock:ro, /fs:rw {
+func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> u64 ! (DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     let next = peerNext[p]
     let base = storage.WalBaseLSN()
     if next <= base {
         let n = storage.WalLoadCheckpoint(dataDir,outBuf)?
-        if n <= 0 { fail 5; }
+        if n <= 0 { fail DbErr.LostEntry; }
         let term = storage.WalTermAt(base)?
         return requestPeer(lock,p,3,base,term,n as usize)?
     }
@@ -1872,7 +1969,7 @@ func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> !u64 uses /net/tcp:
         let term = storage.WalTermAt(next)?
         var kind: u8 = 0
         let n = storage.WalReadSeq(next,&mut kind,outBuf[9..65536])?
-        if n < 0 { fail 5; }
+        if n < 0 { fail DbErr.LostEntry; }
         wire.WirePutU64LE(outBuf,0,term)
         outBuf[8] = kind
         size = 9+(n as usize)
@@ -1880,7 +1977,7 @@ func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> !u64 uses /net/tcp:
     return requestPeer(lock,p,2,next-1,prev,size)?
 }
 
-func replicate(lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+func replicate(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     let target = storage.WalDurableLSN()
     var seen: [5]u64
     seen[0] = node
@@ -1895,22 +1992,33 @@ func replicate(lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
     finishRound(target,acks)?
 }
 
-func finishRound(target: u64, acks: usize) -> !void uses /fs:rw {
-    if db.follower { fail 30; }
+func finishRound(target: u64, acks: usize) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+    if db.follower { fail DbErr.NotLeader; }
     if target > db.commit_lsn {
-        if acks < (peerCount+1)/2+1 || db.last_log_term != db.term { fail 113; }
+        if acks < (peerCount+1)/2+1 || db.last_log_term != db.term { fail DbErr.NoQuorum; }
         publishThrough(target)?
         heartbeatAt = 0
     }
 }
 
-func confirmWrite(lock: chan<u8>) -> i32 uses /net/tcp:rw, /clock:ro, /fs:rw {
-    let result = replicate(lock)
-    if result.err != 0 && result.err != 30 && result.err != 113 { halted = true; }
-    return result.err
+// Losing the lead or the quorum leaves the state good. Any other error stops
+// the server from answering.
+func fatal(r: void ! (StmtErr | DbErr | storage.WalErr | Errno)) -> bool {
+    return match r {
+        Result.Ok => false,
+        DbErr.NotLeader | DbErr.NoQuorum => false,
+        _ => true,
+    }
 }
 
-func raftTick(lock: chan<u8>) -> !void uses /net/tcp:rw, /clock:ro, /fs:rw {
+func confirmWrite(lock: chan<u8>) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    let result = replicate(lock)
+    if fatal(result) { halted = true; }
+    result?
+    return 0
+}
+
+func raftTick(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     let now = clock.mono_ns() as u64
     if !db.follower {
         var due = now >= heartbeatAt
@@ -1958,7 +2066,7 @@ func ticker(lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw 
         let token = <-lock
         if !halted {
             let tick = raftTick(lock)
-            if tick.err != 0 && tick.err != 30 && tick.err != 113 { halted = true; }
+            if fatal(tick) { halted = true; }
         }
         lock <- token
         gate <- permit
@@ -2040,7 +2148,7 @@ func serve(pg_addr: str, resp_addr: str, raft_addr: str) -> !void uses /net/tcp:
     }
 }
 
-func checkCapacity() -> !void uses /fs:rw, /clock:ro {
+func checkCapacity() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     var key: [280]u8
     // Exercise certification beyond the old 1024-version limit.
     for i in 0..2500 {
@@ -2053,33 +2161,33 @@ func checkCapacity() -> !void uses /fs:rw, /clock:ro {
         key[0] = (end-1) as u8
         applyRecord(5,key[0..end+256])?
     }
-    if lookup(b"extra") != KV_CAP { fail 135; }
+    if lookup(b"extra") != KV_CAP { fail CheckErr.Failed(135); }
     let victim = lookup(b"0")
     db.expiresMs[victim] = 1
     writeKV(5,b"extra",b"ok")?
-    if lookup(b"0") != KV_CAP || !liveKV(lookup(b"extra"),nowMs()) { fail 210; }
+    if lookup(b"0") != KV_CAP || !liveKV(lookup(b"extra"),nowMs()) { fail CheckErr.Failed(210); }
     writeKV(6,b"extra",b"")?
     writeKV(5,b"0",b"ok")?
     let tid = storage.TblCreate(b"capacity",false)
-    if storage.TblAddCol(tid,b"v",2,false) != 0 { fail 141; }
+    if storage.TblAddCol(tid,b"v",2,false) != 0 { fail CheckErr.Failed(141); }
     for r in 0..8192 {
         let n = digits(key,0,r as u64)
         let row = storage.TblInsert(tid,r as i64)
-        if row != r as i32 || storage.TblSetCell(row,0,key[0..n]) != 0 { fail 142; }
+        if row != r as i32 || storage.TblSetCell(row,0,key[0..n]) != 0 { fail CheckErr.Failed(142); }
     }
-    if storage.TblCreateIndex(b"idx",tid,0,false) != 0 { fail 143; }
+    if storage.TblCreateIndex(b"idx",tid,0,false) != 0 { fail CheckErr.Failed(143); }
     let image = encode()?
     decode(snapshot[0..image])?
     var rows: [1]u32
-    if storage.TblRowCount(tid) != 8192 || storage.IdxLookup(0,b"8191",rows) != 1 || rows[0] != 8191 { fail 144; }
+    if storage.TblRowCount(tid) != 8192 || storage.IdxLookup(0,b"8191",rows) != 1 || rows[0] != 8191 { fail CheckErr.Failed(144); }
     storage.TblReset()
     for i in 0..KV_CAP {
         let end = digits(key,1,i as u64)
         key[0] = (end-1) as u8
         let slot = lookup(key[1..end])
-        if slot >= KV_CAP || db.state[slot] != KV_LIVE { fail 136; }
+        if slot >= KV_CAP || db.state[slot] != KV_LIVE { fail CheckErr.Failed(136); }
         applyRecord(6,key[0..end])?
-        if db.state[slot] != KV_TOMB { fail 137; }
+        if db.state[slot] != KV_TOMB { fail CheckErr.Failed(137); }
     }
     // With no empty slots, even misses must find a reusable tombstone.
     applyRecord(5,b"\x05extra")?
@@ -2087,16 +2195,16 @@ func checkCapacity() -> !void uses /fs:rw, /clock:ro {
     for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
 }
 
-func damageMiddle(offset: u64) -> !void uses /fs:rw {
+func damageMiddle(offset: u64) -> void ! (storage.WalErr | Errno) uses /fs:rw {
     let n = copyAt(scratchPath,copyAt(scratchPath,0,str.as_bytes(dataDir)),b"/active.wal")
     let fd = fs.open_rw(scratchPath[0..n].as_str())?
     defer fs.close(fd)
     let wrote = fs.pwrite(fd,offset+80,b"\xff")?
-    if wrote != 1 { fail 5; }
+    if wrote != 1 { fail storage.WalErr.NotWritten; }
     fs.fsync(fd)?
 }
 
-func checkRecovery() -> !void uses /fs:rw, /clock:ro {
+func checkRecovery() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     storage.RaftSaveMeta(17,42)?
     let offset = storage.WalBytes()
     writeKV(5,b"damaged",b"lost")?
@@ -2104,23 +2212,27 @@ func checkRecovery() -> !void uses /fs:rw, /clock:ro {
     storage.WalClose()
     damageMiddle(offset)?
     recover()?
-    if db.term != 17 || votedFor != 42 || storage.WalCorruptSkipped() != 1 { fail 138; }
-    if !expectResp(b"GET damaged\r\n",b"$-1\r\n") || !expectResp(b"GET later\r\n",b"$2\r\nok\r\n") { fail 139; }
+    if db.term != 17 || votedFor != 42 || storage.WalCorruptSkipped() != 1 { fail CheckErr.Failed(138); }
+    if !expectResp(b"GET damaged\r\n",b"$-1\r\n") || !expectResp(b"GET later\r\n",b"$2\r\nok\r\n") { fail CheckErr.Failed(139); }
     checkpoint()?
     writeKV(5,b"after",b"ok")?
     recover()?
     let term = storage.WalTermAt(storage.WalDurableLSN())?
-    if term != 17 { fail 140; }
+    if term != 17 { fail CheckErr.Failed(140); }
 }
 
-func checkFollower() -> !void uses /fs:rw, /clock:ro {
+func noQuorum(r: void ! (StmtErr | DbErr | storage.WalErr | Errno)) -> bool {
+    return match r { DbErr.NoQuorum => true, _ => false, }
+}
+
+func checkFollower() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     checkpoint()?
     let base = db.commit_lsn
     peerCount = 2
     let vote = applyRaftRequest(1,18,2,base,17,0,b"")?
     recover()?
     let other = applyRaftRequest(1,18,3,base,17,0,b"")?
-    if vote != 1 || other != 0 || votedFor != 2 { fail 145; }
+    if vote != 1 || other != 0 || votedFor != 2 { fail CheckErr.Failed(145); }
     var entry: [12]u8
     wire.WirePutU64LE(entry,0,18)
     entry[8] = 5
@@ -2131,17 +2243,17 @@ func checkFollower() -> !void uses /fs:rw, /clock:ro {
     let pending = applyRaftRequest(2,18,2,base,17,base,entry)?
     let suffix = applyRaftRequest(2,18,2,base+1,18,base,entry)?
     recover()?
-    if mismatch != 0 || pending != 1 || suffix != 1 || db.commit_lsn != base || storage.WalDurableLSN() != base+2 { fail 146; }
-    if !expectResp(b"GET x\r\n",b"$-1\r\n") { fail 147; }
+    if mismatch != 0 || pending != 1 || suffix != 1 || db.commit_lsn != base || storage.WalDurableLSN() != base+2 { fail CheckErr.Failed(146); }
+    if !expectResp(b"GET x\r\n",b"$-1\r\n") { fail CheckErr.Failed(147); }
     wire.WirePutU64LE(entry,0,19)
     entry[11] = 50
     let replaced = applyRaftRequest(2,19,3,base,17,base+1,entry)?
-    if replaced != 1 || storage.WalDurableLSN() != base+1 || votedFor != 0 { fail 148; }
+    if replaced != 1 || storage.WalDurableLSN() != base+1 || votedFor != 0 { fail CheckErr.Failed(148); }
     wire.WirePutU64LE(entry,0,20)
     let rejected = applyRaftRequest(2,20,2,base,17,base+1,entry)?
     recover()?
-    if rejected != 0 || db.term != 20 || db.last_log_term != 19 || db.commit_lsn != base+1 { fail 149; }
-    if !expectResp(b"GET x\r\n",b"$1\r\n2\r\n") { fail 150; }
+    if rejected != 0 || db.term != 20 || db.last_log_term != 19 || db.commit_lsn != base+1 { fail CheckErr.Failed(149); }
+    if !expectResp(b"GET x\r\n",b"$1\r\n2\r\n") { fail CheckErr.Failed(150); }
     db.follower = false
     db.leader = node
     writeKV(5,b"proposal",b"ok")?
@@ -2149,87 +2261,87 @@ func checkFollower() -> !void uses /fs:rw, /clock:ro {
     var seen: [5]u64
     seen[0] = node
     let denied = finishRound(target,raft.ReplCountVote(seen,1,node))
-    if denied.err != 113 || db.published_lsn == target || !expectResp(b"GET proposal\r\n",b"$-1\r\n") { fail 151; }
+    if !noQuorum(denied) || db.published_lsn == target || !expectResp(b"GET proposal\r\n",b"$-1\r\n") { fail CheckErr.Failed(151); }
     let count = raft.ReplCountVote(seen,1,3)
-    if raft.ReplCountVote(seen,count,3) != 2 { fail 152; }
+    if raft.ReplCountVote(seen,count,3) != 2 { fail CheckErr.Failed(152); }
     finishRound(target,count)?
-    if db.replicated_lsn != target || !expectResp(b"GET proposal\r\n",b"$2\r\nok\r\n") { fail 153; }
-    if !expectPG(1,b"INSERT INTO items VALUES (3,'new')",67) || storage.TblRowCount(0) != 2 { fail 175; }
-    if !expectPG(1,b"INSERT INTO items VALUES (4,'blocked')",69) || storage.TblRowCount(0) != 2 { fail 176; }
+    if db.replicated_lsn != target || !expectResp(b"GET proposal\r\n",b"$2\r\nok\r\n") { fail CheckErr.Failed(153); }
+    if !expectPG(1,b"INSERT INTO items VALUES (3,'new')",67) || storage.TblRowCount(0) != 2 { fail CheckErr.Failed(175); }
+    if !expectPG(1,b"INSERT INTO items VALUES (4,'blocked')",69) || storage.TblRowCount(0) != 2 { fail CheckErr.Failed(176); }
     finishRound(storage.WalDurableLSN(),count)?
-    if storage.TblRowCount(0) != 3 { fail 177; }
-    if !expectPG(1,b"UPDATE items SET name='pending' WHERE id=3",67) { fail 211; }
+    if storage.TblRowCount(0) != 3 { fail CheckErr.Failed(177); }
+    if !expectPG(1,b"UPDATE items SET name='pending' WHERE id=3",67) { fail CheckErr.Failed(211); }
     let deniedUpdate = finishRound(storage.WalDurableLSN(),1)
-    if deniedUpdate.err != 113 || storage.IdxLookup(0,b"new",queryRows) != 1 || storage.IdxLookup(0,b"pending",queryRows) != 0 { fail 212; }
+    if !noQuorum(deniedUpdate) || storage.IdxLookup(0,b"new",queryRows) != 1 || storage.IdxLookup(0,b"pending",queryRows) != 0 { fail CheckErr.Failed(212); }
     finishRound(storage.WalDurableLSN(),count)?
-    if storage.IdxLookup(0,b"pending",queryRows) != 1 { fail 213; }
-    if !expectPG(1,b"DELETE FROM items WHERE name='pending'",67) || storage.TblRowCount(0) != 3 { fail 214; }
+    if storage.IdxLookup(0,b"pending",queryRows) != 1 { fail CheckErr.Failed(213); }
+    if !expectPG(1,b"DELETE FROM items WHERE name='pending'",67) || storage.TblRowCount(0) != 3 { fail CheckErr.Failed(214); }
     finishRound(storage.WalDurableLSN(),count)?
-    if storage.TblRowCount(0) != 2 { fail 215; }
-    if !expectResp(b"SET leader 9 EX 60\r\n",b"+OK\r\n") || !expectResp(b"GET leader\r\n",b"$-1\r\n") { fail 216; }
+    if storage.TblRowCount(0) != 2 { fail CheckErr.Failed(215); }
+    if !expectResp(b"SET leader 9 EX 60\r\n",b"+OK\r\n") || !expectResp(b"GET leader\r\n",b"$-1\r\n") { fail CheckErr.Failed(216); }
     finishRound(storage.WalDurableLSN(),count)?
     let deadline = db.expiresMs[lookup(b"leader")]
-    if !expectResp(b"PEXPIRE leader 120000\r\n",b":1\r\n") || db.expiresMs[lookup(b"leader")] != deadline { fail 217; }
+    if !expectResp(b"PEXPIRE leader 120000\r\n",b":1\r\n") || db.expiresMs[lookup(b"leader")] != deadline { fail CheckErr.Failed(217); }
     finishRound(storage.WalDurableLSN(),count)?
     recover()?
-    if db.expiresMs[lookup(b"leader")] <= deadline || storage.TblRowCount(0) != 2 { fail 218; }
+    if db.expiresMs[lookup(b"leader")] <= deadline || storage.TblRowCount(0) != 2 { fail CheckErr.Failed(218); }
     peerCount = 0
 }
 
-func checkSQLUndo() -> !void uses /fs:rw, /clock:ro {
+func checkSQLUndo() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     let before = storage.WalDurableLSN()
-    if !expectPG(1,b"CREATE TABLE tmp (id INT, invalid UNKNOWN)",69) || storage.TblFind(b"tmp") >= 0 { fail 165; }
-    if !expectPG(1,b"INSERT INTO items VALUES (1,'duplicate')",69) { fail 166; }
-    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"CREATE TABLE tmp (id INT PRIMARY KEY)",67) { fail 167; }
-    if !expectPG(1,b"CREATE INDEX by_id ON tmp (id)",67) || !expectPG(1,b"INSERT INTO tmp VALUES (1)",67) { fail 168; }
-    if !expectPG(1,b"SELECT * FROM items JOIN tmp ON items.id = tmp.id",84) || storage.TblFind(b"tmp") >= 0 { fail 169; }
-    if !expectPG(1,b"ROLLBACK",67) || storage.WalDurableLSN() != before { fail 170; }
-    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"INSERT INTO items VALUES (2,'blue')",67) { fail 171; }
-    if storage.TblRowCount(0) != 1 || !expectPG(1,b"COMMIT",67) || storage.TblRowCount(0) != 2 { fail 172; }
-    if storage.TblUpdateWhere(0,1,b"blue",1,b"green") != 1 || storage.TblDeleteWhere(0,1,b"green") != 1 { fail 173; }
+    if !expectPG(1,b"CREATE TABLE tmp (id INT, invalid UNKNOWN)",69) || storage.TblFind(b"tmp") >= 0 { fail CheckErr.Failed(165); }
+    if !expectPG(1,b"INSERT INTO items VALUES (1,'duplicate')",69) { fail CheckErr.Failed(166); }
+    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"CREATE TABLE tmp (id INT PRIMARY KEY)",67) { fail CheckErr.Failed(167); }
+    if !expectPG(1,b"CREATE INDEX by_id ON tmp (id)",67) || !expectPG(1,b"INSERT INTO tmp VALUES (1)",67) { fail CheckErr.Failed(168); }
+    if !expectPG(1,b"SELECT * FROM items JOIN tmp ON items.id = tmp.id",84) || storage.TblFind(b"tmp") >= 0 { fail CheckErr.Failed(169); }
+    if !expectPG(1,b"ROLLBACK",67) || storage.WalDurableLSN() != before { fail CheckErr.Failed(170); }
+    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"INSERT INTO items VALUES (2,'blue')",67) { fail CheckErr.Failed(171); }
+    if storage.TblRowCount(0) != 1 || !expectPG(1,b"COMMIT",67) || storage.TblRowCount(0) != 2 { fail CheckErr.Failed(172); }
+    if storage.TblUpdateWhere(0,1,b"blue",1,b"green") != 1 || storage.TblDeleteWhere(0,1,b"green") != 1 { fail CheckErr.Failed(173); }
     recover()?
-    if storage.TblRowCount(0) != 2 || storage.TblInsert(0,2) != -23505 { fail 174; }
+    if storage.TblRowCount(0) != 2 || storage.TblInsert(0,2) != -23505 { fail CheckErr.Failed(174); }
 }
 
-func checkEdits() -> !void uses /fs:rw, /clock:ro {
-    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"UPDATE items SET id=10,name='lime' WHERE name='blue'",67) { fail 175; }
-    if !storage.TblEqual(clients[1].output[5..13],b"UPDATE 1") { fail 176; }
-    if !expectPG(1,b"DELETE FROM items WHERE name='lime'",67) || !storage.TblEqual(clients[1].output[5..13],b"DELETE 1") { fail 177; }
-    if !expectPG(1,b"INSERT INTO items VALUES (10,'new')",67) || !expectPG(1,b"ROLLBACK",67) { fail 178; }
-    if storage.IdxLookup(0,b"blue",queryRows) != 1 || storage.IdxLookup(0,b"new",queryRows) != 0 { fail 179; }
-    if !expectPG(1,b"UPDATE items SET id=1 WHERE id=2",69) { fail 180; }
-    if !expectPG(1,b"UPDATE items SET name='lime',id=10 WHERE name='blue'",67) { fail 181; }
-    if !expectPG(1,b"INSERT INTO items VALUES (2,'yellow')",67) { fail 182; }
-    if !expectPG(1,b"SELECT id FROM items ORDER BY id DESC LIMIT 1",84) { fail 183; }
+func checkEdits() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
+    if !expectPG(1,b"BEGIN",67) || !expectPG(1,b"UPDATE items SET id=10,name='lime' WHERE name='blue'",67) { fail CheckErr.Failed(175); }
+    if !storage.TblEqual(clients[1].output[5..13],b"UPDATE 1") { fail CheckErr.Failed(176); }
+    if !expectPG(1,b"DELETE FROM items WHERE name='lime'",67) || !storage.TblEqual(clients[1].output[5..13],b"DELETE 1") { fail CheckErr.Failed(177); }
+    if !expectPG(1,b"INSERT INTO items VALUES (10,'new')",67) || !expectPG(1,b"ROLLBACK",67) { fail CheckErr.Failed(178); }
+    if storage.IdxLookup(0,b"blue",queryRows) != 1 || storage.IdxLookup(0,b"new",queryRows) != 0 { fail CheckErr.Failed(179); }
+    if !expectPG(1,b"UPDATE items SET id=1 WHERE id=2",69) { fail CheckErr.Failed(180); }
+    if !expectPG(1,b"UPDATE items SET name='lime',id=10 WHERE name='blue'",67) { fail CheckErr.Failed(181); }
+    if !expectPG(1,b"INSERT INTO items VALUES (2,'yellow')",67) { fail CheckErr.Failed(182); }
+    if !expectPG(1,b"SELECT id FROM items ORDER BY id DESC LIMIT 1",84) { fail CheckErr.Failed(183); }
     let row = readBE(clients[1].output,1)+1
-    if !storage.TblEqual(clients[1].output[row+11..row+13],b"10") || clients[1].output[row+13] != 67 { fail 184; }
-    if !expectPG(1,b"CREATE TABLE tags (id INT PRIMARY KEY)",67) || !expectPG(1,b"INSERT INTO tags VALUES (1)",67) { fail 185; }
-    if !expectPG(1,b"SELECT * FROM items LEFT JOIN tags ON items.id=tags.id ORDER BY items.name ASC LIMIT 1",84) { fail 186; }
+    if !storage.TblEqual(clients[1].output[row+11..row+13],b"10") || clients[1].output[row+13] != 67 { fail CheckErr.Failed(184); }
+    if !expectPG(1,b"CREATE TABLE tags (id INT PRIMARY KEY)",67) || !expectPG(1,b"INSERT INTO tags VALUES (1)",67) { fail CheckErr.Failed(185); }
+    if !expectPG(1,b"SELECT * FROM items LEFT JOIN tags ON items.id=tags.id ORDER BY items.name ASC LIMIT 1",84) { fail CheckErr.Failed(186); }
     let joined = readBE(clients[1].output,1)+1
-    if readBE(clients[1].output,joined+21) != 0xffffffff { fail 187; }
-    if !expectPG(1,b"DELETE FROM items WHERE id=2",67) { fail 188; }
+    if readBE(clients[1].output,joined+21) != 0xffffffff { fail CheckErr.Failed(187); }
+    if !expectPG(1,b"DELETE FROM items WHERE id=2",67) { fail CheckErr.Failed(188); }
     recover()?
-    if storage.TblRowCount(0) != 2 || storage.IdxLookup(0,b"lime",queryRows) != 1 || storage.IdxLookup(0,b"yellow",queryRows) != 0 { fail 189; }
+    if storage.TblRowCount(0) != 2 || storage.IdxLookup(0,b"lime",queryRows) != 1 || storage.IdxLookup(0,b"yellow",queryRows) != 0 { fail CheckErr.Failed(189); }
 }
 
-func checkExpiry() -> !void uses /fs:rw, /clock:ro {
-    if nowMs() < 1600000000000u64 { fail 190; }
-    if !expectResp(b"SET e 1 pX 60000\r\n",b"+OK\r\n") || !expectResp(b"INCR e\r\n",b":2\r\n") { fail 191; }
+func checkExpiry() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
+    if nowMs() < 1600000000000u64 { fail CheckErr.Failed(190); }
+    if !expectResp(b"SET e 1 pX 60000\r\n",b"+OK\r\n") || !expectResp(b"INCR e\r\n",b":2\r\n") { fail CheckErr.Failed(191); }
     let deadline = db.expiresMs[lookup(b"e")]
     recover()?
-    if deadline <= nowMs() || db.expiresMs[lookup(b"e")] != deadline { fail 192; }
-    if !expectResp(b"EXPIRE e 120\r\n",b":1\r\n") || !expectResp(b"PEXPIRE e 180000\r\n",b":1\r\n") { fail 193; }
+    if deadline <= nowMs() || db.expiresMs[lookup(b"e")] != deadline { fail CheckErr.Failed(192); }
+    if !expectResp(b"EXPIRE e 120\r\n",b":1\r\n") || !expectResp(b"PEXPIRE e 180000\r\n",b":1\r\n") { fail CheckErr.Failed(193); }
     let later = db.expiresMs[lookup(b"e")]
     checkpoint()?
     recover()?
-    if later <= deadline || db.expiresMs[lookup(b"e")] != later { fail 194; }
+    if later <= deadline || db.expiresMs[lookup(b"e")] != later { fail CheckErr.Failed(194); }
     writeTimedKV(11,b"e",b"",nowMs()-1)?
     recover()?
-    if !expectResp(b"PTTL e\r\n",b":-2\r\n") || !expectResp(b"TTL counter\r\n",b":-1\r\n") { fail 195; }
-    if !expectResp(b"MGET e counter absent\r\n",b"*3\r\n$-1\r\n$2\r\n99\r\n$-1\r\n") { fail 196; }
-    if !expectPG(1,b"SELECT v FROM kv WHERE k='e'",84) || clients[1].output[readBE(clients[1].output,1)+1] != 67 { fail 197; }
-    if !expectResp(b"DEL e\r\n",b":0\r\n") || !expectResp(b"INCR e\r\n",b":1\r\n") { fail 198; }
-    if wire.RespParseCmd(b"SET e 1 EX 0\r\n") != 0 { fail 199; }
+    if !expectResp(b"PTTL e\r\n",b":-2\r\n") || !expectResp(b"TTL counter\r\n",b":-1\r\n") { fail CheckErr.Failed(195); }
+    if !expectResp(b"MGET e counter absent\r\n",b"*3\r\n$-1\r\n$2\r\n99\r\n$-1\r\n") { fail CheckErr.Failed(196); }
+    if !expectPG(1,b"SELECT v FROM kv WHERE k='e'",84) || clients[1].output[readBE(clients[1].output,1)+1] != 67 { fail CheckErr.Failed(197); }
+    if !expectResp(b"DEL e\r\n",b":0\r\n") || !expectResp(b"INCR e\r\n",b":1\r\n") { fail CheckErr.Failed(198); }
+    if wire.RespParseCmd(b"SET e 1 EX 0\r\n") != 0 { fail CheckErr.Failed(199); }
 }
 
 func checkMessage(kind: u8, data: []u8, expected: u8) -> bool uses /fs:rw, /clock:ro {
@@ -2239,53 +2351,53 @@ func checkMessage(kind: u8, data: []u8, expected: u8) -> bool uses /fs:rw, /cloc
     return clients[16].output[0] == expected
 }
 
-func checkPrepared() -> !void uses /fs:rw, /clock:ro {
+func checkPrepared() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     clients[16].tx = -1
     resetPrepared(0)
-    if !checkMessage(81,b"BEGIN\x00",67) || !checkMessage(66,b"",69) { fail 219; }
-    if !checkMessage(83,b"",90) || clients[16].output[5] != 69 || !checkMessage(81,b"ROLLBACK\x00",67) { fail 220; }
-    if !checkMessage(80,b"s\x00UPDATE items SET name=$1 WHERE id=$2\x00\x00\x00",49) { fail 200; }
-    if !checkMessage(68,b"Ss\x00",116) || clients[16].output[15] != 110 { fail 201; }
-    if !checkMessage(66,b"p\x00s\x00\x00\x00\x00\x02\x00\x00\x00\x03a'b\x00\x00\x00\x011\x00\x00",50) { fail 202; }
-    if !checkMessage(69,b"p\x00\x00\x00\x00\x00",67) || storage.IdxLookup(0,b"a'b",queryRows) != 1 { fail 203; }
-    if !checkMessage(67,b"Pp\x00",51) || !checkMessage(67,b"Ss\x00",51) { fail 204; }
-    if !checkMessage(66,b"\x00s\x00",69) || !checkMessage(80,b"",0) || !checkMessage(83,b"",90) { fail 205; }
-    if !checkMessage(80,b"\x00SELECT name FROM items ORDER BY id\x00\x00\x00",49) { fail 206; }
-    if !checkMessage(66,b"\x00\x00\x00\x00\x00\x00\x00\x00",50) || !checkMessage(68,b"P\x00",84) { fail 207; }
-    if !checkMessage(69,b"\x00\x00\x00\x00\x01",68) || clients[16].output[14] != 115 { fail 208; }
-    if !checkMessage(69,b"\x00\x00\x00\x00\x00",68) || clients[16].output[15] != 67 || !checkMessage(83,b"",90) { fail 209; }
+    if !checkMessage(81,b"BEGIN\x00",67) || !checkMessage(66,b"",69) { fail CheckErr.Failed(219); }
+    if !checkMessage(83,b"",90) || clients[16].output[5] != 69 || !checkMessage(81,b"ROLLBACK\x00",67) { fail CheckErr.Failed(220); }
+    if !checkMessage(80,b"s\x00UPDATE items SET name=$1 WHERE id=$2\x00\x00\x00",49) { fail CheckErr.Failed(200); }
+    if !checkMessage(68,b"Ss\x00",116) || clients[16].output[15] != 110 { fail CheckErr.Failed(201); }
+    if !checkMessage(66,b"p\x00s\x00\x00\x00\x00\x02\x00\x00\x00\x03a'b\x00\x00\x00\x011\x00\x00",50) { fail CheckErr.Failed(202); }
+    if !checkMessage(69,b"p\x00\x00\x00\x00\x00",67) || storage.IdxLookup(0,b"a'b",queryRows) != 1 { fail CheckErr.Failed(203); }
+    if !checkMessage(67,b"Pp\x00",51) || !checkMessage(67,b"Ss\x00",51) { fail CheckErr.Failed(204); }
+    if !checkMessage(66,b"\x00s\x00",69) || !checkMessage(80,b"",0) || !checkMessage(83,b"",90) { fail CheckErr.Failed(205); }
+    if !checkMessage(80,b"\x00SELECT name FROM items ORDER BY id\x00\x00\x00",49) { fail CheckErr.Failed(206); }
+    if !checkMessage(66,b"\x00\x00\x00\x00\x00\x00\x00\x00",50) || !checkMessage(68,b"P\x00",84) { fail CheckErr.Failed(207); }
+    if !checkMessage(69,b"\x00\x00\x00\x00\x01",68) || clients[16].output[14] != 115 { fail CheckErr.Failed(208); }
+    if !checkMessage(69,b"\x00\x00\x00\x00\x00",68) || clients[16].output[15] != 67 || !checkMessage(83,b"",90) { fail CheckErr.Failed(209); }
 }
 
-func selfCheck() -> !void uses /fs:rw, /clock:ro {
-    if db.commit_lsn != 0 || peerCount != 0 { fail 17; }
+func selfCheck() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | raft.RpcErr | Errno) uses /fs:rw, /clock:ro {
+    if db.commit_lsn != 0 || peerCount != 0 { fail StartErr.NotEmpty; }
     node = 1
     checkCapacity()?
     if !constTimeEq(b"abc",b"abc") || constTimeEq(b"abc",b"ab") ||
-        constTimeEq(b"abc",b"xbc") || constTimeEq(b"abc",b"abx") { fail 160; }
+        constTimeEq(b"abc",b"xbc") || constTimeEq(b"abc",b"abx") { fail CheckErr.Failed(160); }
     if wire.RespParseCmd(b"AUTH abc\r\n") != wire.RespAuth ||
         wire.RespParseCmd(b"*3\r\n$4\r\naUtH\r\n$1\r\nu\r\n$3\r\nabc\r\n") != wire.RespAuth ||
-        wire.RespParseCmd(b"AUTH\r\n") != 0 { fail 161; }
-    if !passwordSet && !pgPasswordValid(b"p\x00\x00\x00\x05\x00",clients[0].output) { fail 163; }
+        wire.RespParseCmd(b"AUTH\r\n") != 0 { fail CheckErr.Failed(161); }
+    if !passwordSet && !pgPasswordValid(b"p\x00\x00\x00\x05\x00",clients[0].output) { fail CheckErr.Failed(163); }
     if pgPasswordValid(b"Q\x00\x00\x00\x05\x00",clients[0].output) ||
-        pgPasswordValid(b"p\x00\x00\x00\x05x",clients[0].output) { fail 162; }
+        pgPasswordValid(b"p\x00\x00\x00\x05x",clients[0].output) { fail CheckErr.Failed(162); }
     clients[0].tx = -1
     var cmd: wire.RespCommand
     let request = b"SET counter 41\r\n"
-    if wire.RespParse(request,&mut cmd) != 3 || resp(request,&cmd,clients[0].output) != 5 { fail 101; }
-    if pgQuery(0,b"CREATE TABLE items (id INT PRIMARY KEY, name TEXT)",clients[0].output) == 0 || clients[0].output[0] != 67 { fail 102; }
+    if wire.RespParse(request,&mut cmd) != 3 || resp(request,&cmd,clients[0].output) != 5 { fail CheckErr.Failed(101); }
+    if pgQuery(0,b"CREATE TABLE items (id INT PRIMARY KEY, name TEXT)",clients[0].output) == 0 || clients[0].output[0] != 67 { fail CheckErr.Failed(102); }
     pgQuery(0,b"CREATE INDEX names ON items (name)",clients[0].output)
-    if clients[0].output[0] != 67 { fail 103; }
+    if clients[0].output[0] != 67 { fail CheckErr.Failed(103); }
     pgQuery(0,b"INSERT INTO items VALUES (1, 'red')",clients[0].output)
-    if clients[0].output[0] != 67 { fail 104; }
+    if clients[0].output[0] != 67 { fail CheckErr.Failed(104); }
     pgQuery(0,b"VEC_UPSERT(1,1,3,[1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,1,2,3,4,5])",clients[0].output)
-    if vector.VecCount() != 1 { fail 105; }
+    if vector.VecCount() != 1 { fail CheckErr.Failed(105); }
     checkpoint()?
     writeKV(5,b"counter",b"42")?
     recover()?
     let i = lookup(b"counter")
-    if i >= KV_CAP || !storage.TblEqual(valueAt(i),b"42") || vector.VecCount() != 1 { fail 106; }
+    if i >= KV_CAP || !storage.TblEqual(valueAt(i),b"42") || vector.VecCount() != 1 { fail CheckErr.Failed(106); }
     pgQuery(0,b"SELECT id FROM items WHERE name = 'red'",clients[0].output)
-    if clients[0].output[0] != 84 || !storage.TblLastUsedIndex() || storage.TblRowCount(0) != 1 { fail 107; }
+    if clients[0].output[0] != 84 || !storage.TblLastUsedIndex() || storage.TblRowCount(0) != 1 { fail CheckErr.Failed(107); }
     checkSessions()?
     checkSQLUndo()?
     checkEdits()?
@@ -2293,7 +2405,7 @@ func selfCheck() -> !void uses /fs:rw, /clock:ro {
     checkPrepared()?
     checkWideText()?
     checkRaft()?
-    if !raft.RaftCheckMAC() { fail 164; }
+    if !raft.RaftCheckMAC() { fail CheckErr.Failed(164); }
     let lock = chan<u8>(1)
     lock <- 1
     par {
@@ -2302,7 +2414,7 @@ func selfCheck() -> !void uses /fs:rw, /clock:ro {
         checkWorker(lock,2)
         checkWorker(lock,3)
     }
-    if !expectResp(b"GET counter\r\n",b"$3\r\n103\r\n") { fail 129; }
+    if !expectResp(b"GET counter\r\n",b"$3\r\n103\r\n") { fail CheckErr.Failed(129); }
     checkRecovery()?
     checkFollower()?
 }
@@ -2336,83 +2448,85 @@ func expectResp(s: []u8, expected: []u8) -> bool uses /fs:rw, /clock:ro {
     return storage.TblEqual(clients[0].output[0..n],expected)
 }
 
-func checkSessions() -> !void uses /fs:rw, /clock:ro {
+func checkSessions() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     clients[1].tx = -1
     clients[2].tx = -1
-    if !expectResp(b"*2\r\n$4\r\nPING\r\n$2\r\nok\r\n",b"$2\r\nok\r\n") { fail 108; }
-    if !expectResp(b"QUIT\r\n",b"+OK\r\n") { fail 134; }
-    if !expectResp(b"INCR counter\r\n",b":43\r\n") { fail 109; }
-    if !expectPG(1,b"bad query",69) || !expectPG(1,b"SELECT version()",84) { fail 110; }
-    if !expectPG(1,b"SHOW deltadb.status",84) { fail 111; }
-    if !expectPG(1,b"EXPLAIN SELECT * FROM items WHERE name = 'red'",84) { fail 130; }
-    if !expectPG(1,b"SELECT * FROM orders",84) || !expectPG(1,b"scan orders",84) { fail 131; }
-    if !expectPG(1,b"SET other = 'x'",67) || !expectResp(b"GET other\r\n",b"$1\r\nx\r\n") { fail 112; }
-    if !expectPG(1,b"BEGIN",67) || !expectPG(2,b"BEGIN",67) { fail 113; }
-    if !expectPG(1,b"SELECT v FROM kv WHERE k = 'other'",84) { fail 114; }
-    if !expectPG(2,b"SELECT v FROM kv WHERE k = 'counter'",84) { fail 115; }
-    if !expectPG(1,b"SET counter = '99'",67) || !expectPG(2,b"SET other = 'y'",67) { fail 116; }
-    if !expectResp(b"GET counter\r\n",b"$2\r\n43\r\n") { fail 117; }
-    if !expectPG(1,b"SELECT v FROM kv WHERE k = 'counter'",84) { fail 132; }
+    if !expectResp(b"*2\r\n$4\r\nPING\r\n$2\r\nok\r\n",b"$2\r\nok\r\n") { fail CheckErr.Failed(108); }
+    if !expectResp(b"QUIT\r\n",b"+OK\r\n") { fail CheckErr.Failed(134); }
+    if !expectResp(b"INCR counter\r\n",b":43\r\n") { fail CheckErr.Failed(109); }
+    if !expectPG(1,b"bad query",69) || !expectPG(1,b"SELECT version()",84) { fail CheckErr.Failed(110); }
+    if !expectPG(1,b"SHOW deltadb.status",84) { fail CheckErr.Failed(111); }
+    if !expectPG(1,b"EXPLAIN SELECT * FROM items WHERE name = 'red'",84) { fail CheckErr.Failed(130); }
+    if !expectPG(1,b"SELECT * FROM orders",84) || !expectPG(1,b"scan orders",84) { fail CheckErr.Failed(131); }
+    if !expectPG(1,b"SET other = 'x'",67) || !expectResp(b"GET other\r\n",b"$1\r\nx\r\n") { fail CheckErr.Failed(112); }
+    if !expectPG(1,b"BEGIN",67) || !expectPG(2,b"BEGIN",67) { fail CheckErr.Failed(113); }
+    if !expectPG(1,b"SELECT v FROM kv WHERE k = 'other'",84) { fail CheckErr.Failed(114); }
+    if !expectPG(2,b"SELECT v FROM kv WHERE k = 'counter'",84) { fail CheckErr.Failed(115); }
+    if !expectPG(1,b"SET counter = '99'",67) || !expectPG(2,b"SET other = 'y'",67) { fail CheckErr.Failed(116); }
+    if !expectResp(b"GET counter\r\n",b"$2\r\n43\r\n") { fail CheckErr.Failed(117); }
+    if !expectPG(1,b"SELECT v FROM kv WHERE k = 'counter'",84) { fail CheckErr.Failed(132); }
     let row = readBE(clients[1].output,1)+1
-    if clients[1].output[row] != 68 || !storage.TblEqual(clients[1].output[row+11..row+13],b"99") { fail 133; }
-    if !expectPG(1,b"COMMIT",67) || !expectPG(2,b"COMMIT",69) { fail 118; }
-    if !storage.TblEqual(clients[2].output[13..18],b"40001") { fail 119; }
-    if !expectPG(2,b"BEGIN",67) || !expectPG(2,b"SET counter = '88'",67) || !expectPG(2,b"ROLLBACK",67) { fail 120; }
-    if !expectResp(b"DEL other\r\n",b":1\r\n") { fail 121; }
+    if clients[1].output[row] != 68 || !storage.TblEqual(clients[1].output[row+11..row+13],b"99") { fail CheckErr.Failed(133); }
+    if !expectPG(1,b"COMMIT",67) || !expectPG(2,b"COMMIT",69) { fail CheckErr.Failed(118); }
+    if !storage.TblEqual(clients[2].output[13..18],b"40001") { fail CheckErr.Failed(119); }
+    if !expectPG(2,b"BEGIN",67) || !expectPG(2,b"SET counter = '88'",67) || !expectPG(2,b"ROLLBACK",67) { fail CheckErr.Failed(120); }
+    if !expectResp(b"DEL other\r\n",b":1\r\n") { fail CheckErr.Failed(121); }
     recover()?
-    if !expectResp(b"GET counter\r\n",b"$2\r\n99\r\n") || !expectResp(b"GET other\r\n",b"$-1\r\n") { fail 122; }
-    if !expectPG(1,b"VEC_SEARCH(1,1,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1])",84) { fail 123; }
+    if !expectResp(b"GET counter\r\n",b"$2\r\n99\r\n") || !expectResp(b"GET other\r\n",b"$-1\r\n") { fail CheckErr.Failed(122); }
+    if !expectPG(1,b"VEC_SEARCH(1,1,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1])",84) { fail CheckErr.Failed(123); }
 }
 
-func checkWideText() -> !void uses /fs:rw, /clock:ro {
-    if !expectPG(1,b"CREATE TABLE wide (id INT PRIMARY KEY, c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT, c10 TEXT, c11 TEXT, c12 TEXT, c13 TEXT, c14 TEXT, c15 TEXT, c16 TEXT, c17 TEXT, c18 TEXT, c19 TEXT, c20 TEXT, c21 TEXT, c22 TEXT, c23 TEXT, c24 TEXT, body TEXT)",67) { fail 220; }
+func checkWideText() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
+    if !expectPG(1,b"CREATE TABLE wide (id INT PRIMARY KEY, c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT, c10 TEXT, c11 TEXT, c12 TEXT, c13 TEXT, c14 TEXT, c15 TEXT, c16 TEXT, c17 TEXT, c18 TEXT, c19 TEXT, c20 TEXT, c21 TEXT, c22 TEXT, c23 TEXT, c24 TEXT, body TEXT)",67) { fail CheckErr.Failed(220); }
     var stmt: [26000]u8
     var p = copyAt(stmt,0,b"INSERT INTO wide VALUES (1,'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','q','r','s','t','u','v','w','x','")
     for i in 0..24000 { stmt[p] = 65u8 + ((i % 26) as u8); p = p + 1; }
     p = copyAt(stmt,p,b"')")
-    if !expectPG(1,stmt[0..p],67) { fail 221; }
+    if !expectPG(1,stmt[0..p],67) { fail CheckErr.Failed(221); }
     checkpoint()?
     recover()?
-    if !expectPG(1,b"SELECT body FROM wide WHERE id=1",84) { fail 222; }
+    if !expectPG(1,b"SELECT body FROM wide WHERE id=1",84) { fail CheckErr.Failed(222); }
     let r = readBE(clients[1].output,1)+1
-    if clients[1].output[r] != 68 || readBE(clients[1].output,r+7) != 24000 { fail 223; }
+    if clients[1].output[r] != 68 || readBE(clients[1].output,r+7) != 24000 { fail CheckErr.Failed(223); }
     if clients[1].output[r+11] != 65u8 || clients[1].output[r+11+23999] != 66u8 {
         eprintln("wide mismatch first={} last={}", clients[1].output[r+11], clients[1].output[r+11+23999])
-        fail 224;
+        fail CheckErr.Failed(224);
     }
-    if !expectPG(1,b"DELETE FROM wide WHERE id=1",67) { fail 225; }
+    if !expectPG(1,b"DELETE FROM wide WHERE id=1",67) { fail CheckErr.Failed(225); }
 }
 
-func checkRaft() -> !void {
+func checkRaft() -> void ! (CheckErr | raft.RpcErr) {
     raft.ReplReset(1,1)
     var header: [56]u8
-    if !raft.RaftEncodeHeader(header,1,2,2,0,0,0,b"") { fail 124; }
+    if !raft.RaftEncodeHeader(header,1,2,2,0,0,0,b"") { fail CheckErr.Failed(124); }
     for n in 0..56 {
-        let short = raft.RaftDecodeFrame(header[0..n],b"")
-        if short.err != 22 { fail 124; }
+        match raft.RaftDecodeFrame(header[0..n],b"") {
+            raft.RpcErr.BadHeader => {},
+            _ => { fail CheckErr.Failed(124); }
+        }
     }
     let _size = raft.RaftDecodeFrame(header,b"")?
-    if raft.RaftHandleRPC(raft.RaftNetKind(),raft.RaftNetTerm(),raft.RaftNetFrom(),0,0,0,b"") != 0 { fail 125; }
-    if raft.RaftHandleRPC(2,2,2,1,2,1,b"12345678") != 0 { fail 126; }
-    if raft.RaftHandleRPC(3,2,2,2,2,2,b"snap") != 0 { fail 127; }
-    if raft.RaftHandleRPC(1,1,3,0,0,0,b"") != -1 { fail 128; }
+    if raft.RaftHandleRPC(raft.RaftNetKind(),raft.RaftNetTerm(),raft.RaftNetFrom(),0,0,0,b"") != 0 { fail CheckErr.Failed(125); }
+    if raft.RaftHandleRPC(2,2,2,1,2,1,b"12345678") != 0 { fail CheckErr.Failed(126); }
+    if raft.RaftHandleRPC(3,2,2,2,2,2,b"snap") != 0 { fail CheckErr.Failed(127); }
+    if raft.RaftHandleRPC(1,1,3,0,0,0,b"") != -1 { fail CheckErr.Failed(128); }
 }
 
-func validateAndLoadPeers(s: []u8) -> !void {
+func validateAndLoadPeers(s: []u8) -> void ! StartErr {
     peerCount = 0
     var start: usize = 0
     while start < s.len {
-        if peerCount >= 4 { fail 22; }
+        if peerCount >= 4 { fail StartErr.Peers; }
         var end = start
         var colon = start
         while end < s.len && s[end] != 44 {
-            if s[end] <= 32 { fail 22; }
+            if s[end] <= 32 { fail StartErr.Peers; }
             if s[end] == 58 { colon = end; }
             end = end+1
         }
-        if colon == start || end+1 == s.len || end-start > 64 { fail 22; }
-        let port = number(s[colon+1..end])?
-        if port == 0 || port > 65535 { fail 22; }
+        if colon == start || end+1 == s.len || end-start > 64 { fail StartErr.Peers; }
+        let port = number(s[colon+1..end])
+        if port.err != 0 || port.val == 0 || port.val > 65535 { fail StartErr.Peers; }
         let p = peerCount
         let plen = end - start
         for i in 0..plen { peerAddrData[p*64+i] = s[start+i]; }
@@ -2430,29 +2544,29 @@ func hexVal(c: u8) -> i32 {
     return -1
 }
 
-func putUtf8(mut dst: []mut u8, mut p: usize, cp: u32) -> !usize {
+func putUtf8(mut dst: []mut u8, mut p: usize, cp: u32) -> usize ! StmtErr {
     if cp == 39 {
-        if p + 2 > dst.len { fail 28; }
+        if p + 2 > dst.len { fail StmtErr.TooLong; }
         dst[p] = 39; dst[p+1] = 39; return p + 2
     }
     if cp < 0x80 {
-        if p + 1 > dst.len { fail 28; }
+        if p + 1 > dst.len { fail StmtErr.TooLong; }
         dst[p] = cp as u8; return p + 1
     }
     if cp < 0x800 {
-        if p + 2 > dst.len { fail 28; }
+        if p + 2 > dst.len { fail StmtErr.TooLong; }
         dst[p] = (0xc0 | (cp >> 6)) as u8
         dst[p+1] = (0x80 | (cp & 0x3f)) as u8
         return p + 2
     }
     if cp < 0x10000 {
-        if p + 3 > dst.len { fail 28; }
+        if p + 3 > dst.len { fail StmtErr.TooLong; }
         dst[p] = (0xe0 | (cp >> 12)) as u8
         dst[p+1] = (0x80 | ((cp >> 6) & 0x3f)) as u8
         dst[p+2] = (0x80 | (cp & 0x3f)) as u8
         return p + 3
     }
-    if p + 4 > dst.len { fail 28; }
+    if p + 4 > dst.len { fail StmtErr.TooLong; }
     dst[p] = (0xf0 | (cp >> 18)) as u8
     dst[p+1] = (0x80 | ((cp >> 12) & 0x3f)) as u8
     dst[p+2] = (0x80 | ((cp >> 6) & 0x3f)) as u8
@@ -2471,20 +2585,20 @@ func matchAtCI(s: []u8, pos: usize, word: []u8) -> bool {
 
 // Normalize SQLite .dump unistr('...') string expressions into standard SQL
 // single-quoted literals with UTF-8 bytes and doubled '' quotes.
-func normalizeDumpStmt(src: []u8, mut dst: []mut u8) -> !usize {
+func normalizeDumpStmt(src: []u8, mut dst: []mut u8) -> usize ! StmtErr {
     var i: usize = 0
     var o: usize = 0
     while i < src.len {
         let prevOk = i == 0 || !isIdentChar(src[i-1])
         if prevOk && matchAtCI(src, i, b"unistr('") {
             i = i + 8
-            if o >= dst.len { fail 28; }
+            if o >= dst.len { fail StmtErr.TooLong; }
             dst[o] = 39; o = o + 1
             while i < src.len {
                 let ch = src[i]
                 if ch == 39 {
                     if i + 1 < src.len && src[i+1] == 39 {
-                        if o + 2 > dst.len { fail 28; }
+                        if o + 2 > dst.len { fail StmtErr.TooLong; }
                         dst[o] = 39; dst[o+1] = 39; o = o + 2
                         i = i + 2
                         continue
@@ -2495,7 +2609,7 @@ func normalizeDumpStmt(src: []u8, mut dst: []mut u8) -> !usize {
                 if ch == 92 && i + 1 < src.len {
                     let nx = src[i+1]
                     if nx == 92 {
-                        if o >= dst.len { fail 28; }
+                        if o >= dst.len { fail StmtErr.TooLong; }
                         dst[o] = 92; o = o + 1; i = i + 2; continue
                     }
                     if nx == 110 { o = putUtf8(dst, o, 10)?; i = i + 2; continue; }
@@ -2538,24 +2652,24 @@ func normalizeDumpStmt(src: []u8, mut dst: []mut u8) -> !usize {
                         if ok { o = putUtf8(dst, o, cp)?; i = i + 10; continue; }
                     }
                 }
-                if o >= dst.len { fail 28; }
+                if o >= dst.len { fail StmtErr.TooLong; }
                 dst[o] = ch; o = o + 1; i = i + 1
             }
             if i < src.len && src[i] == 41 { i = i + 1; }
-            if o >= dst.len { fail 28; }
+            if o >= dst.len { fail StmtErr.TooLong; }
             dst[o] = 39; o = o + 1
             continue
         }
         if src[i] == 39 {
-            if o >= dst.len { fail 28; }
+            if o >= dst.len { fail StmtErr.TooLong; }
             dst[o] = 39; o = o + 1; i = i + 1
             while i < src.len {
                 let ch = src[i]
-                if o >= dst.len { fail 28; }
+                if o >= dst.len { fail StmtErr.TooLong; }
                 dst[o] = ch; o = o + 1; i = i + 1
                 if ch == 39 {
                     if i < src.len && src[i] == 39 {
-                        if o >= dst.len { fail 28; }
+                        if o >= dst.len { fail StmtErr.TooLong; }
                         dst[o] = 39; o = o + 1; i = i + 1
                         continue
                     }
@@ -2564,7 +2678,7 @@ func normalizeDumpStmt(src: []u8, mut dst: []mut u8) -> !usize {
             }
             continue
         }
-        if o >= dst.len { fail 28; }
+        if o >= dst.len { fail StmtErr.TooLong; }
         dst[o] = src[i]; o = o + 1; i = i + 1
     }
     return o
@@ -2583,16 +2697,16 @@ func tableAllowed(name: []u8) -> bool {
     return false
 }
 
-func restoreSqlDump(path: str) -> !void uses /fs:rw, /clock:ro, /io/stdout:wo {
+func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro, /io/stdout:wo {
     let fd = fs.open_ro(path)?
     defer fs.close(fd)
     let fsize = fs.fsize(fd)?
-    if fsize > (restoreBuf.len as u64) { fail 28; }
+    if fsize > (restoreBuf.len as u64) { fail StartErr.DumpTooLarge; }
     let total = fsize as usize
     var got: usize = 0
     while got < total {
         let n = fs.pread(fd, got as u64, restoreBuf[got..total])?
-        if n == 0 { fail 5; }
+        if n == 0 { fail StartErr.DumpCut; }
         got = got + n
     }
     restoreTables = 0
@@ -2613,14 +2727,14 @@ func restoreSqlDump(path: str) -> !void uses /fs:rw, /clock:ro, /io/stdout:wo {
         var end = pos
         while end < total {
             let ch = data[end]
-            if slen >= restoreStmt.len { fail 28; }
+            if slen >= restoreStmt.len { fail StmtErr.TooLong; }
             restoreStmt[slen] = ch
             slen = slen + 1
             end = end + 1
             if inStr {
                 if ch == 39 {
                     if end < total && data[end] == 39 {
-                        if slen >= restoreStmt.len { fail 28; }
+                        if slen >= restoreStmt.len { fail StmtErr.TooLong; }
                         restoreStmt[slen] = 39
                         slen = slen + 1
                         end = end + 1
@@ -2683,7 +2797,7 @@ func restoreSqlDump(path: str) -> !void uses /fs:rw, /clock:ro, /io/stdout:wo {
     println("restored tables={restoreTables} rows={restoreRows} skipped={restoreSkipped}")
 }
 
-func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func run() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | raft.RpcErr | Errno) uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let envPassword = os.env("DELTADB_PASSWORD")
     var raftSecret: str = ""
     var secret: str = ""
@@ -2703,7 +2817,7 @@ func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo,
         var value: str = ""
         if end < arg.len { value = arg[end+1..arg.len].as_str(); }
         else {
-            if i >= os.argc() { fail 22; }
+            if i >= os.argc() { fail StartErr.Option; }
             value = os.argv(i)
             i = i+1
         }
@@ -2717,16 +2831,16 @@ func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo,
         else if storage.TblEqual(flag,b"--restore-sql") { restoreSqlPath = value; }
         else if storage.TblEqual(flag,b"--only-tables") {
             let b = str.as_bytes(value)
-            if b.len > restoreOnly.len { fail 22; }
+            if b.len > restoreOnly.len { fail StartErr.Option; }
             restoreOnlyLen = copyAt(restoreOnly, 0, b)
         }
         else if storage.TblEqual(flag,b"--raft-id") {
-            node = number(str.as_bytes(value))?
-            if node == 0 { fail 22; }
-        } else { fail 22; }
+            node = number(str.as_bytes(value)) ?? 0
+            if node == 0 { fail StartErr.Option; }
+        } else { fail StartErr.Option; }
     }
     let raw = str.as_bytes(secret)
-    if raw.len >= PASSWORD_CAP { fail 22; }
+    if raw.len >= PASSWORD_CAP { fail StartErr.PasswordTooLong; }
     if str.as_bytes(raftSecret).len == 0 { raftSecret = secret; }
     raft.RaftSetSecret(str.as_bytes(raftSecret))
     passwordSet = raw.len > 0
@@ -2762,14 +2876,25 @@ func run() -> !void uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo,
 @assert_fact(allocates == none)
 @budget(arena = 64MiB, threads = 5, disk_write = 1GiB)
 func main() -> i32 uses /env:ro, /net/tcp:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
-    let result = run()
-    if result.err != 0 {
-        let _err = result.err
-        if _err == 7101 { eprintln("refusing to start cluster node with damaged WAL; restore or install snapshot from a healthy peer"); }
-        else if _err == 7102 { eprintln("incompatible v0.1.0 data directory (checkpoint.snap detected); use a fresh --data directory"); }
-        else if _err == 7103 { eprintln("incompatible v0.1.0 WAL record format"); }
-        else { eprintln("deltadbd failed (error {_err})"); }
-        return 1
+    match run() {
+        Result.Ok => { return 0; }
+        StartErr.DamagedLog => eprintln("refusing to start cluster node with damaged WAL; restore or install snapshot from a healthy peer"),
+        storage.WalErr.OldFormat => eprintln("incompatible v0.1.0 data directory (checkpoint.snap detected); use a fresh --data directory"),
+        StartErr.OldRecords => eprintln("incompatible v0.1.0 WAL record format"),
+        StartErr.Option => eprintln("deltadbd failed: unknown option or missing value"),
+        StartErr.Peers => eprintln("deltadbd failed: --peers needs up to 4 host:port pairs, separated by commas"),
+        StartErr.PasswordTooLong => eprintln("deltadbd failed: the password is longer than 16383 bytes"),
+        StartErr.NotEmpty => eprintln("deltadbd failed: --self-check needs a new --data directory and no --peers"),
+        StartErr.DumpTooLarge => eprintln("deltadbd failed: the SQL dump is larger than 2 MiB"),
+        StartErr.DumpCut => eprintln("deltadbd failed: the SQL dump became shorter while it was read"),
+        CheckErr.Failed(n) => eprintln("deltadbd failed: self-check {}",n),
+        .Errno(code) => eprintln("deltadbd failed (error {})",code),
+        storage.WalErr.Damaged | storage.WalErr.CutShort => eprintln("deltadbd failed: a checkpoint or a state file is damaged"),
+        storage.WalErr.BadPath => eprintln("deltadbd failed: the --data path cannot be used"),
+        DbErr.BadRecord => eprintln("deltadbd failed: a logged record does not decode"),
+        DbErr.Duplicate => eprintln("deltadbd failed: a restored row has a primary key that exists"),
+        DbErr.Full => eprintln("deltadbd failed: a table is full"),
+        _ => eprintln("deltadbd failed: the log, a checkpoint or the dump has content that cannot be used"),
     }
-    return 0
+    return 1
 }
