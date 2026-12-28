@@ -76,6 +76,7 @@ are Kuda source. Try the following programs without a running server.
 | [Frames](examples/frames/frames.kd) | Read a split RESP frame, echo a bulk value containing CRLF and advance to the next request. |
 | [Transactions](examples/transactions/transactions.kd) | Observe a serialization conflict and retry the transaction from a new snapshot. |
 | [Index churn](examples/churn/churn.kd) | Check 65,536 writes against an array, including rollbacks and 16 snapshot restores. |
+| [Client frames](tests/client_frames_test.kd) | Check truncated fields, exact fits and PostgreSQL null values without a server. |
 | [Engine tests](tests/pure_tables_tx_test.kd) | Exercise full tables, colliding keys, malformed snapshots, transactions and wire boundaries. |
 
 Run from the project root. Each program exits with zero on success.
@@ -85,6 +86,7 @@ kuda build -o ./frames ./examples/frames && ./frames
 kuda build -o ./transactions ./examples/transactions && ./transactions
 kuda build -o ./churn ./examples/churn && ./churn
 kuda build -o ./tables-test tests/pure_tables_tx_test.kd && ./tables-test
+kuda build -o ./client-test client/client.kd tests/client_frames_test.kd && ./client-test
 ```
 
 ## Try indexed SQL on a live server

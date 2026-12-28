@@ -452,14 +452,21 @@ func WriteSQLEsc(mut out: []mut u8, pos: usize, s: []u8) -> usize {
     return p
 }
 
-func be(mut out: []mut u8, i: usize, n: usize) {
+func be(mut out: []mut u8, i: usize, n: usize) -> bool {
+    guard i <= out.len && out.len - i >= 4 && n <= 0xffffffff else {
+        return false
+    }
     out[i] = (n >> 24) as u8
     out[i + 1] = (n >> 16) as u8
     out[i + 2] = (n >> 8) as u8
     out[i + 3] = n as u8
+    return true
 }
 
-func readBE(data: []u8, i: usize) -> usize {
+func readBE(data: []u8, i: usize) -> !usize {
+    guard i <= data.len && data.len - i >= 4 else {
+        fail 71
+    }
     return (data[i] as usize) * 16777216 + (data[i + 1] as usize) * 65536 + (data[i + 2] as usize) * 256 + (data[i + 3] as usize)
 }
 
@@ -475,8 +482,9 @@ func PgStartup(mut out: []mut u8, user: []u8, database: []u8) -> usize {
     guard p <= out.len else {
         return text.Bad()
     }
-    be(out, 0, p)
-    be(out, 4, 196608)
+    guard be(out, 0, p) && be(out, 4, 196608) else {
+        return text.Bad()
+    }
     return p
 }
 
@@ -484,8 +492,10 @@ func PgMessage(mut out: []mut u8, kind: u8, s: []u8) -> usize {
     guard out.len >= 6 && s.len <= out.len - 6 && text.IndexOfByte(s, 0) < 0 else {
         return text.Bad()
     }
+    guard be(out, 1, s.len + 5) else {
+        return text.Bad()
+    }
     out[0] = kind
-    be(out, 1, s.len + 5)
     let n = text.Put(out, 5, s)
     return text.Byte(out, n, 0)
 }
@@ -505,7 +515,9 @@ func PgIterRows(rows: []u8, pos: usize, row: &mut PgRow) -> bool {
     guard pos <= rows.len && rows.len - pos >= 7 && rows[pos] == PG_ROW else {
         return false
     }
-    let size = readBE(rows, pos + 1)
+    let length = readBE(rows, pos + 1)
+    if length.err != 0 { return false }
+    let size = length.val
     guard size >= 6 && size <= rows.len - pos - 1 else {
         return false
     }
@@ -519,7 +531,9 @@ func PgIterRows(rows: []u8, pos: usize, row: &mut PgRow) -> bool {
         guard stop - p >= 4 else {
             return false
         }
-        let n = readBE(rows, p)
+        let field = readBE(rows, p)
+        if field.err != 0 { return false }
+        let n = field.val
         p = p + 4
         row.start[i] = p
         row.isNull[i] = n == 0xffffffff
@@ -540,8 +554,9 @@ func PgIterRows(rows: []u8, pos: usize, row: &mut PgRow) -> bool {
 }
 
 func pgRead(c: &Conn, mut frame: []mut u8) -> !usize uses /net:rw, /clock:ro {
+    guard frame.len >= 5 else { fail 22 }
     receive(c, frame[0..5])?
-    let size = readBE(frame, 1)
+    let size = readBE(frame, 1)?
     guard size >= 4 && size < frame.len else {
         fail 71
     }
@@ -584,7 +599,7 @@ func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> !void uses /net:rw, /
         guard buf[0] == PG_AUTH && size == 9 && !ok else {
             fail 71
         }
-        let code = readBE(buf, 5)
+        let code = readBE(buf, 5)?
         if code == 0 {
             ok = true
             continue
