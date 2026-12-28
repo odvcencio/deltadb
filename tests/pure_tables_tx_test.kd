@@ -253,7 +253,7 @@ func verify_decimal() -> i32 {
         let n = text.FmtU64(i as u64,out)
         if n == 0 || (n > 1 && out[0] == 48) { return 117 }
         let decoded = text.ParseU64(out[0..n])
-        if !decoded.ok || decoded.val != (i as u64) { return 118 }
+        if decoded.is_none() || (decoded ?? text.Parsed.{ val: 0u64, consumed: 0 }).val != (i as u64) { return 118 }
         out[0] = 88
         if text.FmtU64(i as u64,out[0..n-1]) != 0 || out[0] != 88 { return 119 }
     }

@@ -82,16 +82,16 @@ func copyAt(mut dst: []mut u8, p: usize, s: []u8) -> usize {
 
 func number(s: []u8) -> !u64 {
     let parsed = text.ParseU64(s)
-    if !parsed.ok { fail 22; }
-    return parsed.val
+    if parsed.is_none() { fail 22; }
+    return (parsed ?? text.Parsed.{ val: 0u64, consumed: 0 }).val
 }
 
 func signed(s: []u8) -> !i64 {
     // Keep the wire grammar strict even though ParseI64 accepts a plus.
     if s.len > 0 && s[0] == 43 { fail 22; }
     let parsed = text.ParseI64(s)
-    if !parsed.ok { fail 22; }
-    return parsed.val
+    if parsed.is_none() { fail 22; }
+    return (parsed ?? text.Parsed.{ val: 0i64, consumed: 0 }).val
 }
 
 func digits(mut dst: []mut u8, pos: usize, value: u64) -> usize {

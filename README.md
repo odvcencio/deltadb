@@ -33,16 +33,16 @@ In standalone mode, the server scans past damaged records in overlapping 4 KiB b
 
 ## Build & Run
 
-On Linux amd64, use the full static `kuda` compiler with native sockets,
-channels, durable files, `std.crypto.Crc32cUpdate`, `std.text.ScanU64` and
-`std.sort.PartialSortBy`. The project selects the native backend by default.
-You can build the server with only this compiler and the project sources.
+Use the [standalone Linux/amd64 Kuda compiler](https://github.com/odvcencio/kuda/tree/main/kudac/standalone)
+with native sockets, fibers, durable files and optional numeric parse results.
+Put its `bin` directory first on your path. The compiler embeds its library
+and creates a new executable at the requested path. Choose a new output
+name for each build. The standalone compiler is a preview. Keep the full
+compiler's separate language and verification checks in your release process.
 The Python client is optional and runs the live tests. Set
 `DELTADB_PASSWORD` in the environment to require authentication.
 
 ```sh
-kuda check ./cmd/deltadbd
-kuda lint --strict ./wire ./storage ./sql ./vector ./raft ./cmd/deltadbd
 kuda build -o deltadbd ./cmd/deltadbd
 ./deltadbd --self-check --data "$(mktemp -d)"
 python3 tests/e2e_live_test.py --binary ./deltadbd --label native
@@ -81,10 +81,10 @@ are Kuda source. Try the following programs without a running server.
 Run from the project root. Each program exits with zero on success.
 
 ```sh
-kuda run --target=native ./examples/frames
-kuda run --target=native ./examples/transactions
-kuda run --target=native ./examples/churn
-kuda run --target=native tests/pure_tables_tx_test.kd
+kuda build -o ./frames ./examples/frames && ./frames
+kuda build -o ./transactions ./examples/transactions && ./transactions
+kuda build -o ./churn ./examples/churn && ./churn
+kuda build -o ./tables-test tests/pure_tables_tx_test.kd && ./tables-test
 ```
 
 ## Try indexed SQL on a live server

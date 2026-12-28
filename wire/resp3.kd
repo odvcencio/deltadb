@@ -199,8 +199,8 @@ func parseCommand(s: []u8, mut cmd: &mut RespCommand, stream: bool) -> u8 {
             if !ms && !PgwEq(unit,b"ex") { return 0; }
         } else if n != 3 { return 0; }
         let parsed = text.ParseU64(s[cmd.Start[n-1]..cmd.End[n-1]])
-        if !parsed.ok || parsed.val == 0 { return 0; }
-        let amount = parsed.val
+        let amount = (parsed ?? text.Parsed.{ val: 0u64, consumed: 0 }).val
+        if amount == 0 { return 0; }
         cmd.Millis = amount
         if !ms {
             if amount > 0x7fffffffffffffffu64/1000 { return 0; }

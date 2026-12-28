@@ -1,6 +1,8 @@
 # Deploy DeltaDB 0.3.0
 
-Build the daemon with Kuda from the repository root. Set
+Build from the repository root with the standalone Linux/amd64 Kuda preview.
+See the [build instructions](../README.md#build--run) and verify your release
+before deployment. Set
 `DELTADB_PASSWORD` through your secret manager before starting it.
 
 ```sh
