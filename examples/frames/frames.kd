@@ -1,0 +1,22 @@
+pkg frames
+
+import (
+    deltadb.storage
+    deltadb.wire
+)
+
+// A bulk string can contain CRLF. Advance by Consumed, keeping the
+// unfinished tail until the transport delivers more bytes.
+func main() -> i32 {
+    let buffer = b"*2\r\n$4\r\nPING\r\n$4\r\na\r\nb\r\nGET key\r\n"
+    var cmd: wire.RespCommand
+    if wire.RespParse(buffer[0..20],&mut cmd) != 0 || cmd.Invalid || cmd.Consumed != 0 { return 1 }
+    if wire.RespParse(buffer,&mut cmd) != wire.RespPing { return 2 }
+    let payload = buffer[cmd.Start[1]..cmd.End[1]]
+    var reply: [10]u8
+    if wire.RespBulk(reply,payload) != 10 || !storage.TblEqual(reply,b"$4\r\na\r\nb\r\n") { return 3 }
+    let next = cmd.Consumed
+    if wire.RespParse(buffer[next..buffer.len],&mut cmd) != wire.RespGet { return 4 }
+    if next+cmd.Consumed != buffer.len { return 5 }
+    return 0
+}

@@ -1,10 +1,10 @@
 # Deploy DeltaDB 0.3.0
 
-Build the daemon with Kuda 0.10.2 from the repository root. Set
+Build the daemon with Kuda from the repository root. Set
 `DELTADB_PASSWORD` through your secret manager before starting it.
 
 ```sh
-kuda build --target c23 -o deltadbd ./cmd/deltadbd
+kuda build -o deltadbd ./cmd/deltadbd
 ./deltadbd --data ./deltadb-data --pg 127.0.0.1:5432 --resp 127.0.0.1:6379
 ```
 

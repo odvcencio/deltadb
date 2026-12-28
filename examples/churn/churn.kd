@@ -1,0 +1,59 @@
+pkg churn
+
+import (
+    deltadb.storage
+    std.text
+)
+
+// A fixed seed makes the same 65,536 changes on every backend.
+// Compare the index with a plain array after each 256-write transaction.
+var snapshot: [16384]u8
+
+func main() -> i32 {
+    storage.TblReset()
+    let t = storage.TblCreate(b"jobs",false)
+    if storage.TblAddCol(t,b"queue",1,false) != 0 { return 1 }
+    for i in 0..512 {
+        let row = storage.TblInsert(t,i as i64)
+        if row != (i as i32) || storage.TblSetCell(row,0,b"-0") != 0 { return 2 }
+    }
+    if storage.TblCreateIndex(b"by_queue",t,0,false) < 0 { return 3 }
+
+    var model: [512]u8
+    var rows: [512]u32
+    var digits: [20]u8
+    var seed: u64 = 31
+    for round in 0..256 {
+        let rollback = round%5 == 0
+        storage.TblSavepoint()
+        for step in 0..256 {
+            seed = (seed*1664525+1013904223) & 0xffffffffu64
+            let row = (seed >> 23) as usize
+            let queue = (seed >> 12) % 17
+            let n = text.FmtU64(queue,digits)
+            if storage.TblSetCell(row as i32,0,digits[0..n]) != 0 { return 4 }
+            if !rollback { model[row] = queue as u8 }
+        }
+        if rollback { storage.TblUndo() }
+        else { storage.TblRelease() }
+        if round%16 == 15 {
+            let n = storage.TblSnapshotEncode(snapshot)
+            if n == 0 || storage.TblSnapshotDecode(snapshot[0..n]) != 0 { return 5 }
+        }
+        var seen: [512]bool
+        var total: usize = 0
+        for q in 0..17 {
+            let n = text.FmtU64(q as u64,digits)
+            let count = storage.TblSelectEq(t,0,digits[0..n],rows) as usize
+            if !storage.TblLastUsedIndex() { return 6 }
+            for i in 0..count {
+                let row = rows[i]
+                if row >= 512 || seen[row] || model[row] != (q as u8) { return 7 }
+                seen[row] = true
+                total = total+1
+            }
+        }
+        if total != 512 { return 8 }
+    }
+    return 0
+}

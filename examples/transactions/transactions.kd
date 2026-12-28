@@ -1,0 +1,26 @@
+pkg transactions
+
+import deltadb.storage
+
+// Two readers see the same stock count. Only the first writer can commit.
+// The loser must restart the entire transaction against the new snapshot.
+func main() -> i32 {
+    storage.TxReset()
+    let key = storage.TxHashBytes(b"stock")
+    let first = storage.TxBegin()
+    let second = storage.TxBegin()
+    if first < 0 || second < 0 { return 1 }
+    if storage.TxReadTrack(first,1,0,key) != 0 { return 2 }
+    if storage.TxReadTrack(second,1,0,key) != 0 { return 3 }
+    if storage.TxStagePut(first,1,0,key,b"9") != 0 { return 4 }
+    if storage.TxStagePut(second,1,0,key,b"9") != 0 { return 5 }
+    if storage.TxCommitCheckSsi(first) != 0 { return 6 }
+    if storage.TxCommitCheckSsi(second) != 40001 { return 7 }
+
+    let retry = storage.TxBegin()
+    if storage.TxReadTrack(retry,1,0,key) != 0 { return 8 }
+    if storage.TxStagePut(retry,1,0,key,b"8") != 0 { return 9 }
+    if storage.TxCommitCheckSsi(retry) != 0 { return 10 }
+    if storage.TxCommits() != 2 || storage.TxAborts() != 1 { return 11 }
+    return 0
+}

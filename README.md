@@ -1,8 +1,8 @@
 # DeltaDB (`δDB`)
 
-A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, and Raft-replicated database written **100% in pure Kuda (`δ&` v0.10.2)** — **zero Go code, zero `go.mod`, zero external dependencies**.
+DeltaDB combines a key-value cache, SQL transactions, quantized vector search, and Raft replication in pure Kuda. The server uses Kuda's standard library and has no external package dependencies.
 
-`cmd/deltadbd` compiles directly to a **`269,568 B` (`263.2 KiB`)** statically linked x86-64 ELF (`--runtime=pthread`, `588/588` `allocates: null`) or **`319,424 B` (`311.9 KiB`)** on default M:N work-stealing fibers with Linux `epoll` + `eventfd` (`614/614` `allocates: null`, `ZERO DT_NEEDED`).
+The native Linux server uses five OS threads for its connection handlers and background work. Kuda schedules the fibers with `ppoll` and `eventfd`.
 
 ## Highlights (`v0.3.0`)
 
@@ -16,7 +16,7 @@ A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, an
 
 | Package | Files | Responsibility |
 | --- | --- | --- |
-| `wire/` | `wire.kd`, `pgwire.kd`, `resp3.kd` | `@wire` framing (`PageHeader`, `WalHeader`, `RpcFrame`, `ManifestMeta`), CRC-32C Castagnoli, PGWire v3 `@fsm` framing & virtual `pg_catalog`, RESP3/RESP2 parser & encoder |
+| `wire/` | `wire.kd`, `pgwire.kd`, `resp3.kd` | `@wire` framing (`PageHeader`, `WalHeader`, `RpcFrame`, `ManifestMeta`), CRC-32C Castagnoli via `std.crypto`, PGWire v3 `@fsm` framing & virtual `pg_catalog`, RESP3/RESP2 parser & encoder |
 | `storage/` | `cache.kd`, `mvcc.kd`, `tables.kd`, `tx.kd`, `diskwal.kd` | 4-shard CLOCK/S3-FIFO cache, MVCC + Cahill SSI (`40001`), multi-table SQL slabs (`8,192` rows, open-addressed FNV-1a secondary indexes, inner/left joins, `EXPLAIN`, CRC-32C `TBS1` snapshots), and durable native `fs.*` WAL with mid-log resync, truncation, atomic checkpoint compaction, and snapshot installation |
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
@@ -25,20 +25,152 @@ A zero-GC, zero-dependency hybrid caching, ACID SQL, quantized vector search, an
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
+## Recovery after a crash
+
+On startup, DeltaDB checks each write-ahead log (WAL) header and payload with CRC-32C. If a crash leaves the old WAL after a checkpoint was published, DeltaDB skips a contiguous, verified prefix only when it ends at the checkpoint's index and term. The server can then replay later writes without repeating an increment already in the snapshot.
+
+In standalone mode, the server scans past damaged records in overlapping 4 KiB blocks, keeps later valid records, and trims an unrecoverable tail. Check `wal_corrupt_skipped` in `INFO` for skipped regions. In cluster mode, a damaged WAL stops startup and stays intact.
+
 ## Build & Run
+
+On Linux amd64, use the full static `kuda` compiler with native sockets,
+channels, durable files, `std.crypto.Crc32cUpdate`, `std.text.ScanU64` and
+`std.sort.PartialSortBy`. The project selects the native backend by default.
+You can build the server with only this compiler and the project sources.
+The Python client is optional and runs the live tests. Set
+`DELTADB_PASSWORD` in the environment to require authentication.
 
 ```sh
 kuda check ./cmd/deltadbd
 kuda lint --strict ./wire ./storage ./sql ./vector ./raft ./cmd/deltadbd
-kuda build --target c23 -o deltadbd ./cmd/deltadbd
-./deltadbd --self-check --data /tmp/deltadb-sc
-python3 tests/e2e_live_test.py --binary ./deltadbd --label fibers
-./deltadbd --pg 127.0.0.1:5432 --resp 127.0.0.1:6379 --data ./deltadb-data --password "$DELTADB_PASSWORD"
+kuda build -o deltadbd ./cmd/deltadbd
+./deltadbd --self-check --data "$(mktemp -d)"
+python3 tests/e2e_live_test.py --binary ./deltadbd --label native
+./deltadbd --pg 127.0.0.1:5432 --resp 127.0.0.1:6379 --data ./deltadb-data
 ```
 
-See [`RESULTS.md`](RESULTS.md) for measured binary sizes, compiler receipt proofs, live TCP verification, and current runtime notes. For deployment manifests, see [`deploy/README.md`](deploy/README.md).
+On Linux, `@budget(threads = 5)` sets the worker count. A slow socket yields
+to other fibers. Standalone RESP sessions share the database lock for PING,
+GET and MGET. Each session processes up to 32 consecutive reads per batch.
+After 16 batches join a group, new readers wait for the next lock acquisition.
+The last reader releases the lock. Each reader leaves the group before sending
+its replies. A long query or synchronous WAL write can still delay other
+sessions that need that lock.
+
+GET and MGET reuse the bulk frame stored with each value. SQL and snapshots
+read the same payload without its framing. Integer columns keep a parsed
+sort key for each nonempty cell. These changes reserve an extra 72 KiB for
+framing and 512 KiB for sort keys. The WAL and checkpoint formats are unchanged.
+
+See [`RESULTS.md`](RESULTS.md) for measurements from the published release. For deployment manifests, see [`deploy/README.md`](deploy/README.md).
 
 *(The prior Go-hosted `v0.1.0` release remains tagged at `v0.1.0`.)*
+
+## Try the engine in pure Kuda
+
+The server, storage engine, SQL parser, replication and both network protocols
+are Kuda source. Try the following programs without a running server.
+
+| Program | What to look for |
+|---|---|
+| [Frames](examples/frames/frames.kd) | Read a split RESP frame, echo a bulk value containing CRLF and advance to the next request. |
+| [Transactions](examples/transactions/transactions.kd) | Observe a serialization conflict and retry the transaction from a new snapshot. |
+| [Index churn](examples/churn/churn.kd) | Check 65,536 writes against an array, including rollbacks and 16 snapshot restores. |
+| [Engine tests](tests/pure_tables_tx_test.kd) | Exercise full tables, colliding keys, malformed snapshots, transactions and wire boundaries. |
+
+Run from the project root. Each program exits with zero on success.
+
+```sh
+kuda run --target=native ./examples/frames
+kuda run --target=native ./examples/transactions
+kuda run --target=native ./examples/churn
+kuda run --target=native tests/pure_tables_tx_test.kd
+```
+
+## Try indexed SQL on a live server
+
+Send each statement as a separate query through a PostgreSQL client. The
+integer columns normalize leading zeros and negative zero. The label keeps
+its spelling. The indexed lookup returns `1, 0, 001` and the rollback leaves
+the score at zero.
+
+```sql
+CREATE TABLE jobs (id INT PRIMARY KEY, score INT, label TEXT);
+CREATE INDEX by_score ON jobs (score);
+INSERT INTO jobs VALUES (001, -0, '001');
+SELECT * FROM jobs WHERE score = 0 ORDER BY id LIMIT 8;
+BEGIN;
+UPDATE jobs SET score = 12 WHERE id = 0001;
+ROLLBACK;
+SELECT * FROM jobs WHERE id = 1;
+```
+
+Inserting `1` again returns SQLSTATE `23505` for a duplicate key. Filling
+all 8,192 row slots and inserting a new key returns `53100`.
+
+## Reproduce the stress tests
+
+[The Python client](tests/stress_live_test.py) starts private servers on
+loopback using temporary data directories. It kills only those servers.
+The default run checks pipelined RESP replies, compares seeded SQL with SQLite,
+and verifies every increment while a conflicting SQL transaction is open.
+After each forced restart it checks the committed state again.
+
+```sh
+python3 tests/stress_live_test.py --binary ./deltadbd
+python3 tests/stress_live_test.py --binary ./deltadbd --suite sql --seed 728 --rounds 4 --steps 127
+python3 tests/stress_live_test.py --binary ./deltadbd --suite mixed --clients 15 --rounds 5 --steps 128
+python3 tests/stress_live_test.py --binary ./deltadbd --suite capacity
+python3 tests/stress_live_test.py --binary ./deltadbd --suite backpressure
+python3 tests/stress_live_test.py --binary ./deltadbd --suite readers --clients 15 --steps 128
+```
+
+The opt-in capacity test fills all row slots, checkpoints and reopens the
+database three times. It compares the first eight sorted rows with Python's
+sort. Startup timing includes the client's 20 ms port polling interval.
+Compare timings on the same host and storage. The checks use values and
+error codes, with no timing threshold.
+
+The backpressure test fills all 16 RESP slots. It verifies replies to
+fragmented requests and checks that SQL and RESP operations keep working
+while another client leaves more than 8 MiB of replies unread.
+
+The readers test changes one key under concurrent 16-key MGET requests.
+All copies in a reply must agree. Each reader must see nondecreasing values,
+and the last acknowledged write must survive a forced restart.
+
+### Measure with a Kuda client
+
+The harness starts a private server and loads 16 distinct keys. The
+[Kuda client](tests/native_pipeline/native_pipeline.kd) sends pipelined PING, GET and
+16-key MGET requests with one connection and then four. It checks every
+reply byte. Each line reports the median of five elapsed times in
+nanoseconds, including client work and network I/O.
+
+```sh
+kuda build --target=native -o pipeline-client tests/native_pipeline
+python3 tests/stress_live_test.py --binary ./deltadbd --suite native --pipeline-client ./pipeline-client
+```
+
+### Recover a checkpoint written by a native program
+
+[The WAL example](examples/wal/wal.kd) writes 64 records, publishes a checkpoint,
+adds one more record and leaves a partial frame on disk. It then reopens the
+log and checks that recovery removed only the partial frame.
+
+The client verifies the files before starting the server. It then checks
+the recovered keys through RESP and SQL, writes a new value and checks it
+again after a restart.
+
+```sh
+kuda build -o wal-native ./examples/wal
+python3 tests/stress_live_test.py --binary ./deltadbd --suite wal --wal-example ./wal-native
+```
+
+For a manual run, pass `./wal-native` a new subdirectory inside a private
+scratch directory. The example refuses an existing destination. Start
+`deltadbd` with `--data` pointing to that new directory. `MGET k v` returns
+`64` from the checkpoint and `new` from the log.
 
 ## License
 
