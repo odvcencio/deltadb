@@ -55,7 +55,8 @@ func mvcc_finish(h: &mut TxHandle) -> !i32 {
 
 func MvccDemoLinearFsm() -> i32 {
     var h: TxHandle = TxHandle.{ id: 1, state: TxState_initial(), read_hlc: 0, read_lsn: 0, active: 1 }
-    mvcc_finish(&mut h)
+    let done = mvcc_finish(&mut h)
+    if done.err != 0 { return -1; }
     if h.state == TxState.Committed && h.active == 1 { return 0; }
     return -1
 }

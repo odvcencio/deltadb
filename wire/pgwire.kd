@@ -20,9 +20,8 @@ func PgwStep(state: PgWireState, msg_kind: u8) -> i32 {
     else if msg_kind == 66 { next = PgWireState.Bound; }
     else if msg_kind == 69 || msg_kind == 81 { next = PgWireState.Executing; }
     else if msg_kind != 88 { return -1; }
-    if !PgWireState_can_transition(state, next) { return -1; }
-    pgw_checked(state, next)
-    return next as i32
+    // An illegal edge in the transition table fails and reports -1.
+    return pgw_checked(state, next) ?? -1
 }
 
 func pgw_be32(mut out: []mut u8, i: usize, v: u32) {
