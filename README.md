@@ -465,6 +465,23 @@ BETWEEN expand into comparisons. The [Kuda checks](storage/predicates.kd)
 cover three-valued logic and distinctness. The server protocol follows
 the actual truth stack and the final write of a matching row.
 
+Use up to 32 sort keys, each with ASC or DESC and optional NULLS FIRST
+or NULLS LAST. By default, nulls come last for ASC and first for DESC.
+OFFSET applies after sorting. With a small LIMIT the server retains
+only the prefix needed for the requested page.
+
+```sql
+SELECT DISTINCT score FROM jobs ORDER BY score NULLS FIRST LIMIT 10 OFFSET 5;
+SELECT COUNT(*) FROM jobs WHERE score IS NULL;
+SELECT COUNT(DISTINCT score) FROM jobs;
+```
+
+Single-table DISTINCT groups nulls together. COUNT(*) counts rows,
+COUNT(column) counts present values and COUNT(DISTINCT column) counts
+different present values. These forms return one 64-bit count, including
+zero for an empty input. The current aggregate form takes one expression
+and has no GROUP BY.
+
 ## SQL null values and upgrades
 
 ```sql

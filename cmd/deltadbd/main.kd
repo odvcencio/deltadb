@@ -7,7 +7,6 @@ import (
     deltadb.raft
     deltadb.sql
     std.text
-    std.sort
 )
 
 const (
@@ -1186,84 +1185,6 @@ var (
     describing: bool
 )
 
-struct RowOrder {
-    col: i32,
-    joined: bool,
-    rightSide: bool,
-    numeric: bool,
-    descending: bool,
-}
-
-func compareCell(order: &RowOrder, a: i32, b: i32) -> i32 {
-    if a == b { return 0; }
-    if a < 0 {
-        if storage.TblIsNull(b,order.col) { return 0 }
-        return 1
-    }
-    if b < 0 {
-        if storage.TblIsNull(a,order.col) { return 0 }
-        return -1
-    }
-    if order.numeric { return storage.TblCompareInt(a,b,order.col); }
-    return storage.TblCompareText(a,b,order.col)
-}
-
-func (order: &RowOrder) less(a: u32, b: u32) -> bool {
-    var x = queryRows[a] as i32
-    var y = queryRows[b] as i32
-    if order.joined {
-        x = joinLeft[a] as i32
-        y = joinLeft[b] as i32
-        if order.rightSide { x = joinRight[a]; y = joinRight[b]; }
-    }
-    let cmp = compareCell(order,x,y)
-    if cmp != 0 {
-        if order.descending { return cmp > 0; }
-        return cmp < 0
-    }
-    if !order.joined { return x < y; }
-    if joinLeft[a] != joinLeft[b] { return joinLeft[a] < joinLeft[b]; }
-    return joinRight[a] < joinRight[b]
-}
-
-func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | DbErr) {
-    var order: RowOrder
-    let ordered = take(s,b"order")
-    if ordered {
-        if !take(s,b"by") { fail StmtErr.Syntax; }
-        let token = nextToken(s)
-        let name = stripQual(token)
-        var tid = left
-        if token.len != name.len {
-            tid = storage.TblFind(token[0..token.len-name.len-1])
-            if tid < 0 || (tid != left && tid != right) { fail StmtErr.NoTable; }
-        } else if storage.TblFindCol(left,name) < 0 { tid = right; }
-        order.col = storage.TblFindCol(tid,name)
-        if order.col < 0 { fail StmtErr.NoColumn; }
-        order.joined = right >= 0
-        order.rightSide = tid == right
-        order.numeric = storage.TblColPgOid(tid,order.col) == 20
-        order.descending = take(s,b"desc")
-        if !order.descending { take(s,b"asc"); }
-    }
-    var count = n
-    if take(s,b"limit") {
-        let limit = number(nextToken(s))?
-        if limit < (n as u64) { count = limit as usize; }
-    }
-    if !done(s) { fail StmtErr.Syntax; }
-    if describing { return 0; }
-    for i in 0..n { positions[i] = i as u32; }
-    if ordered && count > 0 {
-        // Break ties by physical row IDs, including both sides of a join.
-        // A short LIMIT only needs a heap of the requested positions.
-        if count <= n/4 {
-            if !sort.PartialSortBy(&order,positions[0..n],count) { fail DbErr.Full; }
-        } else if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail DbErr.Full; }
-    }
-    return count
-}
-
 func cellField(mut out: []mut u8, p: usize, row: i32, col: i32) -> usize ! DbErr {
     if p+4+64 > out.len { fail DbErr.ReplyTooLarge }
     if row < 0 || storage.TblIsNull(row,col) {
@@ -1326,8 +1247,13 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
 }
 
 func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
+    let original = cursor
+    let counting = take(s,b"count") && take(s,b"(")
+    if !counting { cursor = original }
+    let distinct = take(s,b"distinct")
     let start = cursor
     let star = take(s,b"*")
+    if counting && distinct && star { fail StmtErr.Syntax }
     var count: usize = 0
     if !star {
         while true {
@@ -1336,9 +1262,11 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
             if !take(s,b",") { break; }
         }
     }
+    if counting && ((!star && count != 1) || !take(s,b")")) { fail StmtErr.Syntax }
     if !take(s,b"from") { fail StmtErr.Syntax; }
     let name = nextToken(s)
     if wire.PgwEq(name,b"kv") {
+        if counting || distinct { fail StmtErr.Syntax }
         if !take(s,b"where") || !take(s,b"k") || !take(s,b"=") { fail StmtErr.Syntax; }
         let key = nextToken(s)
         if eof || !done(s) { fail StmtErr.Syntax; }
@@ -1357,6 +1285,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     if outer { take(s,b"outer"); }
     else { take(s,b"inner"); }
     if take(s,b"join") {
+        if counting || distinct { fail StmtErr.Syntax }
         return selectJoin(s,tid,outer,explain,out)?
     }
     cursor = suffix
@@ -1381,6 +1310,13 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
         n = whereRows(s,tid)?
         filter = probeColumn
     } else { n = storage.TblScan(tid,queryRows); }
+    if distinct { n = distinctRows(tid,cols[0..count],n)? }
+    if counting {
+        if take(s,b"order") { fail StmtErr.Syntax }
+        let visible = orderRows(s,tid,-1,1)?
+        if !explain { return countReply(out,star,cols[0],n,visible != 0)? }
+        return single(out,b"QUERY PLAN",b"Aggregate",true)
+    }
     n = orderRows(s,tid,-1,n)?
     if explain {
         var plan: [256]u8
