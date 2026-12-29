@@ -39,6 +39,7 @@ verify "null_tests"(missing: bool, required: bool, supplied: bool) {
     let no = SqlNullHit(missing, true)
     verify.invariant(yes || no, "null predicates cover every row")
     verify.invariant(!yes || !no, "null predicates are disjoint")
+    verify.invariant(!missing || yes, "every missing cell passes IS NULL")
     verify.invariant(!yes || missing, "an empty present value passes IS NOT NULL")
     let allowed = SqlCellAllowed(required, supplied, missing)
     verify.invariant(!allowed || !required || (supplied && !yes), "required cells survive projection as values")
@@ -58,6 +59,9 @@ verify "frame_bounds"(version: u16, required: bool, size: usize, remaining: usiz
     verify.invariant(!ok || size == 4294967295 || (size <= remaining && size <= 32768), "ordinary reads stop before the checksum and fit the cell")
     verify.invariant(!ok || size != 4294967295 || (version == 3 && !required), "legacy and required cells cannot decode as null")
     verify.invariant(size > 32768 || size > remaining || ok, "every complete in-range payload fits")
+    let legacy = TableCellFrame(1u16, required, size, 64, remaining)
+    verify.invariant(!legacy || (size <= 64 && size <= remaining), "version one uses a smaller payload limit")
+    verify.invariant(size > 64 || size > remaining || legacy, "complete version one cells can replay")
     verify.invariant(TableCellFrame(version, required, 0, 32768, remaining), "empty consumes no payload bytes")
     verify.invariant(TableCellFrame(3u16, false, 4294967295, 32768, remaining), "null consumes no payload bytes")
 }
@@ -87,6 +91,7 @@ verify "record_kinds"(kind: u8, voters: bool, size: usize) {
     let ok = WalKindFits(kind, voters, size)
     verify.invariant(!ok || (kind >= 5 && kind <= 13), "only supported records")
     verify.invariant(!ok || kind != 12 || (voters && size == 10), "a membership change needs both the roster and the fixed size")
-    verify.invariant(kind != 7 || ok, "historical SQL can replay")
+    verify.invariant(kind < 5 || kind > 11 || ok, "all historical record kinds can replay")
+    verify.invariant(kind != 12 || !voters || size != 10 || ok, "valid voter changes can replay")
     verify.invariant(kind != 13 || ok, "new SQL can replay regardless of the roster")
 }
