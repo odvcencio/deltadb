@@ -176,6 +176,22 @@ struct CatchupResult {
     copied: u32,
 }
 
+// The model and live WAL sender use the same inclusive upper bound.
+// A snapshot replaces a missing prefix and consumes its own turn.
+struct CatchupWindow {
+    status: CatchupStatus,
+    through: u64,
+}
+
+func ReplCatchupWindow(matched: u64, durable: u64, base: u64, max_frames: u32) -> CatchupWindow {
+    if matched >= durable { return CatchupWindow.{status: CatchupStatus.Current, through: matched} }
+    if matched < base { return CatchupWindow.{status: CatchupStatus.NeedSnapshot, through: base} }
+    let limit = max_frames as u64
+    var work = durable - matched
+    if work > limit { work = limit }
+    return CatchupWindow.{status: CatchupStatus.More, through: matched + work}
+}
+
 // Advance one simulated peer by at most max_frames consecutive frames.
 // A zero budget reports availability without reading frames or voting.
 func ReplCatchupBatch(peer_idx: u32, term: u64, max_frames: u32) -> CatchupResult {
@@ -192,26 +208,21 @@ func ReplCatchupBatch(peer_idx: u32, term: u64, max_frames: u32) -> CatchupResul
     }
     let start = result.matched
     var pos = start
-    result.status = CatchupStatus.Current
-    if pos < g_repl_disk {
-        // A newer unflushed append can already have reused a ring slot.
-        // Measure the retained prefix from the append position.
-        if pos < snapshot.index || g_repl_end - pos > 256 {
-            result.status = CatchupStatus.NeedSnapshot
-        } else {
-            result.status = CatchupStatus.More
-            while pos < g_repl_disk && result.copied < max_frames {
-                let i: u32 = (pos & 255) as u32
-                if g_repl.prev[i] != pos || g_repl.lsns[i] != pos + 1 || !ReplFrameCrcOk(i) {
-                    result.status = CatchupStatus.InvalidFrame
-                    break
-                }
-                pos += 1
-                result.copied += 1
-            }
-            if pos == g_repl_disk { result.status = CatchupStatus.Current }
+    var base = snapshot.index
+    if g_repl_end > 256 { base = max(base,g_repl_end - 256) }
+    let window = ReplCatchupWindow(start,g_repl_disk,base,max_frames)
+    result.status = window.status
+    if window.status != CatchupStatus.More { return result }
+    while pos < window.through {
+        let i: u32 = (pos & 255) as u32
+        if g_repl.prev[i] != pos || g_repl.lsns[i] != pos + 1 || !ReplFrameCrcOk(i) {
+            result.status = CatchupStatus.InvalidFrame
+            break
         }
+        pos += 1
+        result.copied += 1
     }
+    if pos == g_repl_disk { result.status = CatchupStatus.Current }
     if pos > start { ReplAckPeer(peer_idx, term, pos) }
     result.matched = pos
     return result

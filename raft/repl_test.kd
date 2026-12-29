@@ -1,5 +1,24 @@
 pkg raft
 
+test "bounded catch-up at both ends of the u64 log" {
+    let maxLSN = 0xffffffffffffffffu64
+    let widths: [7]u64 = [0,1,2,16,63,64,65]
+    for room in widths {
+        let cursor = maxLSN-room
+        for n in 0..65 {
+            let w = ReplCatchupWindow(cursor,maxLSN,0,n as u32)
+            assert(w.through >= cursor)
+            assert(w.through-cursor == min(room,n as u64))
+            if room == 0 { assert(w.status == CatchupStatus.Current) }
+            else { assert(w.status == CatchupStatus.More) }
+        }
+    }
+    let first = ReplCatchupWindow(0,maxLSN,0,64)
+    assert(first.status == CatchupStatus.More && first.through == 64)
+    let missing = ReplCatchupWindow(0,maxLSN,maxLSN-1,64)
+    assert(missing.status == CatchupStatus.NeedSnapshot && missing.through == maxLSN-1)
+}
+
 test "catch-up acknowledges only a contiguous valid prefix" {
     ReplReset(7,3)
     for i in 0..4 {

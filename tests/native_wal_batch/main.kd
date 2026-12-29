@@ -1,0 +1,66 @@
+pkg main
+
+import deltadb.storage
+import deltadb.wire
+
+var batch: [1024]u8
+var copied: [262153]u8
+
+func record(at: usize, seq: u64, term: u64) -> usize {
+    let n = wire.WireEncodeWal(batch[at..],5,seq,term,0,0,0,0,b"\x01kv")
+    assert(n == 83)
+    return at+n
+}
+
+func main() -> void ! (storage.WalErr | Errno) uses /env:ro, /fs:rw, /io/stdout:wo {
+    assert(os.argc() == 2)
+    let path = os.argv(1)
+    assert(!fs.exists(path))
+    let opened = storage.WalOpenMode(path,true)?
+    defer storage.WalClose()
+    assert(storage.WalAppendDurable(5,1,b"\x01kv")? == 1)
+    assert(storage.WalAppendDurable(5,1,b"\x01old")? == 2)
+    let bytes = storage.WalBytes()
+    let syncs = storage.WalFsyncCount()
+    batch[0] = 3
+    wire.WirePutU64LE(batch,1,3)
+    let two = record(9,2,2)
+    let three = record(two,3,2)
+    let end = record(three,4,3)
+    for n in 0..end {
+        assert(!storage.WalAcceptBatch(1,1,3,1,batch[0..n])?)
+    }
+    // A bad final record cannot truncate the old uncommitted suffix.
+    batch[end-1] = 0
+    assert(!storage.WalAcceptBatch(1,1,3,1,batch[0..end])?)
+    record(three,4,3)
+    assert(!storage.WalAcceptBatch(1,1,3,1,batch[0..end+1])?)
+    assert(!storage.WalAcceptBatch(1,1,3,2,batch[0..end])?)
+    assert(!storage.WalAcceptBatch(1,1,2,1,batch[0..end])?)
+    assert(!storage.WalAcceptBatch(1,2,3,1,batch[0..end])?)
+    record(two,5,2)
+    assert(!storage.WalAcceptBatch(1,1,3,1,batch[0..end])?)
+    record(two,3,1)
+    assert(!storage.WalAcceptBatch(1,1,3,1,batch[0..end])?)
+    record(two,3,2)
+    assert(storage.WalBytes() == bytes && storage.WalFsyncCount() == syncs)
+    assert(storage.WalTermAt(2)? == 1)
+    assert(storage.WalAcceptBatch(1,1,3,1,batch[0..end])?)
+    assert(storage.WalTermAt(2)? == 2 && storage.WalTermAt(4)? == 3)
+    let now = storage.WalFsyncCount()
+    // One sync for the conflicting suffix truncation and one for all appends.
+    assert(now == syncs+2 && storage.WalDurableLSN() == 4)
+    assert(storage.WalAcceptBatch(1,1,3,4,batch[0..end])?)
+    assert(storage.WalFsyncCount() == now)
+    assert(storage.WalCopyBatch(1,4,copied)? == end)
+    for i in 0..end { assert(batch[i] == copied[i]) }
+    // Resend a matching prefix with one new record.
+    batch[0] = 4
+    let extended = record(end,5,3)
+    assert(storage.WalAcceptBatch(1,1,3,4,batch[0..extended])?)
+    assert(storage.WalFsyncCount() == now+1)
+    let reopened = storage.WalOpenMode(path,true)?
+    assert(storage.WalDurableLSN() == 5 && storage.WalCorruptSkipped() == 0)
+    assert(storage.WalTermAt(5)? == 3)
+    println("WAL batch recovery passed, {} truncated inputs refused",end)
+}
