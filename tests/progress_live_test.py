@@ -72,9 +72,9 @@ def read_exact(sock, n):
     return result
 
 
-def relay(listener, target, c, stopped, dropped, redirected):
+def relay(listener, target, c, stopped, dropped, redirected, snapshot=False):
     # Forward the unmodified version 4 frame including its 32-byte tag.
-    # Drop only the first successful batch reply, immediately after SAVE.
+    # Drop one successful batch or snapshot reply after persistence.
     while not stopped.is_set():
         try:
             client, _ = listener.accept()
@@ -85,12 +85,17 @@ def relay(listener, target, c, stopped, dropped, redirected):
                 size = int.from_bytes(h[8:12], "little")
                 server.sendall(h + read_exact(client, size+32))
                 ack = read_exact(server, 56+1+32)
-                if not dropped.is_set() and h[5] == 5 and ack[56] == 1:
+                if snapshot and h[5] == 3 and ack[56] == 1 and not dropped.is_set():
+                    dropped.set()
+                    continue
+                if snapshot and dropped.is_set() and h[5] == 2 and size == 0 and ack[56] == 1:
+                    redirected.set()
+                if not snapshot and not dropped.is_set() and h[5] == 5 and ack[56] == 1:
                     with c.client(2) as db:
                         assert db.cmd("SAVE") == "OK"
                     dropped.set()
                     continue
-                if dropped.is_set() and ack[56] == 0 and ack[32:40] == (4).to_bytes(8, "little"):
+                if not snapshot and dropped.is_set() and ack[56] == 0 and ack[32:40] == (4).to_bytes(8, "little"):
                     redirected.set()
                 client.sendall(ack)
         except (OSError, EOFError):
@@ -98,14 +103,15 @@ def relay(listener, target, c, stopped, dropped, redirected):
             continue
 
 
-def compacted_retry(c):
+@contextlib.contextmanager
+def losing_reply(c, snapshot=False):
     target = c.ports[5]
     stopped, dropped, redirected = threading.Event(), threading.Event(), threading.Event()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.settimeout(.1)
         listener.listen()
-        worker = threading.Thread(target=relay, args=(listener, target, c, stopped, dropped, redirected))
+        worker = threading.Thread(target=relay, args=(listener, target, c, stopped, dropped, redirected, snapshot))
         worker.start()
         try:
             c.ports[5] = listener.getsockname()[1]
@@ -113,22 +119,60 @@ def compacted_retry(c):
             c.ports[5] = target
             c.start(3)
             assert c.stable(VOTERS)[0] == 1
-            with c.client(1) as db:
-                for i in range(12):
-                    assert db.cmd("SET", f"k{i}", str(i)) == "OK"
-            c.stable(VOTERS, 12)
-            c.stop({3})
-            c.start(2)
-            assert dropped.wait(5) and redirected.wait(5)
-            assert c.stable(VOTERS, 12)[0] == 1
-            with c.client(1) as db:
-                assert db.cmd("SET", "k12", "12") == "OK"
-            c.stable(VOTERS, 13)
-            with c.client(2) as db:
-                assert db.cmd("MGET", *(f"k{i}" for i in range(13))) == [str(i) for i in range(13)]
+            yield dropped, redirected
         finally:
             stopped.set()
             worker.join()
+
+
+def compacted_retry(c):
+    with losing_reply(c) as (dropped, redirected):
+        with c.client(1) as db:
+            for i in range(12):
+                assert db.cmd("SET", f"k{i}", str(i)) == "OK"
+        c.stable(VOTERS, 12)
+        c.stop({3})
+        c.start(2)
+        assert dropped.wait(5) and redirected.wait(5)
+        assert c.stable(VOTERS, 12)[0] == 1
+        with c.client(1) as db:
+            assert db.cmd("SET", "k12", "12") == "OK"
+        c.stable(VOTERS, 13)
+        with c.client(2) as db:
+            assert db.cmd("MGET", *(f"k{i}" for i in range(13))) == [str(i) for i in range(13)]
+
+
+def large_checkpoint(c):
+    with losing_reply(c, snapshot=True) as (dropped, probed):
+        def sql(i):
+            return contextlib.closing(PgClient(c.nodes[i].pg_port, password=c.password, timeout=10))
+
+        # Fill most of the text pool. The old 200 ms deadline repeatedly
+        # expired between checkpoint installation and the leader's reply.
+        text = "a"*32000
+        with sql(1) as pg:
+            assert pg.query("CREATE TABLE pages (id INT PRIMARY KEY, body TEXT)")["err"] is None
+            for i in range(260):
+                result = pg.query(f"INSERT INTO pages VALUES ({i}, '{text}')")
+                assert result["err"] is None, (i, result["err"])
+        c.stable(VOTERS, 261)
+        with c.client(1) as db:
+            assert db.cmd("SAVE") == "OK"
+            base = db.info()["base_lsn"]
+            assert db.cmd("SET", "after", "yes") == "OK"
+        # Node 2 must confirm installation after losing its reply. The
+        # learner gets a full transfer and replies without the relay.
+        c.start(2)
+        assert dropped.wait(12) and probed.wait(12)
+        c.start(4)
+        leader, state = c.stable(VOTERS, base+1)
+        assert leader == 1 and state["raft_snapshot_acks"] >= 1, state
+        for i in (2, 4):
+            with c.client(i) as db:
+                assert db.info()["base_lsn"] == base and db.cmd("GET", "after") == "yes"
+            with sql(i) as pg:
+                for key in (0, 130, 259):
+                    assert pg.query(f"SELECT body FROM pages WHERE id = {key}")["rows"] == [[text]]
 
 
 def silent_peers(c):
@@ -161,7 +205,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     args = parser.parse_args()
-    for test in (stale_candidate, hidden_change, compacted_retry, silent_peers):
+    for test in (stale_candidate, hidden_change, compacted_retry, silent_peers, large_checkpoint):
         with tempfile.TemporaryDirectory() as root:
             cluster = Cluster(args.binary, root)
             try:

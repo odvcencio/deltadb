@@ -324,6 +324,14 @@ enum RpcErr { Closed, Timeout, BadHeader, TooLarge, WrongLength, BadTag, BadChec
 
 const RpcBudgetNs: u64 = 200000000
 
+// The sender and receiver both process the complete payload before
+// a reply is available. Allow 100 ms per MB beyond a small frame,
+// capped at the largest legal snapshot. A short write cannot reset it.
+func RaftTransferNs(bytes: usize) -> u64 {
+    if bytes <= 65536 { return RpcBudgetNs }
+    return RpcBudgetNs+((min(bytes,16777216)-65536) as u64)*100
+}
+
 // Use one monotonic budget across the connect, header, body, tag and
 // reply. Short reads and writes never buy a peer another timeout.
 func remaining(deadline: u64) -> u32 ! RpcErr uses /clock:ro {
@@ -339,7 +347,7 @@ func RaftDialUntil(addr: str, deadline: u64) -> i32 ! (RpcErr | Errno) uses /net
 func sendAll(fd: i32, deadline: u64, data: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < data.len {
-        let n = net.write_timeout(fd, data[p..data.len], remaining(deadline)?)?
+        let n = net.write_timeout(fd, data[p..data.len], min(remaining(deadline)?,200))?
         if n == 0 { fail RpcErr.Closed; }
         p = p + n
     }
@@ -377,7 +385,7 @@ func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u6
 }
 
 func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
-    RaftSendUntil(fd,(clock.mono_ns() as u64)+RpcBudgetNs,kind,term,from,index,log_term,commit,payload)?
+    RaftSendUntil(fd,(clock.mono_ns() as u64)+RaftTransferNs(payload.len),kind,term,from,index,log_term,commit,payload)?
 }
 
 func RaftSendUntil(fd: i32, deadline: u64, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {

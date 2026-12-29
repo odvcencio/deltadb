@@ -43,8 +43,10 @@ negative codes.
 Start a leader candidate with `--raft-batch 16` to send at most 16
 consecutive WAL entries to each peer per round. The default is 16.
 Each server accepts a limit from 1 through 64 and uses it when leading.
-Use 1 for single-entry replication. Each turn sends one RPC per peer.
-A peer behind the checkpoint receives a snapshot in its own turn.
+Use 1 for single-entry replication. A round sends at most one RPC per
+peer. Peers with retained log entries and short probes go first. The
+leader sends at most one full snapshot per round and rotates that
+turn among lagging peers, even after a failed transfer.
 
 The leader sends retained WAL frames in log order. The follower checks
 every length, sequence, predecessor, term and checksum before it changes
@@ -60,8 +62,15 @@ it can return its committed index and term. The leader checks that
 position against its retained log, then probes again. A hint never
 counts toward quorum. A timeout leaves the cursor unchanged.
 
-Each outbound peer request shares one 200 ms budget across connect,
-send and receive. A rejected ballot preserves the election deadline.
+Connections and individual write waits have a 200 ms limit. The whole
+request has a single deadline, starting at 200 ms with an additional
+100 ms per MB beyond 64 KiB. The allowance stops growing at 16 MiB,
+so even a full snapshot has less than two seconds. After a lost reply
+the leader probes the checkpoint index and term before resending it.
+A successful probe confirms the prefix without counting a second
+snapshot installation.
+
+A rejected ballot preserves the election deadline.
 A new leader writes a current-term no-op after the first term, even
 when its own log is fully committed. This resolves an unpublished
 suffix on a returning replica without waiting for another client
@@ -254,7 +263,8 @@ honors syncs and atomic rename.
 The [liveness model](tests/native_liveness) checks 535,788 completed
 probe turns. Search moves toward a matching prefix, a batch can fall
 back to single entries once per term, and a matched peer moves toward
-a fixed target. Timeouts can leave a turn unchanged.
+a fixed target. Timeouts can leave a turn unchanged. If a checkpoint
+probe misses, that peer becomes eligible for a full transfer again.
 
 The model also checks all 30,752 combinations of voter sets and
 available peers on a five-node roster. It works backward from a

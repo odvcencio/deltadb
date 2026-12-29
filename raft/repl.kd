@@ -192,6 +192,18 @@ func ReplCatchupWindow(matched: u64, durable: u64, base: u64, max_frames: u32) -
     return CatchupWindow.{status: CatchupStatus.More, through: matched + work}
 }
 
+// At most one full checkpoint travels in a round. A probe is cheap
+// and runs alongside ordinary heartbeats. Return count if no transfer
+// is due. Advance start past the chosen slot even if the peer is down.
+func ReplSnapshotSlot(start: usize, count: usize, base: u64, cursor: []u64, probe: []bool) -> usize {
+    if count > cursor.len || count > probe.len || start >= count { return count }
+    for off in 0..count {
+        let p = (start+off)%count
+        if cursor[p] < base && !probe[p] { return p }
+    }
+    return count
+}
+
 // Advance one simulated peer by at most max_frames consecutive frames.
 // A zero budget reports availability without reading frames or voting.
 func ReplCatchupBatch(peer_idx: u32, term: u64, max_frames: u32) -> CatchupResult {

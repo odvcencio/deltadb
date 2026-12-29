@@ -80,6 +80,9 @@ var (
     // Previous index to probe. Only a matching reply establishes a vote.
     peerPrev: [4]u64
     peerSingle: [4]bool
+    // A snapshot may have become durable before its reply was lost.
+    probeSnapshot: [4]bool
+    snapshotTurn: usize
     raftBatchLimit: u32 = 16
     raftBatchPeak: u32
     raftBatchYields: u64
@@ -2005,8 +2008,9 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
 
 func exchange(p: usize, kind: u8, term: u64, index: u64, logTerm: u64, commit: u64, data: []u8, mut h: []mut u8) -> u8 ! (raft.RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     if h.len != 56 { fail raft.RpcErr.BadHeader; }
-    let deadline = (clock.mono_ns() as u64)+raft.RpcBudgetNs
-    let fd = raft.RaftDialUntil(peerAddr(p),deadline)?
+    let start = clock.mono_ns() as u64
+    let deadline = start+raft.RaftTransferNs(data.len)
+    let fd = raft.RaftDialUntil(peerAddr(p),start+raft.RpcBudgetNs)?
     defer net.close(fd)
     raft.RaftSendUntil(fd,deadline,kind,term,node,index,logTerm,commit,data)?
     var reply: [1]u8
@@ -2053,7 +2057,7 @@ func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, s
         // Retry an unsupported batch once as a single entry. A snapshot
         // rejection can only redirect to a later confirmed prefix.
         let prev = peerPrev[p]
-        let next = storage.RaftRetry(prev,peerSingle[p],kind == raft.AppendWalEntry,hint,kind != 3 && hintTerm == logTerm,redirect)
+        let next = storage.RaftRetry(prev,peerSingle[p],kind == raft.AppendWalEntry,hint,kind != 3 && index == prev && hintTerm == logTerm,redirect)
         if next.index < prev { raftBacktracks += 1 }
         peerPrev[p] = next.index
         peerSingle[p] = next.single
@@ -2083,11 +2087,20 @@ func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> u64 ! (DbErr | stor
     if peerSingle[p] { limit = 1 }
     let window = raft.ReplCatchupWindow(prevIndex,target,base,limit)
     if window.status == raft.CatchupStatus.NeedSnapshot {
-        let n = storage.WalLoadCheckpoint(dataDir,outBuf)?
-        if n <= 0 { fail DbErr.LostEntry; }
         let term = storage.WalTermAt(base)?
-        let id = requestPeer(lock,p,3,base,term,n as usize)?
-        if id != 0 { raftSnapshotAcks += 1 }
+        var id: u64
+        if probeSnapshot[p] {
+            // Check the checkpoint itself before resending its bytes.
+            // Only a positive, exact reply can confirm installation.
+            probeSnapshot[p] = false
+            id = requestPeer(lock,p,2,base,term,0)?
+        } else {
+            let n = storage.WalLoadCheckpoint(dataDir,outBuf)?
+            if n <= 0 { fail DbErr.LostEntry }
+            id = requestPeer(lock,p,3,base,term,n as usize)?
+            probeSnapshot[p] = id == 0 && peerPrev[p] < base
+            if id != 0 { raftSnapshotAcks += 1 }
+        }
         if peerPrev[p] == target { return id }
         return 0
     }
@@ -2121,9 +2134,22 @@ func replicate(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Err
     var seen: [5]u64
     seen[0] = node
     var acks: usize = 1
+    // Contact the retained-log peers first. Limit a round to one full
+    // checkpoint transfer and rotate the slot so a slow peer cannot
+    // monopolize catch-up. A probe fits in the ordinary heartbeat turn.
+    let base = storage.WalBaseLSN()
+    let bulk = raft.ReplSnapshotSlot(snapshotTurn,peerCount,base,peerPrev,probeSnapshot)
     for p in 0..peerCount {
+        if peerPrev[p] < base && !probeSnapshot[p] { continue }
         let id = replicatePeer(lock,p,target)?
         if storage.RaftTargetAck(id,peerPrev[p],target) {
+            acks = raft.ReplCountVote(seen,acks,id)
+        }
+    }
+    if bulk < peerCount {
+        snapshotTurn = (bulk+1)%peerCount
+        let id = replicatePeer(lock,bulk,target)?
+        if storage.RaftTargetAck(id,peerPrev[bulk],target) {
             acks = raft.ReplCountVote(seen,acks,id)
         }
     }
@@ -2201,7 +2227,7 @@ func raftTick(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Errn
     electedTerm = term
     db.leader = node
     db.follower = false
-    for p in 0..peerCount { peerPrev[p] = last; peerSingle[p] = false }
+    for p in 0..peerCount { peerPrev[p] = last; peerSingle[p] = false; probeSnapshot[p] = false }
     // A current-term entry both commits an inherited prefix and replaces
     // an unpublished suffix on a returning peer. Heartbeats alone cannot
     // distinguish that suffix from a delayed append and must not trim it.
