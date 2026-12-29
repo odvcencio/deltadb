@@ -187,12 +187,17 @@ python3 tests/replication_safety_test.py ./deltadbd
 python3 tests/joint_consensus_test.py ./deltadbd
 ```
 
-The verifier checks 53 invariants in 20 blocks in
+The verifier checks 58 invariants in 21 blocks in
 [raft_safety.kd](storage/raft_safety.kd). The server and the WAL writer
 call the same vote, reply, commit and configuration predicates. The
 proofs cover unsigned positions and terms, single votes, quorum
 intersection, ordered membership transitions and the prefix that must
 survive a crash.
+
+A candidate must report a last log term strictly below the election
+term. A follower rejects an impossible ballot before it changes its
+durable term or vote. The restriction applies to elections. An elected
+leader can append entries in its own term.
 
 The schedule model examines two competing certificates at one log
 position. It explores each replica's requests, syncs, crashes, replies
@@ -200,15 +205,22 @@ and deliveries until no new state is reachable. A sent reply can be
 delayed indefinitely or delivered repeatedly. The test combines those
 states over five IDs, checks 984,064 pairs of signer masks and visits
 all 31 stable and 930 joint electorates. Skipping joint consensus allows
-4,280 conflicting pairs. The separate three-node log model checks
-353,148 histories of four terms with one proposal per term.
+4,280 conflicting pairs.
 
-These checks assume unique IDs, crash-only failures, log matching,
-a preserved prefix through earlier elected leaders and storage that
-honors successful syncs and atomic rename. The schedule argument has
-no message-count limit in its single-position model. The tests do not
-establish liveness or prove that every network or filesystem execution
-of the server implements that model.
+A second search tracks the replicas that have durably acknowledged a
+chosen entry or a later configuration. It checks 211,591 combinations
+of these replicas and possible election certificates across 7,266
+states. Of those combinations, 115,125 use ballots from earlier views
+only. It keeps each possible certificate intact when paths meet. The
+separate three-node log model checks 353,148 histories of four terms.
+
+The single-position model has no bound on message deliveries or
+successive voter changes. The term argument uses induction on earlier
+leaders. It assumes unique IDs, crash-only failures, log matching,
+retention of durable entries by matching appends and storage that
+honors syncs and atomic rename. The tests do not establish liveness
+or prove that every network or filesystem execution of the server
+implements that model.
 
 ### Cut power to a disposable three-node guest
 
@@ -218,14 +230,15 @@ and ext4 drivers. Set `KERNEL` to that kernel image.
 
 ```sh
 kuda build -o power-disk tests/native_power_disk
-python3 tests/power_cut_test.py ./deltadbd ./power-disk "$KERNEL" --cuts 12
+python3 tests/power_cut_test.py ./deltadbd ./power-disk "$KERNEL" --cuts 14
 ```
 
 The Kuda disk retains ordinary writes in memory. A flush syncs dirty
 pages. Force-unit-access writes persist just their requested bytes. The
-test disconnects the disk after acknowledging a selected volatile write,
-stops the guest and reboots from the retained image. It alternates key
-writes and voter changes. Every acknowledged key must survive. If the
+test alternates key writes and voter changes. A full cycle of 14 cuts
+tests each operation after each of the first six volatile device writes
+and immediately after the client receives OK. Each cut stops the disk
+and the guest. After reboot, every acknowledged key must survive. If the
 client missed a reply, all replicas must agree on the recovered outcome.
 The test uses a private 64 MiB image with no host filesystem mounted in
 the guest.
