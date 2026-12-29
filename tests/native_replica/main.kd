@@ -60,7 +60,7 @@ func rejected() {
 
 // A separate model sorts all five matched positions. In a five-node
 // cluster the third value is the greatest position held by a majority.
-func quorum(peers: []u64) -> u64 {
+func quorum(peers: [5]u64) -> u64 {
     var sorted: [5]u64
     for i in 0..5 {
         var j = i
