@@ -19,6 +19,7 @@ const (
     RespPTTL: u8 = 14
     RespMGet: u8 = 15
     RespAuth: u8 = 11
+    RespVoters: u8 = 16
 )
 
 // Offsets borrow the input. Consumed stops before the next pipelined command.
@@ -35,6 +36,7 @@ struct RespCommand {
 func respKind(s: []u8) -> u8 {
     if s.len == 0 { return 0; }
     let first = PgwLower(s[0])
+    if first == 114 && PgwEq(s,b"raft.voters") { return RespVoters }
     if first == 112 {
         if PgwEq(s, b"ping") { return RespPing; }
         if PgwEq(s,b"pexpire") { return RespPExpire; }
@@ -206,7 +208,7 @@ func parseCommand(s: []u8, mut cmd: &mut RespCommand, stream: bool) -> u8 {
             if amount > 0x7fffffffffffffffu64/1000 { return 0; }
             cmd.Millis = amount*1000
         }
-    } else if k == RespSet {
+    } else if k == RespSet || k == RespVoters {
         if n != 3 { return 0; }
     } else if k == RespMGet {
         if n < 2 { return 0; }

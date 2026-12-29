@@ -1,5 +1,5 @@
 // Shared by the server, WAL writer and verifier. The voting model assumes
-// a fixed set of unique, nonzero member IDs and crash-only failures.
+// a fixed roster of unique, nonzero member IDs and crash-only failures.
 pkg storage
 
 func RaftMajority(yes: usize, other: usize) -> bool {
@@ -102,4 +102,155 @@ verify "snapshot_crash_cut"(old: u64, target: u64, term: u64, base: u64, baseTer
     verify.invariant(old >= target || base > old || RaftKeepLog(old,target,base), "crash before activation retains the old WAL")
     verify.invariant(old >= target || base != target || baseTerm != term || RaftInstalled(old,target,term,base,baseTerm), "crash after activation finishes installation")
     verify.invariant(base <= old || base == target || (!RaftKeepLog(old,target,base) && !RaftInstalled(old,target,term,base,baseTerm)), "an unexpected intermediate base fails closed")
+}
+
+func Certifies(oldYes: usize, oldNo: usize, newYes: usize, newNo: usize, joint: bool) -> bool {
+    return RaftMajority(oldYes,oldNo) && (!joint || RaftMajority(newYes,newNo))
+}
+
+func VoterBit(id: u64) -> u64 {
+    if id == 0 || id > 5 { return 0 }
+    return 1u64 << (id-1)
+}
+
+func VoterCount(mask: u64) -> usize {
+    var count: usize
+    for i in 0..5 { if (mask & (1u64 << i)) != 0 { count += 1 } }
+    return count
+}
+
+func VoterQuorum(old: u64, next: u64, replies: u64) -> bool {
+    let first = VoterCount(old & replies)
+    let second = VoterCount(next & replies)
+    return Certifies(first,VoterCount(old)-first,second,VoterCount(next)-second,next != 0)
+}
+
+// The latest durable configuration controls both elections and commits.
+// A change can start only from the exact stable, committed predecessor.
+// A final record must ratify the target of a committed joint record.
+func StartChange(active: u64, expected: u64, joint: bool, committed: u64, last: u64, old: u64, target: u64) -> bool {
+    return !joint && active == expected && active <= committed && committed == last && target != 0 && old != target
+}
+
+func FinishChange(index: u64, committed: u64, last: u64, next: u64) -> bool {
+    return next != 0 && index <= committed && committed == last
+}
+
+// An accepted reply belongs to this term and to this exact log probe.
+func Matches(sent: u64, current: u64, reply: u64, index: u64, matched: u64, term: u64, actual: u64) -> bool {
+    return RaftRound(sent,current,reply) && matched == index && term == actual
+}
+
+func CanCampaign(member: bool, term: u64, top: u64) -> bool {
+    return member && term < top
+}
+
+func AcceptBallot(applied: u64, candidate: u64, active: u64, member: bool) -> bool {
+    return candidate >= applied && (candidate > active || member)
+}
+
+// If two sets are disjoint, each fits in the other's complement.
+// Apply the argument once per adjacent pair of configurations.
+verify "joint_intersects_prior"(a: usize, aNo: usize, b: usize, bNo: usize, c: usize, cNo: usize) {
+    verify.invariant(!RaftMajority(a,aNo) || !Certifies(b,bNo,c,cNo,true) || a > bNo || b > aNo, "old and joint quorums intersect")
+    verify.invariant(!RaftMajority(a,aNo) || !Certifies(b,bNo,c,cNo,true) || a > cNo || c > aNo, "joint and final quorums intersect in the new electorate")
+}
+
+verify "joint_majorities"(a: usize, b: usize, c: usize, d: usize) {
+    verify.invariant(!Certifies(a,b,c,d,true) || (a > b && c > d), "neither side alone can certify the joint stage")
+    verify.invariant(Certifies(a,b,c,d,false) == RaftMajority(a,b), "stable quorum ignores nonvoters")
+    verify.invariant(!Certifies(a,b,c,d,true) || !Certifies(b,a,d,c,true), "no disjoint partition can form a second joint quorum")
+}
+
+verify "one_change_at_a_time"(index: u64, seen: u64, joint: bool, commit: u64, last: u64, old: u64, next: u64) {
+    let start = StartChange(index,seen,joint,commit,last,old,next)
+    verify.invariant(!start || (index == seen && !joint && next != 0 && next != old), "no stale or overlapping requests")
+    verify.invariant(!start || (index <= commit && commit == last), "the predecessor is committed before a new proposal")
+    verify.invariant(!FinishChange(index,commit,last,next) || (next != 0 && index <= commit && last == commit), "do not retire the prior electorate before joint commit")
+}
+
+verify "reordered_replies"(sent: u64, now: u64, reply: u64, target: u64, got: u64, term: u64, actual: u64) {
+    let accepted = Matches(sent,now,reply,target,got,term,actual)
+    verify.invariant(!accepted || (reply == now && sent == now), "a higher term invalidates every outstanding reply")
+    verify.invariant(!accepted || (target == got && actual == term), "out-of-order prefixes cannot certify another entry")
+}
+
+verify "retired_voters"(applied: u64, candidate: u64, active: u64, member: bool, term: u64) {
+    verify.invariant(!AcceptBallot(applied,candidate,active,member) || candidate >= applied, "a superseded election cannot displace a committed configuration")
+    verify.invariant(!AcceptBallot(applied,candidate,active,member) || member || candidate > active, "a removed candidate cannot restart its old election")
+    verify.invariant(!CanCampaign(member,term,18446744073709551615u64) || (member && term < 18446744073709551615u64), "only eligible members can advance the term without wraparound")
+}
+
+// An old AppendEntries cannot pass a durable higher-term promise.
+// A campaign that is missing the protected prefix cannot replace it
+// in the same or an earlier log term. A later log term requires the
+// induction hypothesis about that term's elected leader.
+func RaftMayReceive(local: u64, incoming: u64, lastTerm: u64) -> bool {
+    return incoming >= local && lastTerm <= incoming
+}
+
+func RaftGrant(term: u64, vote: u64, from: u64, localTerm: u64, last: u64, candidateTerm: u64, index: u64) -> bool {
+    return RaftVoteStep(term,vote,term,from) && RaftFresh(localTerm,last,candidateTerm,index)
+}
+
+verify "delayed_append_or_ballot"(t: u64, i: u64, higher: u64, now: u64, ct: u64, ci: u64, vote: u64, from: u64) {
+    verify.invariant(higher <= t || now < higher || !RaftMayReceive(now,t,t), "a durable promise fences every delayed old append")
+    verify.invariant(!RaftGrant(higher,vote,from,t,i,ct,ci) || ct > t || (ct == t && ci >= i), "after the append an incompatible campaign cannot get the same vote")
+    verify.invariant(!RaftGrant(higher,vote,from,t,i,ct,ci) || vote == 0 || vote == from, "duplicate requests cannot change the choice")
+}
+
+// A message can be delivered any number of times after its first send.
+// An acknowledgement is evidence about a durable event, even when a
+// power cut separates that event from the delivery of the message.
+func RaftPublishable(saved: u64, target: u64, tail: u64) -> bool {
+    return saved <= target && target <= tail
+}
+
+verify "power_cut_at_publish"(saved: u64, target: u64, tail: u64, persisted: u64, base: u64, visible: u64, sent: bool) {
+    let allowed = RaftPublishable(saved,target,tail)
+    let cut = persisted == target || (!sent && persisted == saved)
+    verify.invariant(!allowed || !cut || (saved <= persisted && persisted <= tail), "either side of atomic replacement retains previous commits")
+    verify.invariant(!allowed || !cut || !RaftRecovered(base,persisted,tail,visible) || visible >= saved, "recovery preserves earlier acknowledgements across every cut")
+    verify.invariant(!allowed || !cut || !sent || !RaftRecovered(base,persisted,tail,visible) || visible >= target, "a response issued after directory sync survives power loss")
+}
+
+verify "message_history"(durable: bool, issued: bool, received: bool, sync: bool, send: bool, deliver: bool, cut: bool) {
+    let before = (!issued || durable) && (!received || issued)
+    let written = durable || (sync && !cut)
+    let out = issued || (send && written && !cut)
+    let seen = received || (deliver && out)
+    verify.invariant(!before || !out || written, "a crash cannot revoke evidence already in transit")
+    verify.invariant(!before || !seen || (out && written), "a late or repeated delivery still implies persistence")
+    verify.invariant(!before || !received || seen, "dropping a copy cannot unlearn a received acknowledgement")
+}
+
+// The old and final electorates themselves can be disjoint. A joint
+// certificate is the bridge. Each side's majority protects its part
+// of the prefix across the switch, including an intervening restart.
+verify "joint_barrier"(a: usize, b: usize, c: usize, d: usize, x: usize, y: usize, z: usize, w: usize) {
+    let joint = Certifies(a,b,c,d,true)
+    verify.invariant(!joint || !RaftMajority(x,y) || !RaftMajority(z,w) || ((a > y || x > b) && (c > w || z > d)), "every old and final certificate intersects the same joint barrier")
+}
+
+// A follower can learn several configurations in one batch. Each
+// must name the exact preceding configuration in its local log.
+// Every roster is a contiguous low-bit mask, so a range check suffices.
+func RaftConfigStep(index: u64, parent: u64, seq: u64, old: u64, next: u64, current: u64, target: u64, roster: u64) -> bool {
+    return parent == index && seq > index && current > 0 && current <= roster && target <= roster &&
+        ((next == 0 && current == old && target != 0 && target != old) ||
+         (next != 0 && current == next && target == 0))
+}
+
+verify "membership_replay"(index: u64, parent: u64, seq: u64, old: u64, next: u64, current: u64, target: u64, roster: u64) {
+    let valid = RaftConfigStep(index,parent,seq,old,next,current,target,roster)
+    verify.invariant(!valid || (parent == index && seq > index), "a replay cannot skip or repeat a configuration")
+    verify.invariant(!valid || (current > 0 && current <= roster && target <= roster), "recovery cannot add an unknown member or remove every voter")
+    verify.invariant(!valid || next != 0 || (current == old && target != 0 && target != old), "a stable electorate can only enter joint consensus")
+    verify.invariant(!valid || next == 0 || (current == next && target == 0), "a joint electorate can only retire to its exact target")
+}
+
+verify "membership_commit_order"(prior: u64, start: u64, committed: u64, end: u64, next: u64, durable: u64, seen: u64) {
+    let finish = FinishChange(start,committed,durable,next)
+    verify.invariant(!finish || start <= prior || end <= committed || (prior < start && start < end && committed >= start), "a final append follows a committed joint entry")
+    verify.invariant(!finish || seen > prior || start <= prior || seen < committed, "an old configuration index cannot stand in for a committed joint index")
 }

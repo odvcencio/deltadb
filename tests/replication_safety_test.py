@@ -1,6 +1,7 @@
 """Drive native DeltaDB processes through log replacement and crash cuts."""
 import argparse
 import contextlib
+import itertools
 from pathlib import Path
 import shutil
 import struct
@@ -45,6 +46,45 @@ def check_state(node, committed, durable):
 def marker(term):
     head = struct.pack("<QQQ", 1, 3, term)
     return head + struct.pack("<I", crc32c(head))
+
+
+def reordered_replies(binary, root):
+    # These are independently delayed transmissions from the same leader.
+    # The competing candidate lacks both entries. Exhaust the delivery order
+    # at one replica and redeliver every message, including after a crash.
+    requests = [
+        (2, 11, 2, 0, 0, 0, struct.pack("<Q", 11) + bytes([5, 1, 97, 97])),
+        (2, 11, 2, 1, 11, 1, struct.pack("<Q", 11) + bytes([5, 1, 98, 98])),
+        (2, 11, 2, 2, 11, 2, b""),
+        (1, 12, 3, 0, 0, 0, b""),
+    ]
+    schedules = 0
+    for order in itertools.permutations(range(len(requests))):
+        path = root / f"ordered{schedules}"
+        committed = durable = 0
+        fenced = False
+        with isolated(binary, path) as node:
+            for i in order:
+                if i == 3:
+                    fenced = True
+                    expected = durable == 0
+                else:
+                    expected = not fenced and durable >= i
+                    if expected:
+                        durable = max(durable, min(i+1, 2))
+                        committed = max(committed, i)
+                for _ in range(2):
+                    actual = send_raft_frame(node.raft_port, *requests[i])
+                    assert actual == expected, (order, i, actual, expected)
+                check_state(node, committed, durable)
+        with isolated(binary, path) as node:
+            for i in reversed(order):
+                actual = send_raft_frame(node.raft_port, *requests[i])
+                assert actual == (i == 3 and durable == 0), (order, i, actual)
+            check_state(node, committed, durable)
+        schedules += 1
+    assert schedules == 24
+    print(schedules, "message permutations, duplicates and delayed replies across restart passed")
 
 
 def snapshot_cuts(binary, root):
@@ -189,6 +229,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         snapshot_cuts(args.binary, Path(tmp))
+        reordered_replies(args.binary, Path(tmp))
     for n in (3, 5):
         with tempfile.TemporaryDirectory() as tmp:
             rotate(args.binary, Path(tmp), n, args.rounds, args.writes)

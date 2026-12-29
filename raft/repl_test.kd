@@ -43,3 +43,20 @@ test "catch-up acknowledges only a contiguous valid prefix" {
     assert(ReplPublishedLSN() == 4 && ReplInvariantsOk())
     ReplReset(0,0)
 }
+
+test "voter frames preserve their wire identity through repeated decode" {
+    var header: [56]u8
+    RaftSetRoster(0x0707)
+    assert(!RaftEncodeHeader(header,1,2,256,0,0,0,b""))
+    assert(RaftEncodeHeader(header,1,2,3,0,0,0,b""))
+    for pass in 0..2 {
+        assert(RaftDecodeFrame(header,b"").err == 0)
+        assert(RaftNetFrom() == 3 && RaftSender(header) == 3)
+    }
+    RaftSetRoster(0x0307)
+    assert(RaftDecodeFrame(header,b"").err != 0)
+    RaftSetRoster(0)
+    assert(RaftDecodeFrame(header,b"").err != 0)
+    assert(RaftEncodeHeader(header,1,2,300,0,0,0,b""))
+    assert(RaftDecodeFrame(header,b"").err == 0 && RaftNetFrom() == 300)
+}

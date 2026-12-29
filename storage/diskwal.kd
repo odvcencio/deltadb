@@ -201,7 +201,7 @@ func install(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap_bytes: []u
     }
     let name = path[start..path.len]
     if name.len > 4092 || TblEqual(name, b"active.wal") || TblEqual(name, b"checkpoint.tmp") || TblEqual(name, b"checkpoint.ref") { fail WalErr.BadPath; }
-    if TblEqual(name,b"raft_install.dat") || TblEqual(name,b"raft_meta.dat") || TblEqual(name,b"raft_commit.dat") ||
+    if TblEqual(name,b"raft_roster.dat") || TblEqual(name,b"raft_install.dat") || TblEqual(name,b"raft_meta.dat") || TblEqual(name,b"raft_commit.dat") ||
        TblEqual(name,b"raft_meta.tmp") || TblEqual(name,b"raft_commit.tmp") { fail WalErr.BadPath }
     var h: [32]u8
     wire.WirePutU32LE(h, 0, 0x32504e53)
@@ -621,7 +621,7 @@ func RaftLoadMeta(mut vote: &mut u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
 // Durable entries can outlive a failed quorum round. Only replay the
 // published prefix after restart, even before the first heartbeat.
 func RaftSaveCommit(index: u64) -> void ! (WalErr | Errno) uses /fs:rw {
-    if index < disk.committed || index > disk.durable { fail WalErr.WrongPosition }
+    if !RaftPublishable(disk.committed,index,disk.durable) { fail WalErr.WrongPosition }
     var h: [12]u8
     wire.WirePutU64LE(h,0,index)
     wire.WirePutU32LE(h,8,wire.WireCrc(h[0..8]))
@@ -639,4 +639,35 @@ func RaftLoadCommit() -> u64 ! (WalErr | Errno) uses /fs:rw {
     if !RaftRecovered(disk.base,saved,disk.durable,index) || index < disk.committed { fail WalErr.NoEntry }
     disk.committed = index
     return index
+}
+
+// Bind the local identity, roster and genesis electorate before the
+// first log open. Do this before even a standalone recovery could trim
+// the WAL. Changing command-line flags cannot re-bootstrap an old disk.
+func RaftBindRoster(dir: str, node: u64, roster: u64, initial: u64) -> void ! (WalErr | Errno) uses /fs:rw {
+    let size = pathJoin(disk.path,dir,b"raft_roster.dat")?
+    let file = fs.open_ro(disk.path[0..size].as_str())
+    var record: [28]u8
+    if file.err == 0 {
+        defer fs.close(file.val)
+        if initial == 0 || fs.fsize(file.val)? != 28 { fail WalErr.WrongPosition }
+        readAll(file.val,0,record)?
+        if wire.WireGetU32LE(record,24) != wire.WireCrc(record[0..24]) { fail WalErr.Damaged }
+        if wire.WireGetU64LE(record,0) != node || wire.WireGetU64LE(record,8) != roster ||
+           wire.WireGetU64LE(record,16) != initial { fail WalErr.WrongPosition }
+        return
+    }
+    if file.err != 2 { fail file.err }
+    if initial == 0 { return }
+    fs.mkdir_all(dir)?
+    var reserved: [5]str = ["active.wal","checkpoint.ref","raft_meta.dat","raft_commit.dat","raft_install.dat"]
+    for i in 0..reserved.len {
+        let n = pathJoin(disk.path,dir,reserved[i].bytes())?
+        if fs.exists(disk.path[0..n].as_str()) { fail WalErr.WrongPosition }
+    }
+    wire.WirePutU64LE(record,0,node)
+    wire.WirePutU64LE(record,8,roster)
+    wire.WirePutU64LE(record,16,initial)
+    wire.WirePutU32LE(record,24,wire.WireCrc(record[0..24]))
+    publishFile(dir,b"raft_roster.dat",record,b"")?
 }
