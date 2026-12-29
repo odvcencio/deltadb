@@ -1,0 +1,26 @@
+pkg raft
+
+test "catch-up acknowledges only a contiguous valid prefix" {
+    ReplReset(7,3)
+    for i in 0..4 {
+        assert(ReplAppend(0,i as u64) == (i as u64)+1)
+    }
+    assert(ReplFlushDurable(4) == 4)
+    assert(ReplCatchupPeer(1,3) == 4)
+    let original = g_repl.payloads[2]
+    g_repl.payloads[2] = 99
+    let partial = ReplCatchupBatch(2,3,4)
+    assert(partial.status == CatchupStatus.InvalidFrame)
+    assert(partial.copied == 2 && partial.matched == 2)
+    assert(ReplPublishedLSN() == 2 && ReplInvariantsOk())
+    assert(ReplCatchupPeer(2,3) == 0)
+    g_repl.payloads[2] = original
+    g_repl.prev[2] = 1
+    let gap = ReplCatchupBatch(2,3,4)
+    assert(gap.status == CatchupStatus.InvalidFrame && gap.copied == 0)
+    g_repl.prev[2] = 2
+    let resumed = ReplCatchupBatch(2,3,4)
+    assert(resumed.status == CatchupStatus.Current && resumed.copied == 2)
+    assert(ReplPublishedLSN() == 4 && ReplInvariantsOk())
+    ReplReset(0,0)
+}

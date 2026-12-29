@@ -162,17 +162,64 @@ func ReplAckPeer(peer_idx: u32, term: u64, match_lsn: u64) -> i32 {
     return 0
 }
 
-func ReplCatchupPeer(peer_idx: u32, term: u64) -> u32 {
-    if repl_validate(peer_idx, term) != 0 { return 0; }
-    let start: u64 = g_repl.matches[peer_idx]
-    var pos: u64 = start
-    while pos < g_repl_disk {
-        let i: u32 = (pos & 255) as u32
-        if g_repl.prev[i] != pos || g_repl.lsns[i] != pos + 1 || !ReplFrameCrcOk(i) { break; }
-        pos = pos + 1
+// A caller can limit the work in one pass and tell a retained backlog
+// from a peer that needs a snapshot. Current refers to the durable log.
+enum CatchupStatus {
+    Current, More, NeedSnapshot, InvalidFrame,
+    StaleTerm, FutureTerm, InvalidPeer, Partitioned,
+}
+
+struct CatchupResult {
+    status: CatchupStatus,
+    matched: u64,
+    durable: u64,
+    copied: u32,
+}
+
+// Advance one simulated peer by at most max_frames consecutive frames.
+// A zero budget reports availability without reading frames or voting.
+func ReplCatchupBatch(peer_idx: u32, term: u64, max_frames: u32) -> CatchupResult {
+    var result: CatchupResult
+    result.durable = g_repl_disk
+    if peer_idx > 0 && peer_idx < 5 { result.matched = g_repl.matches[peer_idx] }
+    let rc = repl_validate(peer_idx, term)
+    if rc != 0 {
+        result.status = CatchupStatus.InvalidPeer
+        if rc == -1 { result.status = CatchupStatus.StaleTerm }
+        else if rc == -2 { result.status = CatchupStatus.Partitioned }
+        else if term > g_repl_term { result.status = CatchupStatus.FutureTerm }
+        return result
     }
-    if pos > start { ReplAckPeer(peer_idx, term, pos); }
-    return (pos - start) as u32
+    let start = result.matched
+    var pos = start
+    result.status = CatchupStatus.Current
+    if pos < g_repl_disk {
+        // A newer unflushed append can already have reused a ring slot.
+        // Measure the retained prefix from the append position.
+        if pos < snapshot.index || g_repl_end - pos > 256 {
+            result.status = CatchupStatus.NeedSnapshot
+        } else {
+            result.status = CatchupStatus.More
+            while pos < g_repl_disk && result.copied < max_frames {
+                let i: u32 = (pos & 255) as u32
+                if g_repl.prev[i] != pos || g_repl.lsns[i] != pos + 1 || !ReplFrameCrcOk(i) {
+                    result.status = CatchupStatus.InvalidFrame
+                    break
+                }
+                pos += 1
+                result.copied += 1
+            }
+            if pos == g_repl_disk { result.status = CatchupStatus.Current }
+        }
+    }
+    if pos > start { ReplAckPeer(peer_idx, term, pos) }
+    result.matched = pos
+    return result
+}
+
+func ReplCatchupPeer(peer_idx: u32, term: u64) -> u32 {
+    let progress = ReplCatchupBatch(peer_idx, term, 256)
+    return progress.copied
 }
 
 func ReplAppendLSN() -> u64 { return g_repl_end; }

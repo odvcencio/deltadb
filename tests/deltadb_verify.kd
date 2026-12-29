@@ -1,7 +1,8 @@
 // DeltaDB (δDB) formal verification & deterministic simulation suite.
-// Executed via:
-//   kuda verify --emit-lean <dir> --emit-tla <dir> --mermaid-out <dir> tests/deltadb_verify.kd
-//   kuda test --sim --runs 1024 --seed 1 --faults crash,drop,reorder,latency,skew tests/deltadb_verify.kd
+// Use the standalone compiler from Kuda #244 or newer.
+//   kuda verify --json tests/deltadb_verify.kd
+//   kuda test tests/deltadb_verify.kd
+//   kuda run tests/native_replica
 pkg tests
 
 @fsm(initial = Open, terminal = "Committed | Aborted")
@@ -126,6 +127,21 @@ verify "deltadb_tx_and_pgwire_fsm_invariants" {
     let p4: PgWireState = PgWireState_transition(p3, PgWireState.Executing)?
     let p5: PgWireState = PgWireState_transition(p4, PgWireState.Ready)?
     verify.invariant(!PgWireState_is_terminal(p5), "Ready is non-terminal")
+}
+
+// A retained batch advances by at most the budget and the remaining
+// durable prefix. The executable test also covers partitions, log gaps,
+// term changes and frame checks against the actual replication code.
+verify "deltadb_catchup_batch_bounds"(matched: u32, remaining: u32, budget: u32) {
+    let start: u64 = matched as u64
+    let available: u64 = remaining as u64
+    let limit: u64 = budget as u64
+    var work: u64 = available
+    if work > limit { work = limit }
+    let next: u64 = start + work
+    verify.invariant(start <= next, "matched prefix must not retreat")
+    verify.invariant(next <= start + available, "stop at the durable end")
+    verify.invariant(next <= start + limit, "respect the batch budget")
 }
 
 test "deltadb_wire_sizes" {

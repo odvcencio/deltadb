@@ -36,6 +36,44 @@ from build to build, so the server never stores or sends it. `queryError` and
 choose the RESP error text. The table and transaction engines still return
 negative codes.
 
+## Bounded replica catch-up
+
+Use `raft.ReplCatchupBatch(peer, term, max_frames)` in the in-memory
+five-node replication model. For example, this call checks at most
+32 consecutive frames for peer slot 2.
+
+```kuda
+let step = raft.ReplCatchupBatch(2, term, 32)
+if step.status == raft.CatchupStatus.More {
+    println("peer matched {} of {}", step.matched, step.durable)
+}
+```
+
+`copied` counts frames accepted by this call. `matched` is the peer's
+position after the call, or zero for an invalid slot. `durable` is the
+local flush position. Pass zero for `max_frames` to check availability
+without validating frames or casting a vote.
+
+| Status | Meaning |
+|---|---|
+| `Current` | The peer has all durable frames. |
+| `More` | Another batch can check the remaining frames. |
+| `NeedSnapshot` | The next frame predates the installed snapshot or has left the 256-frame ring. An unflushed append can reuse a slot. |
+| `InvalidFrame` | A sequence, link or checksum failed. Only the valid prefix counts toward quorum. |
+| `StaleTerm`, `FutureTerm`, `InvalidPeer`, `Partitioned` | The request cannot advance this peer. |
+
+`ReplCatchupPeer` still returns the number copied in a full pass. Neither
+call sends data over the network or installs a snapshot. Run
+`kuda test ./raft` for damaged frames and `kuda run tests/native_replica`
+for deterministic checks against a five-node quorum model.
+
+With the [standalone verifier](https://github.com/odvcencio/kuda/pull/244)
+run `kuda verify --json tests/deltadb_verify.kd`. Check for four entries
+in `verify_blocks`. Older compilers could skip the blocks and exit
+successfully. The batch model checks that progress stays between the
+starting position and both upper bounds over all three unsigned 32-bit
+inputs. Run `kuda test tests/deltadb_verify.kd` separately for wire sizes.
+
 ## Recovery after a crash
 
 On startup, DeltaDB checks each write-ahead log (WAL) header and payload with CRC-32C. If a crash leaves the old WAL after a checkpoint was published, DeltaDB skips a contiguous, verified prefix only when it ends at the checkpoint's index and term. The server can then replay later writes without repeating an increment already in the snapshot.
