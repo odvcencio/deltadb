@@ -1,0 +1,363 @@
+locks gate lock
+schedule main.pgSession main.respSession main.raftSession main.ticker main.worker main.pgSession main.respSession
+
+# Durable file and rename sequence.
+check storage.syncFile
+args system.fs_fsync fd
+0 ok.system.fs_fsync 1
+1 return 1
+
+check storage.writeState
+args storage.syncFile fd
+args storage.writeAll fd,0,data
+0 ok.system.fs_truncate 1
+1 ok.storage.writeAll 2
+2 ok.storage.syncFile 3
+3 return 3
+
+check storage.saveState
+args system.fs_sync_dir dir
+args system.fs_rename disk.tmpPath[0..a].as_str(),disk.dstPath[0..b].as_str()
+0 set.disk.blocked=true 1
+1 ok.storage.writeState 2
+2 ok.system.fs_rename 3
+3 ok.system.fs_sync_dir 4
+4 set.disk.blocked=false 5
+5 return 5
+
+check storage.publishFile
+args storage.syncFile fd
+args system.fs_sync_dir dir
+args system.fs_rename disk.tmpPath[0..a].as_str(),disk.dstPath[0..b].as_str()
+0 ok.system.fs_truncate 1
+1 ok.storage.writeAll 2
+2 ok.storage.writeAll 3
+3 ok.storage.syncFile 4
+4 ok.system.fs_rename 5
+5 ok.system.fs_sync_dir 6
+6 return 6
+
+check storage.RaftSaveCommit
+0 ok.storage.saveState 1
+1 set.disk.committed=index 2
+2 return 2
+
+check storage.RaftSaveMeta
+0 ok.storage.saveState 1
+1 set.disk.currentTerm=term 2
+2 set.disk.votedFor=vote 3
+3 return 3
+
+check storage.trimTail
+args storage.syncFile writer
+0 ok.system.fs_truncate 1
+1 ok.storage.syncFile 2
+2 set.disk.end=last 3
+3 set.disk.durable=last 4
+4 return 4
+
+check storage.WalAppendDurable
+args storage.syncFile writer
+0 let.seq=disk.end+1 6
+6 set.disk.blocked=true 1
+1 ok.system.fs_append 1
+1 set.disk.end=seq 2
+2 ok.storage.syncFile 3
+3 set.disk.durable=seq 4
+4 set.disk.blocked=false 5
+5 return 5
+
+check storage.WalAcceptGroup
+args storage.syncFile writer
+0 return 0
+0 set.disk.blocked=true 1
+1 ok.system.fs_append 1
+1 ok.storage.syncFile 2
+2 set.disk.end=seq 3
+3 set.disk.durable=seq 4
+4 set.disk.blocked=false 5
+5 return 5
+
+check storage.install
+args storage.syncFile writer
+0 set.disk.blocked=true 1
+1 ok.storage.publishFile 2
+2 ok.storage.publishFile 3
+3 ok.storage.publishFile 4
+3 ok.system.fs_truncate 5
+4 ok.system.fs_truncate 5
+5 ok.storage.syncFile 6
+6 ok.system.fs_sync_dir 7
+7 ok.storage.publishFile 8
+7 set.disk.committed=snap_lsn 9
+8 set.disk.committed=snap_lsn 9
+9 set.disk.base=snap_lsn 10
+10 set.disk.durable=snap_lsn 11
+11 set.disk.blocked=false 12
+12 return 12
+
+# The proposal needs a quorum, an eligible term and an applied prefix.
+check main.finishRound gate lock
+args main.quorum seen,acks
+args storage.RaftCanCommit db.term,db.last_log_term,db.commit_lsn,target,storage.WalDurableLSN()
+args main.publishThrough target,target
+0 not.target>db.commit_lsn 7
+7 return 7
+0 yes.target>db.commit_lsn 6
+6 guard.main.quorum 1
+1 guard.storage.RaftCanCommit 2
+2 set.certifiedTerm=db.term 3
+3 set.certifiedIndex=target 4
+4 ok.main.publishThrough 5
+5 return 5
+
+check main.confirmWrite gate lock
+args storage.RaftReplyCut sent,db.term,target,storage.WalCommittedLSN(),db.published_lsn,!db.follower,halted
+0 let.sent=db.term 4
+4 let.target=storage.WalDurableLSN() 5
+5 call.main.replicate 6
+6 let.result=replicate(lock) 1
+1 okvar.result 3
+3 guard.storage.RaftReplyCut 2
+2 return 2
+
+check main.requestPeer gate lock
+0 guard.main.observeReplica 1
+1 give.lock 2
+2 call.main.exchange 3
+3 take.lock 4
+4 guard.main.observeReplica 5
+5 return 5
+
+check main.publishThrough lock
+args storage.RaftLearn known,matched,index
+args storage.RaftSaveCommit index
+args main.markCommitted index
+0 let.index=min(known,matched) 6
+6 guard.storage.RaftLearn 1
+1 yes.index<=db.commit_lsn 7
+7 return 7
+1 not.index<=db.commit_lsn 8
+8 ok.storage.RaftSaveCommit 2
+2 ok.storage.WalReadSeq 3
+3 ok.main.applyCertified 2
+2 call.main.markCommitted 4
+4 return 4
+
+check main.markCommitted
+0 set.db.commit_lsn=index 1
+1 set.db.replicated_lsn=index 2
+2 set.db.published_lsn=index 3
+3 return 3
+
+# Standalone clients use just the database lock. Replicated clients
+# must settle their own proposal before releasing either permit.
+check main.pgSession
+args main.settleProposal lock,before
+0 yes.peerCount==0 11
+11 take.lock 1
+1 call.main.pgMessage 18
+18 set.size=pgMessage(id,buf[0],buf[5..n+1],out) 2
+2 call.main.pgFinish 20
+20 set.size=pgFinish(id,buf[0],size,out) 3
+3 give.lock 0
+0 not.peerCount==0 12
+12 take.gate 4
+4 take.lock 5
+5 call.storage.WalDurableLSN 15
+15 let.before=storage.WalDurableLSN() 6
+6 call.main.pgMessage 19
+19 set.size=pgMessage(id,buf[0],buf[5..n+1],out) 7
+7 call.main.settleProposal 16
+16 let.done=settleProposal(lock,before) 8
+8 yes.done.err!=0 13
+13 call.main.queryError 17
+17 set.size=queryError(id,done,out) 14
+8 not.done.err!=0 14
+14 call.main.pgFinish 21
+21 set.size=pgFinish(id,buf[0],size,out) 9
+9 give.lock 10
+10 give.gate 0
+0 call.main.send 0
+0 return 0
+
+check main.respSession
+args main.settleProposal lock,before
+0 yes.peerCount==0 11
+11 take.lock 1
+1 call.main.resp 2
+1 give.lock 0
+2 give.lock 0
+0 not.peerCount==0 12
+12 take.gate 3
+3 take.lock 4
+4 call.storage.WalDurableLSN 13
+13 let.before=storage.WalDurableLSN() 5
+5 call.main.resp 6
+5 call.main.settleProposal 14
+6 call.main.settleProposal 14
+14 let.done=settleProposal(lock,before) 7
+7 yes.done.err!=0 9
+9 call.main.respUnconfirmed 10
+7 not.done.err!=0 10
+10 give.lock 8
+8 give.gate 0
+0 call.main.send 0
+0 return 0
+
+check main.settleProposal gate lock
+args main.confirmWrite lock
+0 call.storage.WalDurableLSN 7
+7 let.target=storage.WalDurableLSN() 1
+1 yes.target==before 4
+4 guard.main.observeReplica 3
+1 not.target==before 5
+5 call.main.confirmWrite 8
+8 let.done=confirmWrite(lock) 2
+2 guard.main.observeReplica 6
+6 okvar.done 3
+3 return 3
+
+check main.raftSession
+args raft.RaftNetSendFrame fd,4,current,node,matched,matchedTerm,committed,reply
+0 fail 0
+6 fail 0
+10 fail 0
+0 ok.raft.RaftReceive 1
+1 return 1
+1 take.lock 2
+2 give.lock 10
+2 call.main.applyRaftRequest 3
+3 give.lock 10
+3 guard.storage.RaftTimerStep 4
+4 give.lock 10
+4 let.current=db.term 11
+11 let.committed=db.commit_lsn 12
+12 give.lock 10
+12 guard.main.observeStep 5
+5 give.lock 6
+6 ok.raft.RaftNetSendFrame 7
+7 return 7
+
+check main.ticker
+0 return 0
+0 take.gate 1
+1 take.lock 2
+2 call.main.raftTick 3
+3 call.main.observeReplica 4
+2 give.lock 5
+4 give.lock 5
+5 give.gate 0
+
+check main.worker
+0 return 0
+0 call.main.raftSession 0
+0 call.main.respSession 0
+0 call.main.pgSession 1
+1 take.lock 2
+2 call.main.rollback 3
+3 call.main.observeReplica 4
+4 give.lock 0
+
+check main.replicate gate lock
+args main.finishRound target,seen,acks
+0 call.storage.WalDurableLSN 5
+5 let.target=storage.WalDurableLSN() 1
+1 call.raft.ReplSnapshotSlot 2
+2 ok.main.replicatePeer 3
+3 call.storage.RaftTargetAck 2
+2 ok.main.finishRound 4
+4 return 4
+
+check main.replicatePeer gate lock
+0 call.raft.ReplCatchupWindow 1
+1 ok.main.requestPeer 2
+2 return 2
+
+check main.exchange gate
+0 ok.raft.RaftDialUntil 1
+1 ok.raft.RaftSendUntil 2
+2 ok.raft.RaftReceiveUntil 3
+3 return 3
+
+check main.raftTick gate lock
+args storage.RaftSaveMeta term,node
+args main.quorum seen,votes
+0 return 0
+0 ok.main.replicate 9
+0 guard.storage.RaftDue 1
+1 let.term=db.term+1 10
+10 ok.storage.RaftSaveMeta 2
+2 set.db.term=term 3
+3 set.votedFor=node 4
+4 ok.main.requestPeer 5
+5 call.raft.ReplCountVote 4
+4 return 4
+4 guard.main.quorum 6
+6 set.electedTerm=term 7
+7 set.db.follower=false 8
+8 ok.main.replicate 9
+9 return 9
+
+check main.stepDown lock
+args storage.RaftSaveMeta term,0
+0 ok.storage.RaftSaveMeta 1
+1 set.db.term=term 2
+2 set.votedFor=0 3
+3 set.db.follower=true 4
+4 return 4
+
+check main.applyRaftRequest lock
+0 ok.main.stepDown 0
+0 ok.storage.RaftSaveMeta 1
+1 set.votedFor=from 2
+2 return 2
+0 ok.storage.WalReplaceSnapshot 3
+3 set.replayed=index 4
+4 call.main.markCommitted 5
+5 ok.main.refreshLog 6
+6 return 6
+0 ok.storage.WalAcceptGroup 7
+7 return 7
+7 ok.main.refreshLog 8
+0 ok.storage.WalAppendDurable 9
+9 ok.main.refreshLog 8
+8 ok.main.publishThrough 10
+0 ok.main.publishThrough 10
+10 return 10
+0 return 0
+
+# Recovery of snapshots, saved commit and live replay.
+check storage.WalOpenMode
+0 unchecked.system.fs_open_ro 0
+0 ok.storage.loadSnapshot 1
+1 ok.system.fs_open_append 2
+2 ok.system.fs_open_ro 3
+3 ok.system.fs_sync_dir 4
+4 ok.storage.resumeInstall 5
+5 ok.storage.scanWal 6
+6 ok.storage.RaftLoadCommit 7
+6 return 6
+7 return 7
+
+check main.recover
+0 ok.storage.WalOpenMode 1
+1 ok.storage.RaftLoadMeta 2
+2 ok.storage.WalLoadCheckpoint 3
+3 set.replayed=storage.WalBaseLSN() 4
+4 ok.storage.WalReadNext 5
+5 ok.main.applyCertified 4
+5 call.main.markCommitted 6
+6 ok.main.restoreVoters 7
+7 ok.main.refreshLog 8
+8 return 8
+
+check main.applyCertified
+args storage.RaftApplyStep replayed,seq-1,seq,storage.WalCommittedLSN()
+0 call.storage.RaftApplyStep 1
+0 ok.main.configStep 2
+1 ok.main.configStep 2
+0 ok.main.applyEntry 2
+1 ok.main.applyEntry 2
+2 set.replayed=seq 3
+3 return 3

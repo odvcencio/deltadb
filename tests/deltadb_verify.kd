@@ -149,3 +149,48 @@ test "deltadb_wire_sizes" {
     verify.invariant(@sizeof(WalHeader) == 80, "WalHeader == 80 B")
     verify.invariant(@sizeof(RpcFrame) == 32, "RpcFrame == 32 B")
 }
+
+verify "pending_directory" {
+    rfork(1) {
+        let media = memfs.faulty()
+        mount(media, "/fs/log")
+        let first = plan9.open("/fs/log/commit", 4)?
+        plan9.write_all(first, b"old")?
+        plan9.ctl(first, 0)
+        plan9.clunk(first)
+        let dir = plan9.open("/fs/log/ctl", 5)?
+        plan9.ctl(dir, 1)
+        let temp = plan9.open("/fs/log/next", 4)?
+        plan9.write_all(temp, b"published")?
+        plan9.ctl(temp, 0)
+        plan9.clunk(temp)
+        plan9.rename("/fs/log/next", "/fs/log/commit")?
+        plan9.clunk(dir)
+        media.simulate_power_cut()
+        let data = plan9.read_file("/fs/log/commit")?
+        verify.invariant(data.len == 3 || data.len == 9, "only a complete permitted version survives")
+    }
+}
+
+verify "durable_directory" {
+    rfork(1) {
+        let media = memfs.faulty()
+        mount(media, "/fs/log")
+        let first = plan9.open("/fs/log/commit", 4)?
+        plan9.write_all(first, b"old")?
+        plan9.ctl(first, 0)
+        plan9.clunk(first)
+        let dir = plan9.open("/fs/log/ctl", 5)?
+        plan9.ctl(dir, 1)
+        let temp = plan9.open("/fs/log/next", 4)?
+        plan9.write_all(temp, b"published")?
+        plan9.ctl(temp, 0)
+        plan9.clunk(temp)
+        plan9.rename("/fs/log/next", "/fs/log/commit")?
+        plan9.ctl(dir, 1)
+        plan9.clunk(dir)
+        media.simulate_power_cut()
+        let data = plan9.read_file("/fs/log/commit")?
+        verify.invariant(data.len == 9, "only a complete permitted version survives")
+    }
+}
