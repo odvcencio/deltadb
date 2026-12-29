@@ -48,7 +48,7 @@ func WalAcceptBatch(prev: u64, prevTerm: u64, leaderTerm: u64, committed: u64, d
         if nextTerm < term || nextTerm > leaderTerm { return false }
         term = nextTerm
         if first == data.len && (seq > disk.durable || WalTermAt(seq)? != term) {
-            if seq <= committed { return false }
+            if !RaftMayReplace(committed,seq) { return false }
             change = seq
             first = pos
         }

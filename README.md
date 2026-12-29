@@ -122,7 +122,52 @@ is an unsigned 32-bit value. These assertions cover the arithmetic.
 The live tests cover packet exchange and recovery. Run
 `kuda test tests/deltadb_verify.kd` separately for wire sizes.
 
+## Verify replication safety
+
+Use [Kuda with predicate proofs](https://github.com/odvcencio/kuda/pull/266)
+or a later build. Run these commands from the project root. Give
+`tests/native_safety` a directory that does not exist yet.
+
+```sh
+kuda verify --json storage/raft_safety.kd
+kuda run tests/native_safety -- ./new-test-disk
+kuda run tests/native_histories
+kuda build -o deltadbd ./cmd/deltadbd
+python3 tests/replication_safety_test.py ./deltadbd
+```
+
+The verifier checks 24 invariants in nine blocks. The server and WAL
+writer call the decision functions in [raft_safety.kd](storage/raft_safety.kd).
+Both elections and writes require more votes than nonvotes. Two such
+sets cannot be disjoint. A voter cannot change a recorded vote in the
+same term, even after reopening its data directory. A stale reply cannot
+confirm a current round. Log replacement starts after the committed
+prefix. Recovery replays only the saved entries beyond the checkpoint.
+
+The proofs assume one fixed electorate with unique member IDs, Raft log
+matching and a filesystem that honors sync and atomic rename. They cover
+the decisions in the file. They do not model arbitrary network schedules,
+disk corruption or changes to membership.
+
+The native tests enumerate voter sets for one to five members. A separate
+model explores every eligible leader and every prefix each follower can
+receive over four elections with three members and one proposal per
+term. It checks 353,148 histories. The live test uses separate processes
+and data directories. It kills leaders, restarts nodes and checks the
+contents of every key. It also reconstructs five on-disk states around
+snapshot publication and reopens each twice.
+
 ## Recovery after a crash
+
+A follower that already has the snapshot's index and term commits that
+prefix from its own log and keeps the suffix. For a conflicting log,
+DeltaDB syncs a short record in `raft_install.dat` before publishing the
+new snapshot. Restart keeps the old WAL if the snapshot is still pending.
+Once the new checkpoint passes validation and matches the record, restart
+finishes truncating the old WAL. DeltaDB clears the record before it
+accepts new writes. A damaged record, a mismatched term at the target
+index or a newer saved commit stops recovery and leaves the WAL intact.
+Keep this file with the other state files when moving a data directory.
 
 On startup, DeltaDB checks each write-ahead log (WAL) header and payload with CRC-32C. If a crash leaves the old WAL after a checkpoint was published, DeltaDB skips a contiguous, verified prefix only when it ends at the checkpoint's index and term. The server can then replay later writes without repeating an increment already in the snapshot.
 

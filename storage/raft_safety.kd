@@ -1,0 +1,105 @@
+// Shared by the server, WAL writer and verifier. The voting model assumes
+// a fixed set of unique, nonzero member IDs and crash-only failures.
+pkg storage
+
+func RaftMajority(yes: usize, other: usize) -> bool {
+    return yes > other
+}
+
+// A new term can clear the vote. A crash or retry in the same term cannot.
+func RaftVoteStep(term: u64, vote: u64, nextTerm: u64, nextVote: u64) -> bool {
+    return nextTerm > term || (nextTerm == term && (vote == 0 || nextVote == vote))
+}
+
+func RaftRound(sent: u64, current: u64, reply: u64) -> bool {
+    return sent == current && reply == current
+}
+
+func RaftFresh(lastTerm: u64, last: u64, candidateTerm: u64, candidate: u64) -> bool {
+    return candidateTerm > lastTerm || (candidateTerm == lastTerm && candidate >= last)
+}
+
+func RaftMayReplace(committed: u64, firstChanged: u64) -> bool {
+    return firstChanged > committed
+}
+
+func RaftCanCommit(current: u64, entryTerm: u64, committed: u64, target: u64, durable: u64) -> bool {
+    return current == entryTerm && committed < target && target == durable
+}
+
+// A checkpoint is itself a durable commit. A saved commit beyond the
+// recovered tail is damage, never permission to publish missing records.
+func RaftRecovered(base: u64, saved: u64, tail: u64, visible: u64) -> bool {
+    return visible <= tail && ((saved <= base && visible == base) || (base < saved && visible == saved))
+}
+
+func RaftReplay(base: u64, index: u64, visible: u64) -> bool {
+    return base < index && index <= visible
+}
+
+// Only a published, validated snapshot can supersede the old WAL.
+// A pending install for a later index leaves the old log authoritative.
+func RaftInstalled(oldCommit: u64, target: u64, term: u64, base: u64, baseTerm: u64) -> bool {
+    return oldCommit < target && base == target && baseTerm == term
+}
+
+func RaftKeepLog(oldCommit: u64, target: u64, base: u64) -> bool {
+    return base <= oldCommit && oldCommit < target
+}
+
+// Disjoint sets A,B require A to fit outside B and B to fit outside A.
+// The complements refer to the same fixed electorate, including the leader.
+verify "quorum_intersection"(a: usize, outsideA: usize, b: usize, outsideB: usize) {
+    verify.invariant(!RaftMajority(a,outsideA) || !RaftMajority(b,outsideB) || a > outsideB || b > outsideA, "two majorities cannot be disjoint")
+    verify.invariant(!RaftMajority(a,outsideA) || !RaftMajority(outsideA,a), "a partition cannot elect both sides")
+}
+
+verify "one_vote_across_steps"(term: u64, vote: u64, t: u64, v: u64, later: u64, w: u64) {
+    verify.invariant(!RaftVoteStep(term,vote,t,v) || t >= term, "term never decreases")
+    verify.invariant(!RaftVoteStep(term,vote,t,v) || t != term || vote == 0 || v == vote, "same term preserves a durable vote")
+    verify.invariant(!RaftVoteStep(term,vote,t,v) || !RaftVoteStep(t,v,later,w) || later != term || vote == 0 || w == vote, "retry or restart cannot erase an earlier vote")
+    verify.invariant(t <= term || RaftVoteStep(term,vote,t,0), "a higher term can clear a vote")
+}
+
+verify "candidate_log_order"(t: u64, i: u64, u: u64, j: u64, v: u64, k: u64) {
+    verify.invariant(!RaftFresh(t,i,u,j) || !RaftFresh(u,j,v,k) || RaftFresh(t,i,v,k), "election freshness is transitive")
+    verify.invariant(!RaftFresh(t,i,u,j) || u > t || j >= i, "equal-term candidates contain at least as many entries")
+}
+
+verify "committed_prefix"(c: u64, cut: u64, i: u64, next: u64, end: u64, t: u64) {
+    verify.invariant(!RaftMayReplace(c,cut) || i > c || i < cut, "a suffix replacement cannot touch a committed index")
+    verify.invariant(!RaftCanCommit(t,t,c,next,end) || !RaftMayReplace(next,cut) || i > c || i < cut, "prefix protection survives commit advancement")
+    verify.invariant(!RaftCanCommit(t,i,c,next,end) || (i == t && next > c && next == end), "only a durable current-term entry advances a leader commit")
+}
+
+verify "crash_recovery"(base: u64, saved: u64, tail: u64, visible: u64, i: u64, next: u64) {
+    verify.invariant(!RaftRecovered(base,saved,tail,visible) || (saved <= visible && base <= visible && visible <= tail), "recovery covers acknowledged entries and stays on disk")
+    verify.invariant(!RaftRecovered(base,saved,tail,visible) || !RaftReplay(base,i,visible) || (base < i && i <= saved), "replay neither duplicates the checkpoint nor exposes pending writes")
+    verify.invariant(!RaftRecovered(base,saved,tail,visible) || !RaftRecovered(base,visible,tail,next) || next == visible, "reopening the recovered prefix is idempotent")
+    verify.invariant(!RaftRecovered(base,saved,tail,visible) || i > saved || i <= base || RaftReplay(base,i,visible), "every committed post-checkpoint index is replayed")
+}
+
+verify "snapshot_publication"(old: u64, target: u64, term: u64, base: u64, baseTerm: u64, i: u64) {
+    verify.invariant(!RaftInstalled(old,target,term,base,baseTerm) || i > old || i <= base, "snapshot covers every prior committed index")
+    verify.invariant(!RaftInstalled(old,target,term,base,baseTerm) || (base == target && term == baseTerm), "an unpublished or wrong-term install cannot discard the log")
+}
+
+// An election after a current-term commit has an overlapping voter.
+// Given that voter's retained prefix, a fresh candidate either ends in
+// a later term or reaches the commit in the same term. The latter case
+// uses Raft's log matching rule, the former uses induction on leaders.
+verify "election_after_commit"(t: u64, i: u64, vt: u64, vi: u64, ct: u64, ci: u64) {
+    verify.invariant(vt < t || vi < i || !RaftFresh(vt,vi,ct,ci) || ct > t || (ct == t && ci >= i), "the candidate reaches the commit or carries a later leader's log")
+}
+
+verify "vote_and_reply_fencing"(t: u64, a: u64, b: u64, later: u64, reply: u64) {
+    verify.invariant(a == 0 || !RaftVoteStep(t,a,t,b) || a == b, "the shared voter cannot elect different candidates in one term")
+    verify.invariant(!RaftRound(t,later,reply) || (t == reply && t == later), "a higher term invalidates outstanding replies")
+}
+
+verify "snapshot_crash_cut"(old: u64, target: u64, term: u64, base: u64, baseTerm: u64) {
+    verify.invariant(!RaftKeepLog(old,target,base) || !RaftInstalled(old,target,term,base,baseTerm), "old and new log choices never overlap")
+    verify.invariant(old >= target || base > old || RaftKeepLog(old,target,base), "crash before activation retains the old WAL")
+    verify.invariant(old >= target || base != target || baseTerm != term || RaftInstalled(old,target,term,base,baseTerm), "crash after activation finishes installation")
+    verify.invariant(base <= old || base == target || (!RaftKeepLog(old,target,base) && !RaftInstalled(old,target,term,base,baseTerm)), "an unexpected intermediate base fails closed")
+}
