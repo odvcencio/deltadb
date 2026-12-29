@@ -15,6 +15,7 @@ const (
     // the original empty-cell and constraint rules, including in batches.
     SQL_LEGACY: u8 = 7
     SQL_VALUES: u8 = 13
+    SQL_PREDICATES: u8 = 14
     KV_CAP: usize = 8192
     KV_FRAME: usize = 264 // $256, CRLF, 256 bytes and a final CRLF
     PASSWORD_CAP: usize = 16384
@@ -653,7 +654,7 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     }
 }
 
-// SELECT, UPDATE and DELETE share one filter and one treatment of UNKNOWN.
+// Preserve the historical grammar for WAL kinds 7 and 13.
 func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
     if !legacy && take(s,b"is") {
         let negated = take(s,b"not")
@@ -668,7 +669,7 @@ func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
 }
 
 // Resolve all assignments and collect matches before moving any index entry.
-func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr) {
+func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) {
     if deleting && !take(s,b"from") { fail StmtErr.Syntax; }
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail StmtErr.NoTable; }
@@ -709,9 +710,12 @@ func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr)
         }
     }
     if take(s,b"where") {
-        let filter = storage.TblFindCol(tid,nextToken(s))
-        if filter < 0 { fail StmtErr.NoColumn; }
-        affected = filterRows(s,tid,filter,legacy)?
+        if rich { affected = whereRows(s,tid)? }
+        else {
+            let filter = storage.TblFindCol(tid,nextToken(s))
+            if filter < 0 { fail StmtErr.NoColumn; }
+            affected = filterRows(s,tid,filter,legacy)?
+        }
     } else { affected = storage.TblScan(tid,queryRows); }
     if !done(s) { fail StmtErr.Syntax; }
     if affected > 0 && !legacy {
@@ -737,7 +741,7 @@ func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr)
     }
 }
 
-func mutateTable(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
+func mutateTable(s: []u8, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) {
     cursor = 0
     if take(s,b"create") {
         if take(s,b"table") { defineTable(s,legacy)?; }
@@ -750,8 +754,8 @@ func mutateTable(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
             if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
             if storage.TblCreateIndex(name,t,c,false) < 0 { fail StmtErr.Refused; }
         } else { fail StmtErr.Syntax; }
-    } else if take(s,b"update") { editRows(s,false,legacy)?; }
-    else if take(s,b"delete") { editRows(s,true,legacy)?; }
+    } else if take(s,b"update") { editRows(s,false,legacy,rich)?; }
+    else if take(s,b"delete") { editRows(s,true,legacy,rich)?; }
     else if take(s,b"insert") && take(s,b"into") { insertRow(s,legacy)?; }
     else { fail StmtErr.Syntax; }
 }
@@ -815,7 +819,7 @@ func validKV(s: []u8) -> bool {
 }
 
 func applyRecord(kind: u8, s: []u8) -> void ! (StmtErr | DbErr) {
-    if kind == SQL_LEGACY || kind == SQL_VALUES { mutateTable(s,kind == SQL_LEGACY)? }
+    if kind == SQL_LEGACY || kind == SQL_VALUES || kind == SQL_PREDICATES { mutateTable(s,kind == SQL_LEGACY,kind == SQL_PREDICATES)? }
     else if kind == 8 { upsert(s,false)?; }
     else {
         var start: usize = 0
@@ -1374,13 +1378,8 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     var n: usize = 0
     var filter: i32 = -1
     if take(s,b"where") {
-        filter = storage.TblFindCol(tid,nextToken(s))
-        if filter < 0 { fail StmtErr.NoColumn; }
-        let before = cursor
-        let nullScan = take(s,b"is")
-        cursor = before
-        n = filterRows(s,tid,filter,false)?
-        if nullScan { filter = -1 }
+        n = whereRows(s,tid)?
+        filter = probeColumn
     } else { n = storage.TblScan(tid,queryRows); }
     n = orderRows(s,tid,-1,n)?
     if explain {
@@ -1548,7 +1547,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     let update = take(s,b"update")
     if update || take(s,b"delete") {
-        change(id,SQL_VALUES,s,2,0)?
+        change(id,SQL_PREDICATES,s,2,0)?
         var tag: [32]u8
         if update { copyAt(tag,0,b"UPDATE "); }
         else { copyAt(tag,0,b"DELETE "); }

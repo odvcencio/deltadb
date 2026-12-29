@@ -1,0 +1,353 @@
+// Compile a WHERE clause once, before touching any row. A bounded
+// postfix program avoids recursion on user input. Like the SQL cursor,
+// its scratch storage belongs to the holder of the database lock.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+)
+
+const (
+    OP_OR: u8 = 1
+    OP_AND: u8 = 2
+    OP_NOT: u8 = 3
+    OP_EQ: u8 = 4
+    OP_NE: u8 = 5
+    OP_LT: u8 = 6
+    OP_LE: u8 = 7
+    OP_GT: u8 = 8
+    OP_GE: u8 = 9
+    OP_DISTINCT: u8 = 10
+    OP_NULL: u8 = 11
+    OP_PRESENT: u8 = 12
+)
+
+struct Condition {
+    op: u8,
+    col: i32,
+    other: i32,
+    oid: u32,
+    missing: bool,
+    start: usize,
+    end: usize,
+    integer: i64,
+    real: f32,
+}
+
+struct Truth {
+    yes: bool,
+    no: bool,
+}
+
+@guarded
+var (
+    program: [256]Condition
+    terms: usize
+    operands: [65536]u8
+    filled: usize
+    probeColumn: i32
+)
+
+func emitOp(op: u8) -> void ! StmtErr {
+    if terms == program.len { fail StmtErr.TooLong }
+    var ins: Condition
+    ins.op = op
+    ins.other = -1
+    program[terms] = ins
+    terms += 1
+}
+
+func comparisonByte(b: u8) -> bool {
+    return b == 60 || b == 62 || b == 33 || b == 61
+}
+
+// Keep the historical tokenizer unchanged for old WAL records.
+func predicateColumn(s: []u8, tid: i32) -> i32 ! StmtErr {
+    while cursor < s.len && s[cursor] <= 32 { cursor += 1 }
+    if cursor == s.len { fail StmtErr.Syntax }
+    let start = cursor
+    var name = b""
+    if s[start] == 34 {
+        name = nextToken(s)
+        if eof { fail StmtErr.Syntax }
+    } else {
+        if s[start] == 39 { fail StmtErr.Syntax }
+        while cursor < s.len && s[cursor] > 32 && !punctuation(s[cursor]) && !comparisonByte(s[cursor]) { cursor += 1 }
+        name = s[start..cursor]
+    }
+    if name.len == 0 { fail StmtErr.Syntax }
+    let col = storage.TblFindCol(tid,name)
+    if col < 0 { fail StmtErr.NoColumn }
+    return col
+}
+
+func comparisonOp(s: []u8) -> u8 ! StmtErr {
+    while cursor < s.len && s[cursor] <= 32 { cursor += 1 }
+    if cursor >= s.len { fail StmtErr.Syntax }
+    let c = s[cursor]
+    cursor += 1
+    if c == 61 { return OP_EQ }
+    if cursor < s.len && s[cursor] == 61 {
+        cursor += 1
+        if c == 33 { return OP_NE }
+        if c == 60 { return OP_LE }
+        if c == 62 { return OP_GE }
+    }
+    if c == 60 {
+        if cursor < s.len && s[cursor] == 62 { cursor += 1; return OP_NE }
+        return OP_LT
+    }
+    if c == 62 { return OP_GT }
+    fail StmtErr.Syntax
+}
+
+func booleanValue(v: []u8) -> i64 {
+    if wire.PgwEq(v,b"true") || storage.TblEqual(v,b"1") { return 1 }
+    return 0
+}
+
+func operand(s: []u8, tid: i32, col: i32, op: u8) -> void ! StmtErr {
+    emitOp(op)?
+    let i = terms-1
+    program[i].col = col
+    let oid = storage.TblColPgOid(tid,col)
+    program[i].oid = oid
+    let v = nextToken(s)
+    if eof { fail StmtErr.Syntax }
+    if !quoted {
+        if punctuation(v[0]) { fail StmtErr.Syntax }
+        for j in 0..v.len { if comparisonByte(v[j]) { fail StmtErr.Syntax } }
+        if wire.PgwEq(v,b"null") {
+            program[i].missing = true
+            return
+        }
+        let other = storage.TblFindCol(tid,v)
+        if other >= 0 {
+            if storage.TblColPgOid(tid,other) != oid { fail StmtErr.BadType }
+            program[i].other = other
+            return
+        }
+    }
+    if v.len > storage.TBL_VAL_CAP || v.len > operands.len-filled { fail StmtErr.TooLong }
+    program[i].integer = checkValue(tid,col,v)?
+    if oid == 700 { program[i].real = decimal(v)? }
+    if oid == 16 { program[i].integer = booleanValue(v) }
+    program[i].start = filled
+    filled = copyAt(operands,filled,v)
+    program[i].end = filled
+}
+
+func predicateAtom(s: []u8, tid: i32) -> void ! StmtErr {
+    let col = predicateColumn(s,tid)?
+    if take(s,b"is") {
+        let negated = take(s,b"not")
+        if take(s,b"null") {
+            if negated { emitOp(OP_PRESENT)? }
+            else { emitOp(OP_NULL)? }
+            program[terms-1].col = col
+        } else {
+            if !take(s,b"distinct") || !take(s,b"from") { fail StmtErr.Syntax }
+            operand(s,tid,col,OP_DISTINCT)?
+            if negated { emitOp(OP_NOT)? }
+        }
+        return
+    }
+    let negate = take(s,b"not")
+    if take(s,b"between") {
+        operand(s,tid,col,OP_GE)?
+        if !take(s,b"and") { fail StmtErr.Syntax }
+        operand(s,tid,col,OP_LE)?
+        emitOp(OP_AND)?
+    } else if take(s,b"in") {
+        if !take(s,b"(") { fail StmtErr.Syntax }
+        operand(s,tid,col,OP_EQ)?
+        while take(s,b",") {
+            operand(s,tid,col,OP_EQ)?
+            emitOp(OP_OR)?
+        }
+        if !take(s,b")") { fail StmtErr.Syntax }
+    } else {
+        if negate { fail StmtErr.Syntax }
+        let op = comparisonOp(s)?
+        operand(s,tid,col,op)?
+    }
+    if negate { emitOp(OP_NOT)? }
+}
+
+func compileWhere(s: []u8, tid: i32) -> void ! StmtErr {
+    terms = 0
+    filled = 0
+    var stack: [256]u8
+    var depth: usize
+    while true {
+        while true {
+            if depth == stack.len { fail StmtErr.TooLong }
+            if take(s,b"(") { stack[depth] = 0 }
+            else if take(s,b"not") { stack[depth] = OP_NOT }
+            else { break }
+            depth += 1
+        }
+        predicateAtom(s,tid)?
+        while take(s,b")") {
+            while depth > 0 && stack[depth-1] != 0 {
+                depth -= 1
+                emitOp(stack[depth])?
+            }
+            if depth == 0 { fail StmtErr.Syntax }
+            depth -= 1
+        }
+        var op: u8
+        if take(s,b"and") { op = OP_AND }
+        else if take(s,b"or") { op = OP_OR }
+        while depth > 0 && stack[depth-1] >= op {
+            depth -= 1
+            if stack[depth] == 0 { fail StmtErr.Syntax }
+            emitOp(stack[depth])?
+        }
+        if op == 0 { return }
+        stack[depth] = op
+        depth += 1
+    }
+}
+
+func compareValues(row: i32, i: usize) -> i32 ! StmtErr {
+    let ins = program[i]
+    let a = storage.TblCellView(row,ins.col)
+    var b: []u8 = operands[ins.start..ins.end]
+    if ins.other >= 0 { b = storage.TblCellView(row,ins.other) }
+    // Old snapshots can contain an empty non-null numeric cell.
+    if ins.oid == 25 || a.len == 0 || b.len == 0 {
+        for j in 0..min(a.len,b.len) {
+            if a[j] < b[j] { return -1 }
+            if a[j] > b[j] { return 1 }
+        }
+        if a.len < b.len { return -1 }
+        if a.len > b.len { return 1 }
+    } else if ins.oid == 700 {
+        let x = decimal(a)?
+        var y = ins.real
+        if ins.other >= 0 { y = decimal(b)? }
+        if x < y { return -1 }
+        if x > y { return 1 }
+    } else {
+        var x: i64
+        var y = ins.integer
+        if ins.oid == 20 {
+            x = signed(a)?
+            if ins.other >= 0 { y = signed(b)? }
+        } else {
+            x = booleanValue(a)
+            if ins.other >= 0 { y = booleanValue(b) }
+        }
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    return 0
+}
+
+func evaluate(row: i32, i: usize) -> Truth ! StmtErr {
+    var t: Truth
+    let op = program[i].op
+    let a = storage.TblIsNull(row,program[i].col)
+    if op == OP_NULL || op == OP_PRESENT {
+        t.yes = storage.SqlNullHit(a,op == OP_PRESENT)
+    } else {
+        var b = program[i].missing
+        if program[i].other >= 0 { b = storage.TblIsNull(row,program[i].other) }
+        var cmp: i32
+        if !a && !b { cmp = compareValues(row,i)? }
+        if op == OP_DISTINCT { t.yes = storage.SqlDistinct(a,b,cmp != 0) }
+        else if a || b { return t }
+        else if op == OP_EQ { t.yes = cmp == 0 }
+        else if op == OP_NE { t.yes = cmp != 0 }
+        else if op == OP_LT { t.yes = cmp < 0 }
+        else if op == OP_LE { t.yes = cmp <= 0 }
+        else if op == OP_GT { t.yes = cmp > 0 }
+        else if op == OP_GE { t.yes = cmp >= 0 }
+        else { fail StmtErr.Syntax }
+    }
+    t.no = !t.yes
+    return t
+}
+
+func matches(row: i32) -> bool ! StmtErr {
+    var stack: [256]Truth
+    var depth: usize
+    for i in 0..terms {
+        let op = program[i].op
+        if op == OP_NOT {
+            let a = stack[depth-1]
+            stack[depth-1].yes = a.no
+            stack[depth-1].no = a.yes
+        } else if op == OP_AND || op == OP_OR {
+            depth -= 1
+            let a = stack[depth-1]
+            let b = stack[depth]
+            if op == OP_AND {
+                stack[depth-1].yes = storage.SqlBoth(a.yes,b.yes)
+                stack[depth-1].no = storage.SqlEither(a.no,b.no)
+            } else {
+                stack[depth-1].yes = storage.SqlEither(a.yes,b.yes)
+                stack[depth-1].no = storage.SqlBoth(a.no,b.no)
+            }
+        } else {
+            stack[depth] = evaluate(row,i)?
+            depth += 1
+        }
+    }
+    return stack[0].yes
+}
+
+// Validate stack shape even on an empty table. A required equality may
+// seed an index lookup through AND, never through OR or NOT.
+func candidate(tid: i32) -> usize ! StmtErr {
+    var stack: [256]usize
+    var depth: usize
+    for i in 0..terms {
+        let ins = program[i]
+        if ins.op == OP_NOT {
+            if depth < 1 { fail StmtErr.Syntax }
+            stack[depth-1] = terms
+        } else if ins.op == OP_AND || ins.op == OP_OR {
+            if depth < 2 { fail StmtErr.Syntax }
+            depth -= 1
+            if ins.op == OP_OR { stack[depth-1] = terms }
+            else if stack[depth-1] == terms { stack[depth-1] = stack[depth] }
+        } else {
+            stack[depth] = terms
+            if ins.op == OP_EQ && ins.other < 0 && !ins.missing && (ins.oid == 20 || ins.oid == 25) && (terms == 1 || storage.TblFindIndex(tid,ins.col) >= 0) {
+                stack[depth] = i
+            }
+            depth += 1
+        }
+    }
+    if depth != 1 { fail StmtErr.Syntax }
+    return stack[0]
+}
+
+func whereRows(s: []u8, tid: i32) -> usize ! StmtErr {
+    compileWhere(s,tid)?
+    let seed = candidate(tid)?
+    probeColumn = -1
+    if terms == 1 && (program[0].op == OP_NULL || program[0].op == OP_PRESENT) {
+        return storage.TblSelectNull(tid,program[0].col,program[0].op == OP_PRESENT,queryRows) as usize
+    }
+    var count: usize
+    if seed < terms {
+        let ins = program[seed]
+        probeColumn = ins.col
+        count = storage.TblSelectEq(tid,ins.col,operands[ins.start..ins.end],queryRows) as usize
+        if terms == 1 { return count }
+    } else { count = storage.TblScan(tid,queryRows) }
+    var kept: usize
+    for j in 0..count {
+        let row = queryRows[j]
+        let hit = matches(row as i32)?
+        if hit {
+            queryRows[kept] = row
+            kept = kept+1
+        }
+    }
+    return kept
+}

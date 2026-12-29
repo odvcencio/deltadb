@@ -1,0 +1,42 @@
+// A SQL truth value is a pair of evidence bits. UNKNOWN has neither.
+// A conjunction needs both positive bits and either negative bit.
+// A disjunction is the dual. NOT exchanges the two bits.
+pkg storage
+
+func SqlBoth(a: bool, b: bool) -> bool {
+    return a && b
+}
+
+func SqlEither(a: bool, b: bool) -> bool {
+    return a || b
+}
+
+func SqlDistinct(aNull: bool, bNull: bool, different: bool) -> bool {
+    return aNull != bNull || (!aNull && !bNull && different)
+}
+
+verify "three_valued_logic"(a: bool, na: bool, b: bool, nb: bool) {
+    let invalid = (a && na) || (b && nb)
+    let yes = SqlBoth(a,b)
+    let no = SqlEither(na,nb)
+    let either = SqlEither(a,b)
+    let neither = SqlBoth(na,nb)
+    verify.invariant(invalid || !yes || !no,"AND never returns both true and false")
+    verify.invariant(invalid || !either || !neither,"OR never returns both true and false")
+    verify.invariant(a || na || !yes,"unknown AND anything cannot select a row")
+    verify.invariant(a || na || no == nb,"unknown AND false is false and otherwise unknown")
+    verify.invariant(a || na || either == b,"unknown OR true selects and otherwise stays unknown")
+    verify.invariant(a || na || !neither,"unknown OR anything cannot become false")
+    verify.invariant(invalid || !a || (yes == b && no == nb),"true is the identity for AND")
+    verify.invariant(invalid || !na || (either == b && neither == nb),"false is the identity for OR")
+    verify.invariant(!yes || (a && b),"either conjunct is a sound candidate filter")
+    verify.invariant(no == SqlEither(nb,na) && yes == SqlBoth(b,a),"AND is insensitive to evaluation order")
+}
+
+verify "distinct_from"(an: bool, bn: bool, diff: bool) {
+    let distinct = SqlDistinct(an,bn,diff)
+    verify.invariant(!an || !bn || !distinct,"two nulls are indistinguishable")
+    verify.invariant(an == bn || distinct,"exactly one null is distinct")
+    verify.invariant(an || bn || distinct == diff,"present operands compare by value")
+    verify.invariant(distinct == SqlDistinct(bn,an,diff),"distinctness is symmetric")
+}

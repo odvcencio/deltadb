@@ -84,16 +84,17 @@ verify "wal_frame_bounds"(size: u32, payload: u32, remaining: u64, capacity: usi
 // Single-entry and batched Raft messages must admit the same payloads.
 // The caller removes the transport header before measuring the payload.
 func WalKindFits(kind: u8, voters: bool, size: usize) -> bool {
-    return (kind >= 5 && kind <= 11) || kind == 13 || (kind == 12 && voters && size == 10)
+    return (kind >= 5 && kind <= 11) || kind == 13 || kind == 14 || (kind == 12 && voters && size == 10)
 }
 
 verify "record_kinds"(kind: u8, voters: bool, size: usize) {
     let ok = WalKindFits(kind, voters, size)
-    verify.invariant(!ok || (kind >= 5 && kind <= 13), "only supported records")
+    verify.invariant(!ok || (kind >= 5 && kind <= 14), "only supported records")
     verify.invariant(!ok || kind != 12 || (voters && size == 10), "a membership change needs both the roster and the fixed size")
     verify.invariant(kind < 5 || kind > 11 || ok, "all historical record kinds can replay")
     verify.invariant(kind != 12 || !voters || size != 10 || ok, "valid voter changes can replay")
-    verify.invariant(kind != 13 || ok, "new SQL can replay regardless of the roster")
+    verify.invariant(kind != 13 || ok, "value SQL can replay regardless of the roster")
+    verify.invariant(kind != 14 || ok, "predicate SQL can replay regardless of the roster")
 }
 
 // Both versions contain two cells and occupy ten bytes. A torn rename

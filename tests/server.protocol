@@ -482,6 +482,59 @@ args main.field out,p,sqlCell[0..size]
 2 return 2
 5 return 5
 
+# Resolve and validate the full filter before choosing a candidate set.
+check main.whereRows
+args main.compileWhere s,tid
+args main.candidate tid
+args storage.TblSelectEq tid,ins.col,operands[ins.start..ins.end],queryRows
+args storage.TblSelectNull tid,program[0].col,program[0].op==OP_PRESENT,queryRows
+args storage.TblScan tid,queryRows
+args main.matches rowasi32
+0 ok.main.compileWhere 1
+1 ok.main.candidate 2
+2 call.storage.TblSelectNull 3
+2 call.storage.TblSelectEq 4
+2 call.storage.TblScan 4
+4 ok.main.matches 7
+7 let.hit=matches(rowasi32)? 8
+8 yes.hit 5
+8 not.hit 4
+5 set.queryRows[kept]=row 6
+6 set.kept=kept+1 4
+3 return 3
+4 return 4
+
+check main.matches
+args main.evaluate row,i
+0 yes.op==OP_NOT 9
+0 not.op==OP_NOT 10
+10 yes.op==OP_AND 11
+10 not.op==OP_AND 12
+10 ok.main.evaluate 4
+4 set.stack[depth]=evaluate(row,i)? 0
+11 call.storage.SqlBoth(a.yes,b.yes) 1
+1 set.stack[depth-1].yes=storage.SqlBoth(a.yes,b.yes) 5
+5 call.storage.SqlEither(a.no,b.no) 6
+6 set.stack[depth-1].no=storage.SqlEither(a.no,b.no) 0
+12 call.storage.SqlEither(a.yes,b.yes) 2
+2 set.stack[depth-1].yes=storage.SqlEither(a.yes,b.yes) 7
+7 call.storage.SqlBoth(a.no,b.no) 8
+8 set.stack[depth-1].no=storage.SqlBoth(a.no,b.no) 0
+9 set.stack[depth-1].yes=a.no 3
+3 set.stack[depth-1].no=a.yes 0
+0 return 0
+
+check main.evaluate
+args storage.SqlDistinct a,b,cmp!=0
+args storage.SqlNullHit a,op==OP_PRESENT
+args main.compareValues row,i
+0 yes.op==OP_DISTINCT 1
+0 not.op==OP_DISTINCT 0
+1 call.storage.SqlDistinct 0
+0 call.storage.SqlNullHit 0
+0 ok.main.compareValues 0
+0 return 0
+
 check main.filterRows
 args storage.TblSelectNull tid,cid,negated,queryRows
 args storage.TblSelectEq tid,cid,val,queryRows
@@ -545,12 +598,14 @@ args storage.SqlNullHit TblIsNull(rasi32,cid),negated
 0 return 0
 
 check main.applyRecord
-args main.mutateTable s,kind==SQL_LEGACY
+args main.mutateTable s,kind==SQL_LEGACY,kind==SQL_PREDICATES
 0 ok.main.mutateTable 1
 0 return 0
 1 return 1
 
 check main.editRows
+args main.whereRows s,tid
+0 ok.main.whereRows 1
 args main.filterRows s,tid,filter,legacy
 args storage.SqlCellAllowed storage.TblRequired(tid,cols[k]),true,missing[k]
 args storage.TblSetNull rowasi32,cols[k]
@@ -564,8 +619,8 @@ args storage.TblSetCell rowasi32,cols[k],editBuf[start..start+editLen[k]]
 
 check main.selectTable
 args main.cellField out,p,queryRows[r]asi32,cols[j]
-args main.filterRows s,tid,filter,false
-0 ok.main.filterRows 0
+args main.whereRows s,tid
+0 ok.main.whereRows 0
 0 ok.main.cellField 0
 0 return 0
 

@@ -247,7 +247,7 @@ The original 0.18.0 binary predates this option.
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 49 functions against
+The [protocol file](tests/server.protocol) checks 52 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -437,6 +437,34 @@ See [`RESULTS.md`](RESULTS.md) for measurements from the published release. For 
 
 *(The prior Go-hosted `v0.1.0` release remains tagged at `v0.1.0`.)*
 
+## Filter rows with SQL predicates
+
+```sql
+SELECT id FROM jobs
+ WHERE (score BETWEEN 10 AND 20 OR score IS NULL)
+   AND id NOT IN (2, 3)
+ ORDER BY id;
+UPDATE jobs SET score = 0 WHERE score IS DISTINCT FROM 0 AND id <= 5;
+DELETE FROM jobs WHERE NOT (score > 0 OR score IS NULL);
+```
+
+Single-table SELECT, UPDATE and DELETE share a WHERE parser. It accepts
+parentheses, NOT, AND, OR, comparisons, IN, BETWEEN, IS NULL and
+IS DISTINCT FROM, including their negated forms. Column comparisons
+require matching types. Use single quotes for text. Unquoted names
+matching a column refer to its value. Integers compare as signed 64-bit
+values, real numbers as 32-bit floats, booleans by value and text by byte.
+
+Only TRUE selects a row. A comparison involving NULL yields UNKNOWN.
+In particular, `x NOT IN (1, NULL)` selects no rows. A required equality
+on indexed text or integers can narrow a conjunction. OR and NOT cannot
+turn one branch into a required match. The server validates the filter
+before editing rows, even for an empty table. Each program fits 256
+instructions including comparisons and boolean operations. IN and
+BETWEEN expand into comparisons. The [Kuda checks](storage/predicates.kd)
+cover three-valued logic and distinctness. The server protocol follows
+the actual truth stack and the final write of a matching row.
+
 ## SQL null values and upgrades
 
 ```sql
@@ -456,9 +484,10 @@ literal text `'null'`. An omitted nullable column becomes null. An
 omitted or null required column raises SQLSTATE `23502`. The server
 supports a single primary column. It does not evaluate SQL defaults.
 
-Upgrade all replicas together before accepting writes. New table writes
-use WAL kind 13, including within transactions. Kind 7 replays with its
-historical behavior. The SQL dump importer also writes kind 13. If an
+Upgrade all replicas together before accepting writes. UPDATE and DELETE
+use WAL kind 14, including within transactions. Older kinds 7 and 13
+keep their original filter and null semantics during replay. CREATE,
+INSERT and the SQL dump importer still write kind 13. If an
 import stops before the final checkpoint, reopening the directory
 replays the completed statements with their original nulls and
 constraints. The whole dump is not a single transaction.
