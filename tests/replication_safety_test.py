@@ -189,13 +189,13 @@ def rotate(binary, root, count, rounds, writes):
         nodes[i] = NodeProc(binary, str(root / f"peer{i}"), *ports[3*i:3*i+3],
                             i+1, peers, extra=("--raft-batch", "4"))
 
-    def confirm(node, term):
+    def confirm(node, term, target):
         deadline = time.monotonic()+25
         with connect(node) as client:
             while True:
                 info = client.info()
                 check_info(info)
-                if info["term"] >= term and info["published_lsn"] >= len(expected):
+                if info["term"] >= term and info["published_lsn"] >= target:
                     break
                 assert time.monotonic() < deadline, info
                 time.sleep(0.015)
@@ -217,8 +217,10 @@ def rotate(binary, root, count, rounds, writes):
                     expected[key] = value
                 if epoch % 2 == 0:
                     assert client.cmd("SAVE") == "OK"
+                target = client.info()["published_lsn"]
+                assert target >= len(expected)
             for node in nodes:
-                confirm(node, terms[-1])
+                confirm(node, terms[-1], target)
             # Keep exactly a majority alive. The next commit must include
             # every survivor, including at least one previous voter.
             down = [leader.node_id-1]
@@ -228,15 +230,17 @@ def rotate(binary, root, count, rounds, writes):
                 nodes[i].kill()
             leader, state = wait_leader(nodes, timeout=12)
             assert state["term"] > terms[-1], state
-            confirm(leader, state["term"])
+            confirm(leader, state["term"], target+1)
             with connect(leader) as client:
                 key = f"after{epoch}"
                 assert client.cmd("SET", key, "ok") == "OK"
                 expected[key] = "ok"
+                target = client.info()["published_lsn"]
+                assert target >= len(expected)
             for i in down:
                 start(i)
             for node in nodes:
-                confirm(node, state["term"])
+                confirm(node, state["term"], target)
         print(count, "nodes,", rounds, "failovers,", len(expected), "keys on every node, terms", terms+[state["term"]])
     finally:
         for node in nodes:

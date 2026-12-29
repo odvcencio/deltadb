@@ -10,6 +10,12 @@ func RaftDue(now: u64, deadline: u64, eligible: bool) -> bool {
     return eligible && now >= deadline
 }
 
+// In the first term there is no previous leader. In every later term,
+// a peer may still carry entries this leader has never seen.
+func RaftNeedsBarrier(term: u64, committed: u64, last: u64) -> bool {
+    return term > 1 || last > committed
+}
+
 // A follower can compact an entire acknowledged batch before its reply
 // arrives. A rejection may redirect a probe to a retained committed
 // position, but only after the sender checks the term at that position.
@@ -92,4 +98,11 @@ verify "compose_advance"(a: u64, b: u64, c: u64, i: bool, j: bool, k: bool) {
 verify "compose_located"(a: u64, b: u64, c: u64, i: bool, j: bool, k: bool) {
     verify.invariant(!RaftCloser(a,true,i,b,true,j) || !RaftCloser(b,true,j,c,true,k) ||
         RaftCloser(a,true,i,c,true,k), "strict progress composes during located")
+}
+
+verify "settle_hidden_suffix"(prior: u64, elected: u64, committed: u64, last: u64, hidden: u64) {
+    let barrier = RaftNeedsBarrier(elected,committed,last)
+    verify.invariant(prior == 0 || prior >= elected || hidden <= last || barrier, "a prior leader may have left a longer unpublished suffix")
+    verify.invariant(last <= committed || barrier, "the winner fences its own pending records")
+    verify.invariant(!RaftNeedsBarrier(1,last,last), "the initial committed prefix stays unchanged")
 }

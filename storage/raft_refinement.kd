@@ -1,0 +1,138 @@
+// The replicated server projects its state at lock release. The predicates
+// below are also used when replaying a WAL and before confirming a write.
+pkg storage
+
+// The last applied entry is maintained separately by the replay loop.
+// All visible watermarks must identify that same durable prefix.
+func RaftLogCut(base: u64, saved: u64, durable: u64, tail: u64, done: u64, commit: u64, replicated: u64, visible: u64) -> bool {
+    return base <= saved && saved <= durable && durable == tail && done == saved &&
+        commit == done && replicated == commit && visible == replicated
+}
+
+func RaftConfigCut(applied: u64, active: u64, saved: u64, last: u64, same: bool) -> bool {
+    return applied <= saved && applied <= active && active <= last &&
+        ((active == applied && same) || active > saved)
+}
+
+// The leader can have proposed a final voter set excluding itself.
+// Until that entry commits, its existing term still authorizes replication.
+func RaftRoleCut(self: u64, leader: u64, follower: bool, term: u64, vote: u64, lastTerm: u64) -> bool {
+    return self != 0 && lastTerm <= term && ((follower && leader != self) ||
+        (!follower && leader == self && term != 0 && vote == self))
+}
+
+func RaftDiskCut(term: u64, vote: u64, storedTerm: u64, storedVote: u64, loaded: bool, blocked: bool) -> bool {
+    return loaded && !blocked && term == storedTerm && vote == storedVote
+}
+
+// A pending suffix and its electorate may roll back. Certified history
+// and the identity of an applied configuration may not.
+func RaftPrefixStep(base: u64, commit: u64, config: u64, newBase: u64, newCommit: u64, newConfig: u64, identical: bool) -> bool {
+    return base <= newBase && commit <= newCommit &&
+        (config < newConfig || (config == newConfig && identical))
+}
+
+// Only the certified prefix of a matching request can be published.
+// The leader passes its own quorum-certified target as both bounds.
+func RaftLearn(known: u64, matched: u64, chosen: u64) -> bool {
+    return (chosen == known && known <= matched) || (chosen == matched && matched <= known)
+}
+
+// The caller reads a nonzero sequence and passes sequence-1 as predecessor.
+func RaftApplyStep(done: u64, predecessor: u64, sequence: u64, saved: u64) -> bool {
+    return done == predecessor && predecessor < sequence && sequence <= saved
+}
+
+func RaftReplyCut(sent: u64, term: u64, target: u64, saved: u64, visible: u64, leader: bool, halted: bool) -> bool {
+    return !halted && leader && term == sent && saved == target && visible == saved
+}
+
+verify "published_prefix"(base: u64, saved: u64, durable: u64, tail: u64, done: u64, commit: u64, copy: u64, visible: u64) {
+    let cut = RaftLogCut(base,saved,durable,tail,done,commit,copy,visible)
+    verify.invariant(!cut || (base <= visible && visible <= tail && visible <= durable), "reads stay within the retained durable prefix")
+    verify.invariant(!cut || (visible == saved && visible == done && commit == visible && copy == saved), "published, replayed and saved watermarks coincide")
+    verify.invariant(!cut || durable == tail, "a pending disk write cannot escape the lock")
+    verify.invariant(base > saved || saved > tail || RaftLogCut(base,saved,tail,tail,saved,saved,saved,saved), "a complete replay can serve immediately")
+}
+
+verify "membership_refines_prefix"(a: u64, e: u64, c: u64, end: u64, same: bool, next: u64) {
+    let cut = RaftConfigCut(a,e,c,end,same)
+    verify.invariant(!cut || (a <= c && a <= e && e <= end), "neither electorate points beyond its backing log")
+    verify.invariant(!cut || e > c || (a == e && same), "a committed configuration is authoritative")
+    verify.invariant(!cut || end != c || (e == a && same), "a fully applied log has no shadow electorate")
+    verify.invariant(!cut || next < c || !RaftConfigCut(a,e,next,end,same) || e > next || e == a, "commit cannot pass an unapplied voter change")
+}
+
+verify "role_on_disk"(self: u64, leader: u64, term: u64, vote: u64, last: u64, stored: u64, ballot: u64, follower: bool) {
+    let role = RaftRoleCut(self,leader,follower,term,vote,last)
+    let matches = RaftDiskCut(term,vote,stored,ballot,true,false)
+    verify.invariant(!role || !matches || last <= stored, "no future-term entry can be exposed")
+    verify.invariant(!role || !matches || follower || (leader == self && ballot == self && stored != 0), "the leader holds its own durable vote")
+    verify.invariant(!role || !follower || self != leader, "a follower cannot advertise itself as leader")
+    verify.invariant(!matches || (stored == term && ballot == vote), "a grant cannot outlive its durable metadata")
+    verify.invariant(!RaftDiskCut(term,vote,stored,ballot,false,false) && !RaftDiskCut(term,vote,stored,ballot,true,true), "unloaded and failed storage cannot serve")
+}
+
+verify "release_chain"(b: u64, c: u64, a: u64, nextB: u64, nextC: u64, nextA: u64, same: bool, i: u64) {
+    let step = RaftPrefixStep(b,c,a,nextB,nextC,nextA,same)
+    verify.invariant(!step || i > c || i <= nextC, "a preemption cannot uncommit a prior client result")
+    verify.invariant(!step || i > b || i <= nextB, "a prior checkpoint cannot disappear")
+    verify.invariant(!step || nextA > a || (nextA == a && same), "a configuration version has one identity")
+    verify.invariant(RaftPrefixStep(b,c,a,b,c,a,true), "a read-only request is a legal stutter")
+}
+
+verify "certified_frontier"(known: u64, matched: u64, chosen: u64, candidate: u64, other: u64) {
+    let learn = RaftLearn(known,matched,chosen)
+    verify.invariant(!learn || (chosen <= known && chosen <= matched), "both the commit notice and the match cover publication")
+    verify.invariant(!learn || candidate > known || candidate > matched || candidate <= chosen, "every jointly covered index is included")
+    verify.invariant(!learn || !RaftLearn(known,matched,other) || chosen == other, "each request has one frontier")
+    verify.invariant(known > matched || RaftLearn(known,matched,known), "a full match publishes the whole commit")
+    verify.invariant(matched > known || RaftLearn(known,matched,matched), "a partial match publishes its prefix")
+}
+
+verify "contiguous_replay"(done: u64, prev: u64, seq: u64, saved: u64, next: u64, limit: u64) {
+    let apply = RaftApplyStep(done,prev,seq,saved)
+    verify.invariant(!apply || (prev == done && done < seq && seq <= saved), "application joins the replay cursor and stays certified")
+    verify.invariant(!apply || !RaftApplyStep(seq,prev,seq,saved), "the same entry cannot apply twice")
+    verify.invariant(!apply || !RaftApplyStep(seq,seq,next,limit) || next > done, "two applications strictly advance the cursor")
+    verify.invariant(done >= seq || seq > saved || RaftApplyStep(done,done,seq,saved), "a certified successor is enabled")
+    verify.invariant(!RaftApplyStep(saved,prev,seq,saved), "a caught-up replica stops applying")
+}
+
+verify "client_confirmation"(sent: u64, term: u64, target: u64, saved: u64, visible: u64, leader: bool, halted: bool, later: u64) {
+    let ok = RaftReplyCut(sent,term,target,saved,visible,leader,halted)
+    verify.invariant(!ok || (term == sent && leader && !halted), "a stale round cannot return success")
+    verify.invariant(!ok || (visible == target && saved == target), "success identifies the exact proposal")
+    verify.invariant(!ok || !RaftPrefixStep(0,saved,0,0,later,0,true) || target <= later, "a later lock holder preserves the confirmed result")
+    verify.invariant(RaftReplyCut(term,term,target,target,target,true,false), "a fully published current proposal can complete")
+}
+
+// Certificates are produced only by quorum checks in the elected term.
+// A follower instead learns an index from this inbound append, batch
+// or snapshot. The two paths cannot substitute for one another.
+func RaftCertified(term: u64, elected: u64, round: u64, through: u64, saved: u64) -> bool {
+    return term != 0 && elected == term && round == term && through == saved
+}
+
+func RaftRelease(before: u64, saved: u64, inbound: bool, accepted: bool, known: u64, matched: u64, certified: bool) -> bool {
+    return saved == before || (before < saved &&
+        ((inbound && accepted && RaftLearn(known,matched,saved)) || (!inbound && certified)))
+}
+
+verify "only_certified_publication"(before: u64, saved: u64, known: u64, matched: u64, inbound: bool, accepted: bool, certified: bool) {
+    let release = RaftRelease(before,saved,inbound,accepted,known,matched,certified)
+    verify.invariant(!release || before <= saved, "no path rolls back a publication")
+    verify.invariant(!release || before == saved || inbound || certified, "a local commit needs a quorum certificate")
+    verify.invariant(!release || !inbound || before == saved || (accepted && saved <= known && saved <= matched), "an inbound commit needs both matching data and a commit notice")
+    verify.invariant(!release || !inbound || before == saved || known == saved || matched == saved, "a successful follower step makes all available progress")
+    verify.invariant(RaftRelease(saved,saved,inbound,accepted,known,matched,certified), "an idle handoff requires no proof of advance")
+}
+
+verify "preserve_certificate_across_io"(before: u64, saved: u64, elected: u64, round: u64, term: u64, through: u64, target: u64, sent: u64) {
+    let proof = RaftCertified(term,elected,round,through,saved)
+    let local = RaftRelease(before,saved,false,false,0,0,proof)
+    let reply = RaftReplyCut(sent,term,target,saved,saved,true,false)
+    verify.invariant(!local || saved == before || (term != 0 && term == elected && term == round && saved == through), "neither a stale election nor an old certificate crosses the network wait")
+    verify.invariant(!local || !reply || before >= target || (through == target && sent == round && sent == elected), "the exact election and quorum back the client acknowledgement")
+    verify.invariant(term == 0 || saved <= before || RaftRelease(before,saved,false,false,0,0,RaftCertified(term,term,term,saved,saved)), "a new current-term certificate can advance the leader")
+}

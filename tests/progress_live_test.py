@@ -35,6 +35,33 @@ def stale_candidate(c):
         assert db.cmd("MGET", "before", "after") == ["durable", "elected"]
 
 
+def hidden_change(c):
+    for i in sorted(VOTERS):
+        c.start(i)
+    first, _ = c.stable(VOTERS)
+    with c.client(first) as db:
+        assert db.cmd("SET", "before", "committed") == "OK"
+    _, state = c.stable(VOTERS, 1)
+    others = VOTERS-{first}
+    c.stop(others)
+    # Only the isolated leader knows about this proposed electorate.
+    c.blocked(first, state, others)
+    c.stop({first})
+    for i in sorted(others):
+        c.start(i)
+    winner, elected = c.stable(VOTERS)
+    assert winner in others and elected["term"] > state["term"]
+    c.start(first)
+    # No client writes can drive reconciliation. A heartbeat must never
+    # trim the suffix, but a new leader's current-term entry replaces it.
+    _, settled = c.stable(VOTERS, state["published_lsn"]+1)
+    assert settled["raft_config_lsn"] == state["raft_config_lsn"]
+    for i in VOTERS:
+        with c.client(i) as db:
+            assert db.cmd("GET", "before") == "committed"
+            assert db.info()["durable_lsn"] == settled["published_lsn"]
+
+
 def read_exact(sock, n):
     result = bytearray()
     while len(result) < n:
@@ -134,7 +161,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     args = parser.parse_args()
-    for test in (stale_candidate, compacted_retry, silent_peers):
+    for test in (stale_candidate, hidden_change, compacted_retry, silent_peers):
         with tempfile.TemporaryDirectory() as root:
             cluster = Cluster(args.binary, root)
             try:

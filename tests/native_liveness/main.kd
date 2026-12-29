@@ -160,6 +160,7 @@ func elections() uses /io/stdout:wo {
                 let available = k as u64
                 let possible = majority(old,available) && (j == 0 || majority(next,available))
                 assert(reachable(old,next,available) == possible)
+                assert(handoff(old,next,available,true,false) == possible)
                 if !possible { blocked += 1; continue }
                 live += 1
                 assert(storage.RaftCanCommit(5,5,1,2,2))
@@ -173,6 +174,10 @@ func elections() uses /io/stdout:wo {
             }
         }
     }
+    assert(!handoff(7,24,31,true,true))
+    assert(!handoff(7,6,31,true,true))
+    assert(!handoff(7,6,31,false,false))
+    assert(handoff(7,15,31,true,true))
     assert(live == 7266 && changes == 6880 && blocked == 23486)
     // Losing the necessary temporal assumptions really does block
     // progress. Alternating minorities do not make a single quorum.
