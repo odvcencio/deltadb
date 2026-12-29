@@ -1,0 +1,16 @@
+pkg main
+
+test "torn sector selection across write sizes" {
+    for n in 1..129 {
+        var odd: usize
+        for i in 0..n {
+            assert(!survives(0,i,n))
+            assert(survives(1,i,n) == (n > 1 && i == 0))
+            assert(survives(2,i,n) == (n > 1 && i+1 == n))
+            if survives(3,i,n) { odd += 1 }
+            assert(!survives(4,i,n))
+        }
+        assert(odd == n/2)
+        assert(!survives(2,n,n))
+    }
+}

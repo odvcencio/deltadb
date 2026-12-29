@@ -1,0 +1,45 @@
+pkg main
+
+import deltadb.storage
+
+test "typed grouping, explicit null placement and offset after sorting" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE t (id INT PRIMARY KEY,k INT,v TEXT,x REAL,f BOOL)")?
+    applyRecord(13,b"INSERT INTO t VALUES (1,NULL,'',10.1,false)")?
+    applyRecord(13,b"INSERT INTO t VALUES (2,NULL,'',2.50,0)")?
+    applyRecord(13,b"INSERT INTO t VALUES (3,5,NULL,2.5,true)")?
+    applyRecord(13,b"INSERT INTO t VALUES (4,5,'x',NULL,1)")?
+    let n = storage.TblScan(0,queryRows)
+    cursor = 0
+    assert(orderRows(b"ORDER BY x ASC NULLS FIRST, id DESC LIMIT 2 OFFSET 1",0,-1,n)? == 2)
+    assert(positions[0] == 2 && positions[1] == 1)
+    cursor = 0
+    assert(orderRows(b"ORDER BY k DESC NULLS LAST, id LIMIT 1",0,-1,n)? == 1)
+    assert(positions[0] == 2)
+    cursor = 0
+    assert(orderRows(b"OFFSET 18446744073709551615",0,-1,n)? == 0)
+    cursor = 0
+    let invalid = orderRows(b"ORDER BY id NULLS",0,-1,n)
+    assert(invalid.err != 0)
+    let pair: [2]i32 = [1,2]
+    assert(distinctRows(0,pair,n)? == 3)
+    let real: [1]i32 = [3]
+    assert(distinctRows(0,real,storage.TblScan(0,queryRows))? == 3)
+    let flag: [1]i32 = [4]
+    assert(distinctRows(0,flag,storage.TblScan(0,queryRows))? == 2)
+}
+
+test "count emits int8 and excludes nulls only with a column argument" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE t (id INT PRIMARY KEY, body TEXT)")?
+    applyRecord(13,b"INSERT INTO t VALUES (1,'')")?
+    applyRecord(13,b"INSERT INTO t VALUES (2,NULL)")?
+    var out: [512]u8
+    let n = storage.TblScan(0,queryRows)
+    let size = countReply(out,false,1,n,true)?
+    let base = readBE(out,1)+1
+    assert(out[base] == 68 && out[base+11] == 49)
+    assert(countReply(out,true,1,n,true)? == size && out[base+11] == 50)
+    assert(countReply(out,true,1,0,true)? == size && out[base+11] == 48)
+    assert(countReply(out,true,1,n,false)? < size && out[base] == 67)
+}

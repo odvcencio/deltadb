@@ -21,7 +21,7 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--password`, `--raft-secret`, `--self-check`) |
+| `cmd/deltadbd/` | `main.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
@@ -39,6 +39,13 @@ negative codes.
 ## Bounded replica catch-up
 
 ### Live servers
+
+Use `--client-timeout-ms 5000` to give each incoming frame and each
+outgoing response buffer five seconds. The default is 60000 ms. The
+range is 1 to 3600000 ms. PostgreSQL negotiation and login share one
+read deadline. Fragments of a PostgreSQL message or RESP command do
+not restart the timer. Idle clients disconnect and open transactions
+roll back. This setting does not limit query execution or Raft RPCs.
 
 Start a leader candidate with `--raft-batch 16` to send at most 16
 consecutive WAL entries to each peer per round. The default is 16.
@@ -238,9 +245,10 @@ The original 0.18.0 binary predates this option.
 
 ```sh
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
+kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 47 functions against
+The [protocol file](tests/server.protocol) checks 53 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -257,6 +265,31 @@ a cycle when it releases its last permit. The model assumes distinct
 single-permit channels, finite internal work and eventual completion
 of I/O. It treats nested calls as separate checks. It gives no time
 bound or admission guarantee for an idle task.
+
+`liveness strong ranked` also checks for cycles in the active control
+flow of each of the five roles. Under the same assumptions, with one
+permit requested at a time in increasing order, the rank argument
+applies to any finite number of those roles. Input before the first
+permit stays outside this rank. Separate checks cover the deadline
+arguments on the wire and the [expiry rule](cmd/deltadbd/deadlines.kd).
+
+The [I/O protocol](tests/io.protocol) checks 16 functions, six shared
+with the scheduler and replication checks. It follows PostgreSQL
+startup, the login exchange, message headers and bodies, RESP read
+batches, worker rollback and socket close. It also follows a peer
+exchange from connect through reply. A partial transfer checks its
+remaining time before retrying. Zero transferred bytes fail the
+operation. The model assumes the operating system honors timed I/O.
+
+A standalone read group admits up to 16 readers. In the
+[reader model](tests/deltadb_verify.kd), the remaining number of
+membership changes is bounded by 32 plus the active count minus twice
+the total admissions. Both joining and leaving decrease that value.
+After the first admission at most 31 changes remain. An executable
+test checks the packed counter operations in all 152 group states.
+Progress still requires admitted readers to run and release their
+slots. The bound applies to one group and gives no time limit for
+a client waiting for its first admission.
 
 The [value predicates](storage/values.kd) check SQL equality, null
 tests, outer joins, constraints, record kinds and frame lengths.
@@ -363,7 +396,21 @@ client missed a reply, all replicas must agree on the recovered outcome.
 The test uses a private 64 MiB image with no host filesystem mounted in
 the guest.
 
+Set `DELTADB_TEST_TEAR=first`, `last` or `odd` before running the
+same command to persist part of the last volatile write on each device
+cut. The Kuda disk counts 512-byte sectors from zero within the write.
+A one-sector write always disappears. The log reports how many bytes
+were lost and persisted. The environment variable leaves cuts after
+client acknowledgement unchanged. These tests simulate selected write
+failures. Physical power-loss durability remains unverified.
+
 ## Recovery after a crash
+
+Only the initial standalone scan may salvage a damaged region. If the
+file length changes after the scan, the replay reader blocks the log.
+On a clean scan it also rejects a displaced frame or a gap in the
+sequence. Replay never trims the file. A successful end of replay must
+reach the durable sequence number.
 
 A follower that already has the snapshot's index and term commits that
 prefix from its own log and keeps the suffix. For a conflicting log,
@@ -415,6 +462,51 @@ See [`RESULTS.md`](RESULTS.md) for measurements from the published release. For 
 
 *(The prior Go-hosted `v0.1.0` release remains tagged at `v0.1.0`.)*
 
+## Filter rows with SQL predicates
+
+```sql
+SELECT id FROM jobs
+ WHERE (score BETWEEN 10 AND 20 OR score IS NULL)
+   AND id NOT IN (2, 3)
+ ORDER BY id;
+UPDATE jobs SET score = 0 WHERE score IS DISTINCT FROM 0 AND id <= 5;
+DELETE FROM jobs WHERE NOT (score > 0 OR score IS NULL);
+```
+
+Single-table SELECT, UPDATE and DELETE share a WHERE parser. It accepts
+parentheses, NOT, AND, OR, comparisons, IN, BETWEEN, IS NULL and
+IS DISTINCT FROM, including their negated forms. Column comparisons
+require matching types. Use single quotes for text. Unquoted names
+matching a column refer to its value. Integers compare as signed 64-bit
+values, real numbers as 32-bit floats, booleans by value and text by byte.
+
+Only TRUE selects a row. A comparison involving NULL yields UNKNOWN.
+In particular, `x NOT IN (1, NULL)` selects no rows. A required equality
+on indexed text or integers can narrow a conjunction. OR and NOT cannot
+turn one branch into a required match. The server validates the filter
+before editing rows, even for an empty table. Each program fits 256
+instructions including comparisons and boolean operations. IN and
+BETWEEN expand into comparisons. The [Kuda checks](storage/predicates.kd)
+cover three-valued logic and distinctness. The server protocol follows
+the actual truth stack and the final write of a matching row.
+
+Use up to 32 sort keys, each with ASC or DESC and optional NULLS FIRST
+or NULLS LAST. By default, nulls come last for ASC and first for DESC.
+OFFSET applies after sorting. With a small LIMIT the server retains
+only the prefix needed for the requested page.
+
+```sql
+SELECT DISTINCT score FROM jobs ORDER BY score NULLS FIRST LIMIT 10 OFFSET 5;
+SELECT COUNT(*) FROM jobs WHERE score IS NULL;
+SELECT COUNT(DISTINCT score) FROM jobs;
+```
+
+Single-table DISTINCT groups nulls together. COUNT(*) counts rows,
+COUNT(column) counts present values and COUNT(DISTINCT column) counts
+different present values. These forms return one 64-bit count, including
+zero for an empty input. The current aggregate form takes one expression
+and has no GROUP BY.
+
 ## SQL null values and upgrades
 
 ```sql
@@ -434,9 +526,10 @@ literal text `'null'`. An omitted nullable column becomes null. An
 omitted or null required column raises SQLSTATE `23502`. The server
 supports a single primary column. It does not evaluate SQL defaults.
 
-Upgrade all replicas together before accepting writes. New table writes
-use WAL kind 13, including within transactions. Kind 7 replays with its
-historical behavior. The SQL dump importer also writes kind 13. If an
+Upgrade all replicas together before accepting writes. UPDATE and DELETE
+use WAL kind 14, including within transactions. Older kinds 7 and 13
+keep their original filter and null semantics during replay. CREATE,
+INSERT and the SQL dump importer still write kind 13. If an
 import stops before the final checkpoint, reopening the directory
 replays the completed statements with their original nulls and
 constraints. The whole dump is not a single transaction.

@@ -1,6 +1,23 @@
 locks gate lock
 schedule main.pgSession main.respSession main.raftSession main.ticker main.worker main.pgSession main.respSession
-liveness strong
+liveness strong ranked
+
+# Budget a whole response or incoming frame. Each partial transfer
+# must recheck the same deadline before issuing the next timed syscall.
+check main.send
+args main.clientRemaining deadline
+args linuxrt.WriteTimeout fd,data[p..data.len],ms
+0 let.deadline=clientDeadline() 1
+1 ok.main.clientRemaining 2
+2 ok.linuxrt.WriteTimeout 1
+1 return 1
+
+check main.receive
+args main.clientRemaining deadline
+args linuxrt.ReadTimeout fd,dst[p..dst.len],ms
+0 ok.main.clientRemaining 1
+1 ok.linuxrt.ReadTimeout 0
+0 return 0
 
 # Durable file and rename sequence.
 check storage.syncFile
@@ -156,6 +173,14 @@ check main.markCommitted
 # Standalone clients use just the database lock. Replicated clients
 # must settle their own proposal before releasing either permit.
 check main.pgSession
+0 let.opening=clientDeadline() 0
+0 call.main.receive(fd,buf[0..4],opening) 0
+0 call.main.receive(fd,buf[4..n],opening) 0
+0 call.main.receive(fd,buf[0..5],opening) 0
+0 call.main.receive(fd,buf[5..length+1],opening) 0
+0 let.deadline=clientDeadline() 0
+0 call.main.receive(fd,buf[0..5],deadline) 0
+0 call.main.receive(fd,buf[5..n+1],deadline) 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -185,6 +210,10 @@ args main.settleProposal lock,before
 0 return 0
 
 check main.respSession
+args main.clientRemaining deadline
+args linuxrt.ReadTimeout fd,buf[size..buf.len],ms
+0 ok.main.clientRemaining 0
+0 ok.linuxrt.ReadTimeout 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -334,6 +363,27 @@ args storage.WalKindFits kind,initialVoters!=0,payload.len-9
 0 return 0
 
 # Recovery of snapshots, saved commit and live replay.
+# Replay must use the original durable boundary and a checked predecessor.
+check storage.WalReadNext
+args storage.findFrame from,replayLSN
+args storage.WalReplayFrame disk.wal_corrupt_skipped!=0,from,start,replayLSN,prior,seq,disk.durable
+0 ok.system.fs_fsize 1
+1 yes.observed!=disk.bytes 6
+1 not.observed!=disk.bytes 2
+2 set.replayLSN=disk.base 2
+2 yes.from==disk.bytes 9
+2 not.from==disk.bytes 10
+9 yes.replayLSN==disk.durable 11
+9 not.replayLSN==disk.durable 6
+10 ok.storage.findFrame 3
+3 let.seq=wire.WireGetU64LE(disk.frame,16) 4
+4 let.prior=wire.WireGetU64LE(disk.frame,24) 5
+5 guard.storage.WalReplayFrame 7
+7 set.l[0]=seq 12
+12 set.replayLSN=seq 8
+8 return 8
+11 return 11
+
 check storage.WalOpenMode
 0 unchecked.system.fs_open_ro 8
 8 yes.legacy.err!=2 9
@@ -453,6 +503,59 @@ args main.field out,p,sqlCell[0..size]
 2 return 2
 5 return 5
 
+# Resolve and validate the full filter before choosing a candidate set.
+check main.whereRows
+args main.compileWhere s,tid
+args main.candidate tid
+args storage.TblSelectEq tid,ins.col,operands[ins.start..ins.end],queryRows
+args storage.TblSelectNull tid,program[0].col,program[0].op==OP_PRESENT,queryRows
+args storage.TblScan tid,queryRows
+args main.matches rowasi32
+0 ok.main.compileWhere 1
+1 ok.main.candidate 2
+2 call.storage.TblSelectNull 3
+2 call.storage.TblSelectEq 4
+2 call.storage.TblScan 4
+4 ok.main.matches 7
+7 let.hit=matches(rowasi32)? 8
+8 yes.hit 5
+8 not.hit 4
+5 set.queryRows[kept]=row 6
+6 set.kept=kept+1 4
+3 return 3
+4 return 4
+
+check main.matches
+args main.evaluate row,i
+0 yes.op==OP_NOT 9
+0 not.op==OP_NOT 10
+10 yes.op==OP_AND 11
+10 not.op==OP_AND 12
+10 ok.main.evaluate 4
+4 set.stack[depth]=evaluate(row,i)? 0
+11 call.storage.SqlBoth(a.yes,b.yes) 1
+1 set.stack[depth-1].yes=storage.SqlBoth(a.yes,b.yes) 5
+5 call.storage.SqlEither(a.no,b.no) 6
+6 set.stack[depth-1].no=storage.SqlEither(a.no,b.no) 0
+12 call.storage.SqlEither(a.yes,b.yes) 2
+2 set.stack[depth-1].yes=storage.SqlEither(a.yes,b.yes) 7
+7 call.storage.SqlBoth(a.no,b.no) 8
+8 set.stack[depth-1].no=storage.SqlBoth(a.no,b.no) 0
+9 set.stack[depth-1].yes=a.no 3
+3 set.stack[depth-1].no=a.yes 0
+0 return 0
+
+check main.evaluate
+args storage.SqlDistinct a,b,cmp!=0
+args storage.SqlNullHit a,op==OP_PRESENT
+args main.compareValues row,i
+0 yes.op==OP_DISTINCT 1
+0 not.op==OP_DISTINCT 0
+1 call.storage.SqlDistinct 0
+0 call.storage.SqlNullHit 0
+0 ok.main.compareValues 0
+0 return 0
+
 check main.filterRows
 args storage.TblSelectNull tid,cid,negated,queryRows
 args storage.TblSelectEq tid,cid,val,queryRows
@@ -516,12 +619,14 @@ args storage.SqlNullHit TblIsNull(rasi32,cid),negated
 0 return 0
 
 check main.applyRecord
-args main.mutateTable s,kind==SQL_LEGACY
+args main.mutateTable s,kind==SQL_LEGACY,kind==SQL_PREDICATES
 0 ok.main.mutateTable 1
 0 return 0
 1 return 1
 
 check main.editRows
+args main.whereRows s,tid
+0 ok.main.whereRows 1
 args main.filterRows s,tid,filter,legacy
 args storage.SqlCellAllowed storage.TblRequired(tid,cols[k]),true,missing[k]
 args storage.TblSetNull rowasi32,cols[k]
@@ -535,8 +640,8 @@ args storage.TblSetCell rowasi32,cols[k],editBuf[start..start+editLen[k]]
 
 check main.selectTable
 args main.cellField out,p,queryRows[r]asi32,cols[j]
-args main.filterRows s,tid,filter,false
-0 ok.main.filterRows 0
+args main.whereRows s,tid
+0 ok.main.whereRows 0
 0 ok.main.cellField 0
 0 return 0
 

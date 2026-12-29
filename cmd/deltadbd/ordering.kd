@@ -1,0 +1,168 @@
+// Keep whole rows and join pairs together by sorting positions. Numeric
+// values and booleans use the same typed ordering as WHERE.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.sort
+)
+
+struct SortKey {
+    col: i32,
+    oid: u32,
+    right: bool,
+    descending: bool,
+    nullsFirst: bool,
+}
+
+struct RowOrder {
+    keys: [32]SortKey,
+    count: usize,
+    joined: bool,
+}
+
+func presentOrder(a: i32, b: i32, col: i32, oid: u32) -> i32 {
+    if oid == 20 { return storage.TblCompareInt(a,b,col) }
+    if oid == 25 { return storage.TblCompareText(a,b,col) }
+    let x = storage.TblCellView(a,col)
+    let y = storage.TblCellView(b,col)
+    if x.len == 0 || y.len == 0 { return storage.TblCompareText(a,b,col) }
+    if oid == 16 { return (booleanValue(x)-booleanValue(y)) as i32 }
+    let left = decimal(x) ?? 0.0f32
+    let right = decimal(y) ?? 0.0f32
+    if left < right { return -1 }
+    if left > right { return 1 }
+    return 0
+}
+
+func compareKey(key: SortKey, a: i32, b: i32) -> i32 {
+    if a == b { return 0 }
+    let x = a < 0 || storage.TblIsNull(a,key.col)
+    let y = b < 0 || storage.TblIsNull(b,key.col)
+    if x && y { return 0 }
+    if x || y {
+        if x == key.nullsFirst { return -1 }
+        return 1
+    }
+    let cmp = presentOrder(a,b,key.col,key.oid)
+    if key.descending { return -cmp }
+    return cmp
+}
+
+func compareProjection(order: &RowOrder, a: u32, b: u32) -> i32 {
+    for i in 0..order.count {
+        let key = order.keys[i]
+        var x = queryRows[a] as i32
+        var y = queryRows[b] as i32
+        if order.joined {
+            x = joinLeft[a] as i32
+            y = joinLeft[b] as i32
+            if key.right { x = joinRight[a]; y = joinRight[b] }
+        }
+        let cmp = compareKey(key,x,y)
+        if cmp != 0 { return cmp }
+    }
+    return 0
+}
+
+func (order: &RowOrder) less(a: u32, b: u32) -> bool {
+    let cmp = compareProjection(order,a,b)
+    if cmp != 0 { return cmp < 0 }
+    if !order.joined { return queryRows[a] < queryRows[b] }
+    if joinLeft[a] != joinLeft[b] { return joinLeft[a] < joinLeft[b] }
+    return joinRight[a] < joinRight[b]
+}
+
+// The first occurrence of each projected value represents the group.
+// No join is active while DISTINCT uses joinLeft as scratch storage.
+func distinctRows(tid: i32, cols: []i32, n: usize) -> usize ! DbErr {
+    if n < 2 { return n }
+    var order: RowOrder
+    order.count = cols.len
+    for i in 0..cols.len {
+        order.keys[i].col = cols[i]
+        order.keys[i].oid = storage.TblColPgOid(tid,cols[i])
+    }
+    for j in 0..n { positions[j] = j as u32 }
+    if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail DbErr.Full }
+    var kept: usize
+    for j in 0..n {
+        if j == 0 || compareProjection(&order,positions[j-1],positions[j]) != 0 {
+            joinLeft[kept] = queryRows[positions[j]]
+            kept += 1
+        }
+    }
+    for j in 0..kept { queryRows[j] = joinLeft[j] }
+    return kept
+}
+
+func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | DbErr) {
+    var order: RowOrder
+    order.joined = right >= 0
+    if take(s,b"order") {
+        if !take(s,b"by") { fail StmtErr.Syntax }
+        while true {
+            if order.count == order.keys.len { fail StmtErr.TooLong }
+            var key: SortKey
+            let token = nextToken(s)
+            let name = stripQual(token)
+            var tid = left
+            if token.len != name.len {
+                tid = storage.TblFind(token[0..token.len-name.len-1])
+                if tid < 0 || (tid != left && tid != right) { fail StmtErr.NoTable }
+            } else if storage.TblFindCol(left,name) < 0 { tid = right }
+            key.col = storage.TblFindCol(tid,name)
+            if key.col < 0 { fail StmtErr.NoColumn }
+            key.right = tid == right
+            key.oid = storage.TblColPgOid(tid,key.col)
+            key.descending = take(s,b"desc")
+            if !key.descending { take(s,b"asc") }
+            key.nullsFirst = key.descending
+            if take(s,b"nulls") {
+                key.nullsFirst = take(s,b"first")
+                if !key.nullsFirst && !take(s,b"last") { fail StmtErr.Syntax }
+            }
+            order.keys[order.count] = key
+            order.count += 1
+            if !take(s,b",") { break }
+        }
+    }
+    var limit = n
+    if take(s,b"limit") && !take(s,b"all") {
+        let bound = number(nextToken(s))?
+        if bound < n as u64 { limit = bound as usize }
+    }
+    var skip: usize
+    if take(s,b"offset") {
+        let offset = number(nextToken(s))?
+        skip = min(offset,n as u64) as usize
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if describing || skip == n || limit == 0 { return 0 }
+    let count = min(limit,n-skip)
+    let prefix = skip+count
+    for i in 0..n { positions[i] = i as u32 }
+    if order.count > 0 {
+        if prefix <= n/4 {
+            if !sort.PartialSortBy(&order,positions[0..n],prefix) { fail DbErr.Full }
+        } else if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail DbErr.Full }
+    }
+    if skip > 0 {
+        for i in 0..count { positions[i] = positions[i+skip] }
+    }
+    return count
+}
+
+func countReply(mut out: []mut u8, star: bool, col: i32, n: usize, visible: bool) -> usize ! DbErr {
+    if out.len < 128 { fail DbErr.ReplyTooLarge }
+    let start = wire.PgwEncodeRowDesc1Col(b"count",20,out)
+    if !visible { return selected(out,start,0) }
+    var hits: u64
+    for j in 0..n {
+        if star || !storage.TblIsNull(queryRows[j] as i32,col) { hits += 1 }
+    }
+    let end = numeric(out,beginRow(out,start,68,1),hits)
+    be(out,start+1,end-start-1)
+    return selected(out,end,1)
+}

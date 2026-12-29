@@ -1,8 +1,10 @@
 // Disposable 64 MiB write-back disk for the QEMU power-loss test.
 // Run in a private test directory containing a freshly formatted
-// power.img. Only flush and force-unit-access requests reach the file.
-// After power.cut appears, skip one volatile write per byte in that
-// file. Drop the next one after sending the device acknowledgement.
+// power.img. Flush and FUA writes are durable. After power.cut appears,
+// skip one volatile write per byte in that file and stop after the next
+// acknowledgement. DELTADB_TEST_TEAR selects the sectors of the
+// last write to retain (first, last or odd). The default drops them all.
+// Other unflushed writes still disappear.
 pkg main
 
 const Size: usize = 67108864
@@ -61,9 +63,51 @@ func flush(image: i32) ! uses /fs:rw {
     flushes += 1
 }
 
+// Sector numbers are relative to the selected write. A one-sector
+// write has no interior boundary, so all patterns drop it.
+func selected(pattern: u64, sector: usize, count: usize, last: bool, odd: bool) -> bool {
+    return count > 1 && sector < count && ((pattern == 1 && sector == 0) || (pattern == 2 && last && sector > 0) || (pattern == 3 && odd && sector > 0))
+}
+
+func survives(pattern: u64, sector: usize, count: usize) -> bool {
+    return selected(pattern,sector,count,sector+1 == count,(sector & 1) == 1)
+}
+
+verify "torn_write"(pattern: u64, sector: usize, count: usize, last: bool, odd: bool) {
+    let saved = selected(pattern,sector,count,last,odd)
+    verify.invariant(!saved || (count > 1 && sector < count),"persist only sectors inside the current write")
+    verify.invariant(!saved || (pattern >= 1 && pattern <= 3),"drop the entire write by default")
+    verify.invariant(!selected(pattern,0,count,last,odd) || !selected(pattern,1,count,last,odd),"never persist the entire write")
+    verify.invariant(count <= 1 || selected(1,0,count,last,odd),"prefix contains the first sector")
+    verify.invariant(!last || sector == 0 || sector >= count || selected(2,sector,count,last,odd),"suffix contains the last sector")
+}
+
+func tear(image: i32, begin: usize, end: usize, pattern: u64, mut saved: []mut usize) ! uses /fs:rw {
+    if pattern == 0 { return }
+    if begin%512 != 0 || end%512 != 0 { fail 22 }
+    let count = (end-begin)/512
+    for i in 0..count {
+        let sector = count-1-i
+        if survives(pattern,sector,count) {
+            let pos = begin+512*sector
+            persist(image,pos,pos+512)?
+            saved[0] += 512
+        }
+    }
+    if saved[0] > 0 { fs.fsync(image)? }
+}
+
 func main() ! uses /env:ro, /net/tcp:rw, /fs:rw, /io/stdout:wo {
     assert(os.argc() == 2 && os.argv(1).starts_with("127.0.0.1:"))
     assert(fs.exists("power.img") && !fs.exists("power.cut"))
+    var pattern: u64
+    let mode = os.env("DELTADB_TEST_TEAR")
+    if mode.has_val {
+        if mode.val == "first" { pattern = 1 }
+        else if mode.val == "last" { pattern = 2 }
+        else if mode.val == "odd" { pattern = 3 }
+        else { fail 22 }
+    }
     let disk = fs.open_rw("power.img")?
     defer fs.close(disk)
     assert(fs.fsize(disk)? == (Size as u64))
@@ -122,7 +166,9 @@ func main() ! uses /env:ro, /net/tcp:rw, /fs:rw, /io/stdout:wo {
                 let skip = fs.fsize(trigger)?
                 fs.close(trigger)
                 if armed < skip { armed += 1; continue }
-                println("POWER_CUT writes={} flushes={} skipped={} dropped={}",writes,flushes,armed,size)
+                var saved: [1]usize
+                tear(disk,first,end,pattern,saved)?
+                println("POWER_CUT writes={} flushes={} skipped={} dropped={} persisted={}",writes,flushes,armed,(size as usize)-saved[0],saved[0])
                 return
             }
         } else if op == 3 && size == 0 {

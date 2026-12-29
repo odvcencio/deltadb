@@ -616,6 +616,14 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     return 0
 }
 
+// Borrow a read-only cell until the next table mutation. Call TblIsNull
+// separately because null and empty cells both have zero payload bytes.
+func TblCellView(row: i32, cid: i32) -> []u8 {
+    if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return b"" }
+    if !tbl_column(g_tbl.row_tbl[row] as i32,cid) { return b"" }
+    return tbl_cell(row as usize,cid as usize)
+}
+
 func TblGetCell(row: i32, cid: i32, mut dst: []mut u8) -> usize {
     if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return 0 }
     if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return 0 }

@@ -369,10 +369,16 @@ var (
 )
 
 // Start at zero, then pass the previous return value. The payload length
-// comes from WalPayloadLen because recovery may cross a damaged region. Reject unverified offsets before any truncation.
+// comes from WalPayloadLen because recovery may cross a damaged region.
+// Only the initial scan can salvage a standalone log. Replay never trims
+// a file or silently shortens the prefix the scan certified.
 func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut out_tx: &mut u64, mut out_payload: []mut u8) -> i64 ! (WalErr | Errno) uses /fs:rw {
     if reader < 0 || disk.blocked { fail WalErr.Blocked; }
-    disk.bytes = fs.fsize(reader)?
+    let observed = fs.fsize(reader)?
+    if observed != disk.bytes {
+        disk.blocked = true
+        fail WalErr.Damaged
+    }
     if offset > disk.bytes { fail WalErr.WrongPosition; }
     if offset == 0 {
         replayOffset = 0
@@ -382,11 +388,21 @@ func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut 
     var from = offset
     if from == 0 { from = disk.covered; }
     if from > disk.bytes { fail WalErr.CutShort; }
-    if from == disk.bytes { return 0; }
+    if from == disk.bytes {
+        if replayLSN == disk.durable { return 0 }
+        disk.blocked = true
+        fail WalErr.Damaged
+    }
     let start = findFrame(from,replayLSN)?
     if start == disk.bytes {
-        trimTail(from,replayLSN)?
-        return 0
+        disk.blocked = true
+        fail WalErr.Damaged
+    }
+    let seq = wire.WireGetU64LE(disk.frame,16)
+    let prior = wire.WireGetU64LE(disk.frame,24)
+    if !WalReplayFrame(disk.wal_corrupt_skipped != 0,from,start,replayLSN,prior,seq,disk.durable) {
+        disk.blocked = true
+        fail WalErr.Damaged
     }
     let size = wire.WireGetU32LE(disk.frame,8) as usize
     disk.payloadLen = size-80
@@ -396,10 +412,10 @@ func WalReadNext(offset: u64, mut out_kind: &mut u8, mut out_lsn: &mut u64, mut 
     let l = out_lsn as *mut u64
     let t = out_tx as *mut u64
     k[0] = disk.frame[3]
-    l[0] = wire.WireGetU64LE(disk.frame, 16)
+    l[0] = seq
     t[0] = wire.WireGetU64LE(disk.frame, 32)
     for i in 80..size { out_payload[i-80] = disk.frame[i]; }
-    replayLSN = l[0]
+    replayLSN = seq
     replayOffset = start + (size as u64)
     return replayOffset as i64
 }

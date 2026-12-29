@@ -1,0 +1,196 @@
+# Session I/O before admission to the lock schedule in server.protocol.
+# Startup retries share one deadline. Each command gets one fresh budget
+# which both the header and the body must pass to receive.
+locks gate lock
+check main.pgSession
+0 call.main.clientDeadline 1
+1 let.opening=clientDeadline() 2
+2 call.main.receive(fd,buf[0..4],opening) 3
+3 call.main.receive(fd,buf[4..n],opening) 4
+4 yes.code==196608 5
+4 not.code==196608 2
+5 yes.passwordSet 6
+5 not.passwordSet 9
+6 call.main.receive(fd,buf[0..5],opening) 7
+7 call.main.receive(fd,buf[5..length+1],opening) 8
+7 return 7
+8 return 8
+7 call.main.resetPrepared 10
+8 call.main.resetPrepared 10
+9 call.main.resetPrepared 10
+10 call.main.clientDeadline 11
+11 let.deadline=clientDeadline() 12
+12 call.main.receive(fd,buf[0..5],deadline) 13
+13 return 13
+13 call.main.receive(fd,buf[5..n+1],deadline) 14
+14 call.main.pgMessage 15
+15 call.main.pgFinish 10
+
+# Only consuming a complete command can renew the read budget.
+check main.respSession
+args main.clientRemaining deadline
+args linuxrt.ReadTimeout fd,buf[size..buf.len],ms
+0 call.main.clientDeadline 2
+2 ok.main.clientRemaining 3
+3 let.ms=clientRemaining(deadline)? 4
+4 ok.linuxrt.ReadTimeout 5
+5 set.size=size+n 9
+9 set.p=p+cmd.Consumed 9
+9 call.main.beginRead 10
+10 set.p=p+cmd.Consumed 11
+11 set.batch=batch+1 12
+12 set.p=p+cmd.Consumed 11
+12 call.main.endRead 9
+2 call.main.send 2
+9 call.main.send 9
+9 yes.p>0 6
+9 not.p>0 8
+6 call.main.clientDeadline 7
+7 set.deadline=clientDeadline() 8
+8 set.size=size-p 2
+5 return 5
+9 return 9
+2 return 2
+
+# Partial reads and writes must advance by the system call's result.
+# Zero terminates the operation. A retry receives only the remaining time.
+check main.send
+0 call.main.clientDeadline 1
+1 let.deadline=clientDeadline() 2
+2 ok.main.clientRemaining 3
+3 let.ms=clientRemaining(deadline)? 4
+4 ok.linuxrt.WriteTimeout 5
+5 let.n=net.write_timeout(fd,data[p..data.len],ms)? 6
+2 fail 2
+4 fail 4
+7 fail 7
+6 yes.n==0 7
+6 not.n==0 8
+8 set.p=p+n 2
+2 return 2
+
+check main.receive
+0 ok.main.clientRemaining 1
+1 let.ms=clientRemaining(deadline)? 2
+2 ok.linuxrt.ReadTimeout 3
+3 let.n=net.read_timeout(fd,dst[p..dst.len],ms)? 4
+0 fail 0
+2 fail 2
+5 fail 5
+4 yes.n==0 5
+4 not.n==0 6
+6 set.p=p+n 0
+0 return 0
+
+# A session can fail, including a read or write timeout. Before that
+# worker accepts more traffic, the transaction must be rolled back and
+# the database permit returned.
+check main.worker
+0 call.main.pgSession 1
+1 take.lock 2
+2 call.main.rollback(id) 3
+3 call.main.observeReplica 4
+4 give.lock 5
+5 call.linuxrt.Close 0
+0 call.main.respSession 5
+0 call.main.raftSession 5
+args linuxrt.Close fd
+0 return 0
+
+# A peer exchange anchors both budgets before connecting. The outgoing
+# header, optional payload, optional tag and reply share the transfer end.
+check main.exchange gate
+args raft.RaftDialUntil peerAddr(p),start+raft.RpcBudgetNs
+args raft.RaftSendUntil fd,deadline,kind,term,node,index,logTerm,commit,data
+args raft.RaftReceiveUntil fd,deadline,h,reply
+0 let.start=clock.mono_ns()asu64 1
+1 let.deadline=start+raft.RaftTransferNs(data.len) 2
+2 ok.raft.RaftDialUntil 3
+3 ok.raft.RaftSendUntil 4
+4 ok.raft.RaftReceiveUntil 5
+5 return 5
+
+check raft.RaftSendUntil
+0 call.raft.sendAll(fd,deadline,h) 1
+1 yes.payload.len>0 2
+1 not.payload.len>0 3
+2 call.raft.sendAll(fd,deadline,payload) 3
+3 yes.authenticated 4
+3 not.authenticated 5
+4 call.raft.sendAll(fd,deadline,mac.bytes) 5
+5 return 5
+
+check raft.RaftReceiveUntil
+0 call.raft.recvAll(fd,deadline,h) 1
+1 ok.raft.frameSize 2
+2 call.raft.recvAll(fd,deadline,out_payload[0..size]) 3
+3 yes.authenticated 4
+3 not.authenticated 5
+4 call.raft.recvAll(fd,deadline,tag) 5
+5 ok.raft.verifyFrame 6
+6 return 6
+
+check raft.sendAll
+args raft.remaining deadline
+0 ok.raft.remaining 1
+1 ok.linuxrt.WriteTimeout 2
+2 let.n=net.write_timeout(fd,data[p..data.len],min(remaining(deadline)?,200))? 3
+3 yes.n==0 4
+3 not.n==0 5
+5 set.p=p+n 0
+0 return 0
+0 fail 0
+1 fail 1
+4 fail 4
+
+check raft.recvAll
+args raft.remaining deadline
+0 ok.raft.remaining 1
+1 let.ms=remaining(deadline)? 2
+2 ok.linuxrt.ReadTimeout 3
+3 let.n=net.read_timeout(fd,dst[p..dst.len],ms)? 4
+4 yes.n==0 5
+4 not.n==0 6
+6 set.p=p+n 0
+0 return 0
+0 fail 0
+2 fail 2
+5 fail 5
+
+check raft.remaining
+0 yes.now>=deadline 1
+0 not.now>=deadline 2
+1 fail 1
+2 return 2
+
+check main.clientRemaining
+args main.remainingMs now,deadline
+0 let.now=clock.mono_ns()asu64 1
+1 ok.main.remainingMs 2
+1 fail 1
+2 return 2
+
+check main.remainingMs
+args main.clientOpen now,deadline
+0 guard.main.clientOpen 1
+0 fail 0
+1 return 1
+
+check raft.RaftDialUntil
+args raft.remaining deadline
+0 ok.raft.remaining 1
+1 ok.linuxrt.DialTimeout 2
+0 fail 0
+1 fail 1
+2 return 2
+
+check raft.RaftReceive
+args raft.RaftReceiveUntil fd,deadline,h,out_payload
+0 let.deadline=(clock.mono_ns()asu64)+(timeout_msasu64)*1000000 1
+1 ok.raft.RaftReceiveUntil 2
+2 return 2
+
+check raft.RaftNetSendFrame
+args raft.RaftSendUntil fd,(clock.mono_ns()asu64)+RaftTransferNs(payload.len),kind,term,from,index,log_term,commit,payload
+0 ok.raft.RaftSendUntil 1
+1 return 1

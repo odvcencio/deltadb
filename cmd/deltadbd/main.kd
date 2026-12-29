@@ -7,7 +7,6 @@ import (
     deltadb.raft
     deltadb.sql
     std.text
-    std.sort
 )
 
 const (
@@ -15,6 +14,7 @@ const (
     // the original empty-cell and constraint rules, including in batches.
     SQL_LEGACY: u8 = 7
     SQL_VALUES: u8 = 13
+    SQL_PREDICATES: u8 = 14
     KV_CAP: usize = 8192
     KV_FRAME: usize = 264 // $256, CRLF, 256 bytes and a final CRLF
     PASSWORD_CAP: usize = 16384
@@ -54,6 +54,7 @@ struct Session {
 @guarded
 var (
     db: ServerState
+    clientBudgetNs: u64 = 60000000000u64
     lut: [512]f32
     scratchPath: [4096]u8
     queryRows: [8192]u32
@@ -148,7 +149,7 @@ enum StartErr {
 }
 
 // Why a connection ends.
-enum LinkErr { Closed, BadStartup, BadLength, }
+enum LinkErr { Timeout, Closed, BadStartup, BadLength, }
 
 // The self-check that failed. The number is unique in this file.
 enum CheckErr { Failed(u32), }
@@ -652,7 +653,7 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     }
 }
 
-// SELECT, UPDATE and DELETE share one filter and one treatment of UNKNOWN.
+// Preserve the historical grammar for WAL kinds 7 and 13.
 func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
     if !legacy && take(s,b"is") {
         let negated = take(s,b"not")
@@ -667,7 +668,7 @@ func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
 }
 
 // Resolve all assignments and collect matches before moving any index entry.
-func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr) {
+func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) {
     if deleting && !take(s,b"from") { fail StmtErr.Syntax; }
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail StmtErr.NoTable; }
@@ -708,9 +709,12 @@ func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr)
         }
     }
     if take(s,b"where") {
-        let filter = storage.TblFindCol(tid,nextToken(s))
-        if filter < 0 { fail StmtErr.NoColumn; }
-        affected = filterRows(s,tid,filter,legacy)?
+        if rich { affected = whereRows(s,tid)? }
+        else {
+            let filter = storage.TblFindCol(tid,nextToken(s))
+            if filter < 0 { fail StmtErr.NoColumn; }
+            affected = filterRows(s,tid,filter,legacy)?
+        }
     } else { affected = storage.TblScan(tid,queryRows); }
     if !done(s) { fail StmtErr.Syntax; }
     if affected > 0 && !legacy {
@@ -736,7 +740,7 @@ func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr)
     }
 }
 
-func mutateTable(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
+func mutateTable(s: []u8, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) {
     cursor = 0
     if take(s,b"create") {
         if take(s,b"table") { defineTable(s,legacy)?; }
@@ -749,8 +753,8 @@ func mutateTable(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
             if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
             if storage.TblCreateIndex(name,t,c,false) < 0 { fail StmtErr.Refused; }
         } else { fail StmtErr.Syntax; }
-    } else if take(s,b"update") { editRows(s,false,legacy)?; }
-    else if take(s,b"delete") { editRows(s,true,legacy)?; }
+    } else if take(s,b"update") { editRows(s,false,legacy,rich)?; }
+    else if take(s,b"delete") { editRows(s,true,legacy,rich)?; }
     else if take(s,b"insert") && take(s,b"into") { insertRow(s,legacy)?; }
     else { fail StmtErr.Syntax; }
 }
@@ -814,7 +818,7 @@ func validKV(s: []u8) -> bool {
 }
 
 func applyRecord(kind: u8, s: []u8) -> void ! (StmtErr | DbErr) {
-    if kind == SQL_LEGACY || kind == SQL_VALUES { mutateTable(s,kind == SQL_LEGACY)? }
+    if kind == SQL_LEGACY || kind == SQL_VALUES || kind == SQL_PREDICATES { mutateTable(s,kind == SQL_LEGACY,kind == SQL_PREDICATES)? }
     else if kind == 8 { upsert(s,false)?; }
     else {
         var start: usize = 0
@@ -1181,84 +1185,6 @@ var (
     describing: bool
 )
 
-struct RowOrder {
-    col: i32,
-    joined: bool,
-    rightSide: bool,
-    numeric: bool,
-    descending: bool,
-}
-
-func compareCell(order: &RowOrder, a: i32, b: i32) -> i32 {
-    if a == b { return 0; }
-    if a < 0 {
-        if storage.TblIsNull(b,order.col) { return 0 }
-        return 1
-    }
-    if b < 0 {
-        if storage.TblIsNull(a,order.col) { return 0 }
-        return -1
-    }
-    if order.numeric { return storage.TblCompareInt(a,b,order.col); }
-    return storage.TblCompareText(a,b,order.col)
-}
-
-func (order: &RowOrder) less(a: u32, b: u32) -> bool {
-    var x = queryRows[a] as i32
-    var y = queryRows[b] as i32
-    if order.joined {
-        x = joinLeft[a] as i32
-        y = joinLeft[b] as i32
-        if order.rightSide { x = joinRight[a]; y = joinRight[b]; }
-    }
-    let cmp = compareCell(order,x,y)
-    if cmp != 0 {
-        if order.descending { return cmp > 0; }
-        return cmp < 0
-    }
-    if !order.joined { return x < y; }
-    if joinLeft[a] != joinLeft[b] { return joinLeft[a] < joinLeft[b]; }
-    return joinRight[a] < joinRight[b]
-}
-
-func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | DbErr) {
-    var order: RowOrder
-    let ordered = take(s,b"order")
-    if ordered {
-        if !take(s,b"by") { fail StmtErr.Syntax; }
-        let token = nextToken(s)
-        let name = stripQual(token)
-        var tid = left
-        if token.len != name.len {
-            tid = storage.TblFind(token[0..token.len-name.len-1])
-            if tid < 0 || (tid != left && tid != right) { fail StmtErr.NoTable; }
-        } else if storage.TblFindCol(left,name) < 0 { tid = right; }
-        order.col = storage.TblFindCol(tid,name)
-        if order.col < 0 { fail StmtErr.NoColumn; }
-        order.joined = right >= 0
-        order.rightSide = tid == right
-        order.numeric = storage.TblColPgOid(tid,order.col) == 20
-        order.descending = take(s,b"desc")
-        if !order.descending { take(s,b"asc"); }
-    }
-    var count = n
-    if take(s,b"limit") {
-        let limit = number(nextToken(s))?
-        if limit < (n as u64) { count = limit as usize; }
-    }
-    if !done(s) { fail StmtErr.Syntax; }
-    if describing { return 0; }
-    for i in 0..n { positions[i] = i as u32; }
-    if ordered && count > 0 {
-        // Break ties by physical row IDs, including both sides of a join.
-        // A short LIMIT only needs a heap of the requested positions.
-        if count <= n/4 {
-            if !sort.PartialSortBy(&order,positions[0..n],count) { fail DbErr.Full; }
-        } else if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail DbErr.Full; }
-    }
-    return count
-}
-
 func cellField(mut out: []mut u8, p: usize, row: i32, col: i32) -> usize ! DbErr {
     if p+4+64 > out.len { fail DbErr.ReplyTooLarge }
     if row < 0 || storage.TblIsNull(row,col) {
@@ -1321,8 +1247,13 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
 }
 
 func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
+    let original = cursor
+    let counting = take(s,b"count") && take(s,b"(")
+    if !counting { cursor = original }
+    let distinct = take(s,b"distinct")
     let start = cursor
     let star = take(s,b"*")
+    if counting && distinct && star { fail StmtErr.Syntax }
     var count: usize = 0
     if !star {
         while true {
@@ -1331,9 +1262,11 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
             if !take(s,b",") { break; }
         }
     }
+    if counting && ((!star && count != 1) || !take(s,b")")) { fail StmtErr.Syntax }
     if !take(s,b"from") { fail StmtErr.Syntax; }
     let name = nextToken(s)
     if wire.PgwEq(name,b"kv") {
+        if counting || distinct { fail StmtErr.Syntax }
         if !take(s,b"where") || !take(s,b"k") || !take(s,b"=") { fail StmtErr.Syntax; }
         let key = nextToken(s)
         if eof || !done(s) { fail StmtErr.Syntax; }
@@ -1352,6 +1285,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     if outer { take(s,b"outer"); }
     else { take(s,b"inner"); }
     if take(s,b"join") {
+        if counting || distinct { fail StmtErr.Syntax }
         return selectJoin(s,tid,outer,explain,out)?
     }
     cursor = suffix
@@ -1373,14 +1307,16 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     var n: usize = 0
     var filter: i32 = -1
     if take(s,b"where") {
-        filter = storage.TblFindCol(tid,nextToken(s))
-        if filter < 0 { fail StmtErr.NoColumn; }
-        let before = cursor
-        let nullScan = take(s,b"is")
-        cursor = before
-        n = filterRows(s,tid,filter,false)?
-        if nullScan { filter = -1 }
+        n = whereRows(s,tid)?
+        filter = probeColumn
     } else { n = storage.TblScan(tid,queryRows); }
+    if distinct { n = distinctRows(tid,cols[0..count],n)? }
+    if counting {
+        if take(s,b"order") { fail StmtErr.Syntax }
+        let visible = orderRows(s,tid,-1,1)?
+        if !explain { return countReply(out,star,cols[0],n,visible != 0)? }
+        return single(out,b"QUERY PLAN",b"Aggregate",true)
+    }
     n = orderRows(s,tid,-1,n)?
     if explain {
         var plan: [256]u8
@@ -1547,7 +1483,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     let update = take(s,b"update")
     if update || take(s,b"delete") {
-        change(id,SQL_VALUES,s,2,0)?
+        change(id,SQL_PREDICATES,s,2,0)?
         var tag: [32]u8
         if update { copyAt(tag,0,b"UPDATE "); }
         else { copyAt(tag,0,b"DELETE "); }
@@ -1682,19 +1618,32 @@ func systemError(code: i32, mut out: []mut u8) -> usize {
     return pgError(out,b"58030",b"storage failure")
 }
 
-func send(fd: i32, data: []u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw {
+func clientDeadline() -> u64 uses /clock:ro {
+    let now = clock.mono_ns() as u64
+    return now+min(clientBudgetNs,18446744073709551615u64-now)
+}
+
+func clientRemaining(deadline: u64) -> u32 ! LinkErr uses /clock:ro {
+    let now = clock.mono_ns() as u64
+    return remainingMs(now,deadline)?
+}
+
+func send(fd: i32, data: []u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
+    let deadline = clientDeadline()
     var p: usize = 0
     while p < data.len {
-        let n = net.write(fd,data[p..data.len])?
+        let ms = clientRemaining(deadline)?
+        let n = net.write_timeout(fd,data[p..data.len],ms)?
         if n == 0 { fail LinkErr.Closed; }
         p = p+n
     }
 }
 
-func receive(fd: i32, mut dst: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
+func receive(fd: i32, mut dst: []mut u8, deadline: u64) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < dst.len {
-        let n = net.read_timeout(fd,dst[p..dst.len],60000)?
+        let ms = clientRemaining(deadline)?
+        let n = net.read_timeout(fd,dst[p..dst.len],ms)?
         if n == 0 { fail LinkErr.Closed; }
         p = p+n
     }
@@ -1731,11 +1680,13 @@ func pgPasswordValid(frame: []u8, mut scratch: []mut u8) -> bool {
 }
 
 func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    // Negotiation, startup and authentication share one read budget.
+    let opening = clientDeadline()
     while true {
-        receive(fd,buf[0..4])?
+        receive(fd,buf[0..4],opening)?
         let n = readBE(buf,0)
         if n < 8 || n > buf.len { fail LinkErr.BadLength; }
-        receive(fd,buf[4..n])?
+        receive(fd,buf[4..n],opening)?
         let code = readBE(buf,4)
         if code == 196608 { break; }
         if code != 80877103 || n != 8 { fail LinkErr.BadStartup; }
@@ -1743,11 +1694,11 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
     }
     if passwordSet {
         send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x03")?
-        receive(fd,buf[0..5])?
+        receive(fd,buf[0..5],opening)?
         let length = readBE(buf,1)
         var valid = false
         if length >= 5 && length < buf.len {
-            receive(fd,buf[5..length+1])?
+            receive(fd,buf[5..length+1],opening)?
             valid = pgPasswordValid(buf[0..length+1],out)
         }
         if !valid {
@@ -1759,11 +1710,12 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
     resetPrepared(id-16)
     send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I")?
     while true {
-        receive(fd,buf[0..5])?
+        let deadline = clientDeadline()
+        receive(fd,buf[0..5],deadline)?
         let n = readBE(buf,1)
         if n < 4 || n >= buf.len { fail LinkErr.BadLength; }
         if buf[0] == 88 { break; }
-        receive(fd,buf[5..n+1])?
+        receive(fd,buf[5..n+1],deadline)?
         var size: usize = 0
         if peerCount == 0 {
             let token = <-lock
@@ -1814,6 +1766,7 @@ func endRead(lock: chan<u8>) {
 
 func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var authed = !passwordSet
+    var deadline = clientDeadline()
     var size: usize = 0
     var cmd: wire.RespCommand
     while true {
@@ -1822,7 +1775,8 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
             send(fd,out[0..err])?
             break
         }
-        let n = net.read_timeout(fd,buf[size..buf.len],60000)?
+        let ms = clientRemaining(deadline)?
+        let n = net.read_timeout(fd,buf[size..buf.len],ms)?
         if n == 0 { break; }
         size = size+n
         var p: usize = 0
@@ -1902,6 +1856,7 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
         // Flush before waiting for a split request. Never hold the database
         // lock while a slow client drains the output.
         if used > 0 { send(fd,out[0..used])?; }
+        if p > 0 { deadline = clientDeadline() }
         size = size-p
         for i in 0..size { buf[i] = buf[p+i]; }
     }
@@ -3100,6 +3055,11 @@ func run() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | r
         else if storage.TblEqual(flag,b"--resp") { redis = value; }
         else if storage.TblEqual(flag,b"--raft") { peer = value; }
         else if storage.TblEqual(flag,b"--data") { dataDir = value; }
+        else if storage.TblEqual(flag,b"--client-timeout-ms") {
+            let ms = number(str.as_bytes(value)) ?? 0
+            if !validBudget(ms) { fail StartErr.Option }
+            clientBudgetNs = ms*1000000
+        }
         else if storage.TblEqual(flag,b"--raft-secret") { raftSecret = value; }
         else if storage.TblEqual(flag,b"--password") { secret = value; }
         else if storage.TblEqual(flag,b"--peers") { peers = value; }

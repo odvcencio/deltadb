@@ -145,6 +145,53 @@ verify "deltadb_catchup_batch_bounds"(matched: u64, durable: u64, budget: u32) {
     verify.invariant(next - start <= limit, "respect the batch budget")
 }
 
+// One standalone RESP read group holds one database permit. Its first
+// member starts at 257. Each successful CAS adds 257 and a release
+// subtracts one. Membership closes at 16 admissions. Counting completed
+// joins and leaves gives a strict bound even when replacements arrive.
+verify "reader_group_progress"(entered: u8, pending: u8) {
+    let admitted = entered as u32
+    let active = pending as u32
+    let valid = active > 0 && active <= admitted && admitted <= 16
+    let state = admitted*256+active
+    verify.invariant(!valid || active <= 16,"the active count fits in one byte")
+    verify.invariant(!valid || (state >= 4096) == (admitted == 16),"packed and logical admission limits agree")
+    verify.invariant(!valid || admitted == 16 || active+1 <= admitted+1,"a join preserves counter order")
+    verify.invariant(!valid || admitted == 16 || admitted+1 <= 16,"a join preserves capacity")
+    verify.invariant(state+257 == (admitted+1)*256+(active+1),"a join increments both fields")
+    // The rank is 32 + active - 2*admitted. Write inequalities without
+    // subtraction so they stay defined for invalid counter inputs too.
+    verify.invariant(!valid || 32+active > 2*admitted,"a live group has positive rank")
+    verify.invariant(!valid || 32+active <= 31+2*admitted,"after the first join at most 31 membership changes remain")
+    verify.invariant(active+1+2*admitted < active+2*(admitted+1),"a join decreases rank")
+    // For a departure, active denotes the count after the release.
+    verify.invariant(active+2*admitted < active+1+2*admitted,"a departure decreases rank")
+}
+
+test "all packed reader group states satisfy the rank and close conditions" {
+    var seen: usize
+    for admitted in 1..17 {
+        for live in 0..admitted+1 {
+            let state = admitted*256+live
+            let rank = 32-2*admitted+live
+            let blocked = (state & 255) == 0 || state >= 16*256
+            assert(blocked == (live == 0 || admitted == 16))
+            if live != 0 {
+                let after = state-1
+                assert(((after & 255) == 0) == (live == 1))
+                assert(32-2*(after >> 8)+(after & 255) < rank)
+            }
+            if !blocked {
+                let after = state+257
+                assert((after >> 8) == admitted+1 && (after & 255) == live+1)
+                assert(32-2*(after >> 8)+(after & 255) < rank)
+            }
+            seen += 1
+        }
+    }
+    assert(seen == 152)
+}
+
 test "deltadb_wire_sizes" {
     verify.invariant(@sizeof(PageHeader) == 64, "PageHeader == 64 B")
     verify.invariant(@sizeof(WalHeader) == 80, "WalHeader == 80 B")

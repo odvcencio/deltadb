@@ -1,0 +1,62 @@
+pkg main
+
+import deltadb.storage
+
+func matching(s: []u8) -> usize ! StmtErr {
+    cursor = 0
+    let count = whereRows(s,0)?
+    if !done(s) { fail StmtErr.Syntax }
+    return count
+}
+
+test "postfix comparisons preserve UNKNOWN, precedence and typed order" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE f (id INT PRIMARY KEY,k INT,v TEXT,w TEXT,flag BOOL,x REAL)")?
+    applyRecord(13,b"INSERT INTO f VALUES (1,NULL,'',NULL,true,-1.5)")?
+    applyRecord(13,b"INSERT INTO f VALUES (2,-10,'a''b','a''b',1,1.50)")?
+    applyRecord(13,b"INSERT INTO f VALUES (3,2,'x','z',false,1.51)")?
+    applyRecord(13,b"INSERT INTO f VALUES (4,12,NULL,NULL,0,NULL)")?
+    assert(matching(b"NOT k=2")? == 2)
+    assert(matching(b"NOT NOT (k >= 2 AND k < 12)")? == 1 && queryRows[0] == 2)
+    assert(matching(b"k BETWEEN -10 AND 2")? == 2)
+    assert(matching(b"k NOT BETWEEN 2 AND 12")? == 1 && queryRows[0] == 1)
+    assert(matching(b"k IN (NULL,2,12)")? == 2)
+    assert(matching(b"k NOT IN (NULL,2,12)")? == 0)
+    assert(matching(b"k<>id OR k IS NULL")? == 4)
+    assert(matching(b"v=w")? == 1)
+    assert(matching(b"v IS DISTINCT FROM w")? == 2)
+    assert(matching(b"v IS NOT DISTINCT FROM NULL")? == 1)
+    assert(matching(b"v!='a''b' AND v<='x'")? == 2)
+    assert(matching(b"x=1.5 AND flag=true")? == 1 && queryRows[0] == 1)
+    assert(matching(b"flag=0 OR flag=1 AND x<0")? == 3)
+    assert(matching(b"(flag=0 OR flag=1) AND x<0")? == 1)
+    assert(matching(b"id=1 AND NOT (k=NULL OR k IS NOT NULL)")? == 0)
+    assert(matching(b"NOT (k=NULL AND k IS NOT NULL)")? == 1)
+    applyRecord(13,b"CREATE INDEX iv ON f(v)")?
+    assert(matching(b"(k IS NULL OR k<0) AND v='a''b'")? == 1 && probeColumn == 2)
+    assert(matching(b"v='a''b' OR v=''")? == 2 && probeColumn == -1)
+    assert(matching(b"NOT (v='a''b' AND id=2)")? == 3 && probeColumn == -1)
+    applyRecord(14,b"UPDATE f SET v='merged' WHERE (k IS NULL OR k=-10) AND flag=true")?
+    assert(affected == 2 && matching(b"v='merged'")? == 2)
+    applyRecord(14,b"DELETE FROM f WHERE NOT v='merged' OR k IN (NULL,12)")?
+    assert(affected == 2 && storage.TblRowCount(0) == 2)
+}
+
+test "predicate errors precede writes and replay keeps old bare text" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE f (id INT PRIMARY KEY,v TEXT,w TEXT)")?
+    let typo = applyRecord(14,b"UPDATE f SET v=NULL WHERE id=0 OR bogus IS NULL")
+    let missing = applyRecord(14,b"DELETE FROM f WHERE (id<1 OR v IS NULL")
+    let badType = applyRecord(14,b"DELETE FROM f WHERE id=v")
+    assert(typo.err != 0 && missing.err != 0 && badType.err != 0)
+    applyRecord(13,b"INSERT INTO f VALUES (1,'w','other')")?
+    applyRecord(13,b"INSERT INTO f VALUES (2,'x','x')")?
+    let invalid = applyRecord(14,b"DELETE FROM f WHERE id=2 OR id IN ()")
+    let partial = applyRecord(14,b"UPDATE f SET v=NULL WHERE id=2 AND")
+    assert(invalid.err != 0 && partial.err != 0 && storage.TblRowCount(0) == 2)
+    applyRecord(13,b"UPDATE f SET v='old' WHERE v=w")?
+    assert(affected == 1 && matching(b"v='old' AND id=1")? == 1)
+    applyRecord(14,b"DELETE FROM f WHERE v=w")?
+    assert(affected == 1 && matching(b"id=1")? == 1)
+    assert(storage.WalKindFits(14,false,1) && !storage.WalKindFits(15,false,1))
+}
