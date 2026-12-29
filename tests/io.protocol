@@ -23,7 +23,11 @@ check main.pgSession
 12 call.main.receive(fd,buf[0..5],deadline) 13
 13 return 13
 13 call.main.receive(fd,buf[5..n+1],deadline) 14
-14 call.main.pgMessage 15
+14 call.main.pgReserve(id,buf[0],buf[5..n+1]) 16
+16 yes.reserve>0 17
+17 call.main.groupRequest(id,buf[5..n+1],reserve,lock,gate,out) 10
+16 not.reserve>0 18
+18 call.main.pgMessage 15
 15 call.main.pgFinish 10
 
 # Only consuming a complete command can renew the read budget.
@@ -35,6 +39,8 @@ args linuxrt.ReadTimeout fd,buf[size..buf.len],ms
 3 let.ms=clientRemaining(deadline)? 4
 4 ok.linuxrt.ReadTimeout 5
 5 set.size=size+n 9
+9 call.main.groupRequest(id,buf[p..p+cmd.Consumed],400,lock,gate,dst) 13
+13 set.p=p+cmd.Consumed 9
 9 set.p=p+cmd.Consumed 9
 9 call.main.beginRead 10
 10 set.p=p+cmd.Consumed 11

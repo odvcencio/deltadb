@@ -246,38 +246,66 @@ args main.settleProposal lock,before
 0 call.main.send 0
 0 return 0
 
+# Completion is read under the writer and database permits. A waiter
+# may skip the flush only when another worker has served its mailbox.
 check main.groupRequest
+args main.flushGroup id,lock
 0 take.gate 1
 1 take.lock 2
 2 call.main.flushGroup 3
-2 give.lock 4
-3 give.lock 4
+2 let.n=copyAt(out,0,inbox[id].output[0..inbox[id].reply]) 7
+3 let.n=copyAt(out,0,inbox[id].output[0..inbox[id].reply]) 7
+7 give.lock 4
 4 give.gate 5
 5 return 5
 
 check main.flushGroup gate lock
 args main.publishGroup lock,before
+args main.stageMember batcher.ids[j]
 0 call.storage.WalDurableLSN 1
-1 call.main.stageMember 1
-1 call.main.publishGroup 2
+1 let.before=storage.WalDurableLSN() 3
+3 set.batcher.used=0 4
+4 set.batcher.collecting=batcher.count>1 5
+5 call.main.stageMember 5
+5 set.batcher.collecting=false 6
+6 call.main.publishGroup 7
+7 let.result=publishGroup(lock,before) 2
 2 call.main.pgFinish 2
+2 set.inbox[id].reply=n 2
 2 return 2
 
 check main.publishGroup gate lock
 args main.settleProposal lock,before
-0 call.main.syncGroup 1
-0 call.main.settleProposal 2
-1 call.main.settleProposal 2
-0 return 0
-1 return 1
-2 return 2
+0 yes.batcher.used>0 1
+0 not.batcher.used>0 2
+1 call.main.syncGroup 3
+3 let.synced=syncGroup() 4
+4 yes.peerCount>0 5
+4 not.peerCount>0 6
+2 yes.peerCount>0 5
+2 not.peerCount>0 6
+5 ok.main.settleProposal 6
+6 return 6
 
 check main.syncGroup gate lock
 args main.appendRecord 9,data
-0 ok.main.appendRecord 1
-1 ok.main.applyBatch 2
-1 return 1
+args main.applyBatch data
+0 let.data=batcher.data[0..batcher.used] 3
+3 ok.main.appendRecord 1
+1 yes.peerCount==0 4
+4 ok.main.applyBatch 2
+1 not.peerCount==0 2
 2 return 2
+
+check main.appendRecord
+args storage.WalAppendDurable kind,db.term,payload
+0 ok.storage.WalAppendDurable 1
+1 let.seq=storage.WalAppendDurable(kind,db.term,payload)? 2
+2 yes.peerCount==0 3
+3 call.main.markCommitted(seq) 4
+2 not.peerCount==0 4
+4 ok.main.refreshLog 5
+5 return 5
 
 check main.settleProposal gate lock
 args main.confirmWrite lock

@@ -82,5 +82,30 @@ func main() uses /io/stdout:wo {
     wire.WirePutU32LE(snapshot, size - 4, wire.WireCrc(snapshot[0..size - 4]))
     assert(storage.TblSnapshotDecode(snapshot[0..size]) == -58030)
     checkValues()
+    checkBudget()
     println("rows={} pages={} live_bytes={} snapshot_bytes={}", n, used, bytes, size)
+}
+
+func checkBudget() {
+    storage.TblReset()
+    assert(storage.TblCreate(b"full", false) == 0)
+    assert(storage.TblAddCol(0, b"a", 2, false) == 0)
+    assert(storage.TblAddCol(0, b"b", 2, false) == 1)
+    let value = b"12345678901234567890123456789012"
+    for i in 0..storage.TBL_MAX_ROWS {
+        let r = storage.TblInsert(0, i as i64)
+        assert(r == i as i32 && storage.TblSetCell(r, 0, value) == 0)
+    }
+    assert(storage.TblPageBytes() == storage.PAGE_BUDGET && storage.TblPageCount() == 8192)
+    assert(storage.TblSetCell(0, 1, value) == -53100)
+    storage.TblDeleteRow(17)
+    // The first change fits after the deletion but the second cannot.
+    assert(storage.TblUpdateWhere(0, 1, b"", 1, value) == -53100)
+    assert(storage.TblCellView(0, 1).len == 0 && storage.TblPageBytes() == storage.PAGE_BUDGET - 64)
+    assert(storage.TblSetCell(0, 1, value) == 0)
+    assert(storage.TblPageBytes() == storage.PAGE_BUDGET)
+    for i in 0..storage.TBL_MAX_ROWS {
+        storage.TblDeleteRow(i)
+    }
+    assert(storage.TblPageBytes() == 0 && storage.TblPageCount() == 0)
 }

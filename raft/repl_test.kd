@@ -67,7 +67,9 @@ test "transfer allowance stays bounded for every payload" {
     assert(RaftTransferNs(65537) > RpcBudgetNs)
     assert(RaftTransferNs(8325844) > 1000000000)
     assert(RaftTransferNs(16777216) < 2000000000)
-    assert(RaftTransferNs(33554432) == RaftTransferNs(16777216))
+    assert(RaftTransferNs(33554432) > RaftTransferNs(16777216))
+    assert(RaftTransferNs(234881024) == 23681548800)
+    assert(RaftTransferNs(234881025) == RaftTransferNs(234881024))
 }
 
 test "every lagging peer gets a checkpoint turn despite earlier failures" {
