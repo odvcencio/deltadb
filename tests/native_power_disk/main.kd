@@ -1,0 +1,133 @@
+// Disposable 64 MiB write-back disk for the QEMU power-loss test.
+// Run in a private test directory containing a freshly formatted
+// power.img. Only flush and force-unit-access requests reach the file.
+// After power.cut appears, skip one volatile write per byte in that
+// file. Drop the next one after sending the device acknowledgement.
+pkg main
+
+const Size: usize = 67108864
+const Page: usize = 4096
+var cache: [67108864]u8
+var dirty: [16384]bool
+var flushes: u64
+var writes: u64
+
+func readBE(b: []u8, pos: usize, count: usize) -> u64 {
+    var x: u64
+    for i in 0..count { x = (x << 8) | (b[pos+i] as u64) }
+    return x
+}
+
+func putBE(mut b: []mut u8, pos: usize, count: usize, x: u64) {
+    for i in 0..count { b[pos+count-1-i] = (x >> (8*i)) as u8 }
+}
+
+func send(fd: i32, b: []u8) ! uses /net/tcp:rw {
+    var pos: usize
+    while pos < b.len {
+        let n = net.write(fd,b[pos..])?
+        if n == 0 { fail 5 }
+        pos += n
+    }
+}
+
+func receive(fd: i32, mut b: []mut u8) ! uses /net/tcp:rw {
+    var pos: usize
+    while pos < b.len {
+        let n = net.read(fd,b[pos..])?
+        if n == 0 { fail 5 }
+        pos += n
+    }
+}
+
+func persist(image: i32, begin: usize, end: usize) ! uses /fs:rw {
+    var pos = begin
+    while pos < end {
+        let n = fs.pwrite(image,pos as u64,cache[pos..end])?
+        if n == 0 { fail 5 }
+        pos += n
+    }
+}
+
+func flush(image: i32) ! uses /fs:rw {
+    var i: usize
+    while i < dirty.len {
+        if !dirty[i] { i += 1; continue }
+        let start = i
+        while i < dirty.len && dirty[i] { dirty[i] = false; i += 1 }
+        persist(image,start*Page,i*Page)?
+    }
+    fs.fsync(image)?
+    flushes += 1
+}
+
+func main() ! uses /env:ro, /net/tcp:rw, /fs:rw, /io/stdout:wo {
+    assert(os.argc() == 2 && os.argv(1).starts_with("127.0.0.1:"))
+    assert(fs.exists("power.img") && !fs.exists("power.cut"))
+    let disk = fs.open_rw("power.img")?
+    defer fs.close(disk)
+    assert(fs.fsize(disk)? == (Size as u64))
+    var pos: usize
+    while pos < Size {
+        let n = fs.pread(disk,pos as u64,cache[pos..])?
+        if n == 0 { fail 5 }
+        pos += n
+    }
+    // ext4 superblock magic.
+    assert(cache[1080] == 83 && cache[1081] == 239)
+    let listener = net.listen(os.argv(1))?
+    defer net.close(listener)
+    println("POWER_DISK_READY")
+    let fd = net.accept(listener)?
+    defer net.close(fd)
+    // Old-style NBD handshake, export flags HAS_FLAGS | FLUSH | FUA.
+    var hello: [152]u8
+    putBE(hello,0,8,0x4e42444d41474943u64)
+    putBE(hello,8,8,0x420281861253u64)
+    putBE(hello,16,8,Size as u64)
+    putBE(hello,24,4,13)
+    send(fd,hello)?
+    var armed: u64
+    var h: [28]u8
+    var reply: [16]u8
+    putBE(reply,0,4,0x67446698)
+    while true {
+        receive(fd,h)?
+        assert(readBE(h,0,4) == 0x25609513)
+        let flags = readBE(h,4,2)
+        let op = readBE(h,6,2)
+        if op == 2 { return }
+        let offset = readBE(h,16,8)
+        let size = readBE(h,24,4)
+        if offset > Size as u64 || size > (Size as u64)-offset || flags > 1 { fail 22 }
+        let first = offset as usize
+        let end = first+(size as usize)
+        for i in 0..8 { reply[8+i] = h[8+i] }
+        if op == 0 {
+            send(fd,reply)?
+            send(fd,cache[first..end])?
+        } else if op == 1 && end > first {
+            receive(fd,cache[first..end])?
+            writes += 1
+            if flags == 1 {
+                // FUA persists only this write, not unrelated dirty pages.
+                persist(disk,first,end)?
+                fs.fsync(disk)?
+            } else {
+                for p in first/Page..((end-1)/Page)+1 { dirty[p] = true }
+            }
+            send(fd,reply)?
+            if flags == 0 && fs.exists("power.cut") {
+                let trigger = fs.open_ro("power.cut")?
+                let skip = fs.fsize(trigger)?
+                fs.close(trigger)
+                if armed < skip { armed += 1; continue }
+                println("POWER_CUT writes={} flushes={} skipped={} dropped={}",writes,flushes,armed,size)
+                return
+            }
+        } else if op == 3 && size == 0 {
+            flush(disk)?
+            send(fd,reply)?
+        } else { fail 22 }
+    }
+}

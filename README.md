@@ -21,7 +21,7 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-batch`, `--password`, `--raft-secret`, `--self-check`) |
+| `cmd/deltadbd/` | `main.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
@@ -122,40 +122,113 @@ is an unsigned 32-bit value. These assertions cover the arithmetic.
 The live tests cover packet exchange and recovery. Run
 `kuda test tests/deltadb_verify.kd` separately for wire sizes.
 
+## Change voters on a fixed roster
+
+Start a new cluster with two to five servers. Assign IDs from 1 through
+the number of servers. Give each server the same `--raft-voters` list
+and its own `--raft-id`. In `--peers`, list all other Raft addresses in
+ascending ID order, skipping that server. For example, server 2 on a
+five-server roster starts with these options.
+
+```sh
+./deltadbd --data ./data2 --raft-id 2 --raft 127.0.0.1:7202 \
+  --pg 127.0.0.1:5202 --resp 127.0.0.1:6202 --raft-voters 1,2,3 \
+  --peers 127.0.0.1:7201,127.0.0.1:7203,127.0.0.1:7204,127.0.0.1:7205
+```
+
+Set the same `DELTADB_PASSWORD` on every server before starting them.
+The password also protects Raft messages unless you set `--raft-secret`.
+Nodes 4 and 5 replicate data as learners. They can vote once a change
+includes them. Connect to the leader using RESP and authenticate. Read
+`INFO` and use the current `raft_config_lsn` as the first argument.
+
+```text
+RAFT.VOTERS 0 2,4,5
+```
+
+The first configuration index is zero. A successful response means the
+joint entry has committed with separate majorities of both the old and
+new sets. The leader then commits a final entry with the new voters.
+If the new set excludes the leader, it steps down. Writes can pause
+during the change. A timeout or a quorum error can leave a durable
+proposal that later succeeds. Check the status before retrying.
+
+| INFO field | Meaning |
+| --- | --- |
+| `raft_voters` | Committed voters as a bit mask. ID 1 uses bit 0. IDs 2, 4 and 5 give 26. |
+| `raft_next_voters` | Second required electorate during joint consensus, otherwise zero |
+| `raft_config_lsn` | Latest committed configuration index |
+| `raft_effective_lsn` | Latest local configuration index, including a pending entry |
+
+Wait for the desired mask, a zero next mask and matching configuration
+indices on every server before starting the next change. Keep the
+original bootstrap flags across restarts. DeltaDB stores each server's
+identity, roster size and initial voters in `raft_roster.dat`. The WAL
+and snapshots carry the subsequent changes. Preserve the whole data
+directory. Use new data directories for this mode. A cluster started
+without `--raft-voters` keeps its existing wire and storage formats.
+This command changes voting rights within the roster. It cannot add an
+address or migrate an existing fixed-membership directory.
+
 ## Verify replication safety
 
-Use [Kuda with predicate proofs](https://github.com/odvcencio/kuda/pull/266)
-or a later build. Run these commands from the project root. Give
-`tests/native_safety` a directory that does not exist yet.
+Use a standalone compiler that includes [Kuda #286](https://github.com/odvcencio/kuda/pull/286).
+From the project root, choose a fresh path for the test disk.
 
 ```sh
 kuda verify --json storage/raft_safety.kd
+kuda verify --json tests/deltadb_verify.kd
 kuda run tests/native_safety -- ./new-test-disk
 kuda run tests/native_histories
+kuda run tests/native_schedules
+kuda test ./raft
 kuda build -o deltadbd ./cmd/deltadbd
 python3 tests/replication_safety_test.py ./deltadbd
+python3 tests/joint_consensus_test.py ./deltadbd
 ```
 
-The verifier checks 24 invariants in nine blocks. The server and WAL
-writer call the decision functions in [raft_safety.kd](storage/raft_safety.kd).
-Both elections and writes require more votes than nonvotes. Two such
-sets cannot be disjoint. A voter cannot change a recorded vote in the
-same term, even after reopening its data directory. A stale reply cannot
-confirm a current round. Log replacement starts after the committed
-prefix. Recovery replays only the saved entries beyond the checkpoint.
+The verifier checks 53 invariants in 20 blocks in
+[raft_safety.kd](storage/raft_safety.kd). The server and the WAL writer
+call the same vote, reply, commit and configuration predicates. The
+proofs cover unsigned positions and terms, single votes, quorum
+intersection, ordered membership transitions and the prefix that must
+survive a crash.
 
-The proofs assume one fixed electorate with unique member IDs, Raft log
-matching and a filesystem that honors sync and atomic rename. They cover
-the decisions in the file. They do not model arbitrary network schedules,
-disk corruption or changes to membership.
+The schedule model examines two competing certificates at one log
+position. It explores each replica's requests, syncs, crashes, replies
+and deliveries until no new state is reachable. A sent reply can be
+delayed indefinitely or delivered repeatedly. The test combines those
+states over five IDs, checks 984,064 pairs of signer masks and visits
+all 31 stable and 930 joint electorates. Skipping joint consensus allows
+4,280 conflicting pairs. The separate three-node log model checks
+353,148 histories of four terms with one proposal per term.
 
-The native tests enumerate voter sets for one to five members. A separate
-model explores every eligible leader and every prefix each follower can
-receive over four elections with three members and one proposal per
-term. It checks 353,148 histories. The live test uses separate processes
-and data directories. It kills leaders, restarts nodes and checks the
-contents of every key. It also reconstructs five on-disk states around
-snapshot publication and reopens each twice.
+These checks assume unique IDs, crash-only failures, log matching,
+a preserved prefix through earlier elected leaders and storage that
+honors successful syncs and atomic rename. The schedule argument has
+no message-count limit in its single-position model. The tests do not
+establish liveness or prove that every network or filesystem execution
+of the server implements that model.
+
+### Cut power to a disposable three-node guest
+
+On Linux, provide QEMU for x86-64, `mkfs.ext4`, static BusyBox with
+init support, and a kernel with built-in virtio block, virtio network
+and ext4 drivers. Set `KERNEL` to that kernel image.
+
+```sh
+kuda build -o power-disk tests/native_power_disk
+python3 tests/power_cut_test.py ./deltadbd ./power-disk "$KERNEL" --cuts 12
+```
+
+The Kuda disk retains ordinary writes in memory. A flush syncs dirty
+pages. Force-unit-access writes persist just their requested bytes. The
+test disconnects the disk after acknowledging a selected volatile write,
+stops the guest and reboots from the retained image. It alternates key
+writes and voter changes. Every acknowledged key must survive. If the
+client missed a reply, all replicas must agree on the recovered outcome.
+The test uses a private 64 MiB image with no host filesystem mounted in
+the guest.
 
 ## Recovery after a crash
 
