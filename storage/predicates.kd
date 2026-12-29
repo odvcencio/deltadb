@@ -15,6 +15,25 @@ func SqlDistinct(aNull: bool, bNull: bool, different: bool) -> bool {
     return aNull != bNull || (!aNull && !bNull && different)
 }
 
+func SqlProjectedNull(absent: bool, stored: bool) -> bool {
+    return absent || stored
+}
+
+func SqlCountHit(star: bool, absent: bool, stored: bool) -> bool {
+    return star || !SqlProjectedNull(absent,stored)
+}
+
+verify "outer_projection"(absent: bool, stored: bool, otherNull: bool, different: bool) {
+    let missing = SqlProjectedNull(absent,stored)
+    let present = SqlCountHit(false,absent,stored)
+    verify.invariant(!absent || missing,"an unmatched row has only null right columns")
+    verify.invariant(absent || missing == stored,"a matched row keeps each cell's own null bit")
+    verify.invariant(present == !missing,"COUNT(column) agrees with IS NOT NULL")
+    verify.invariant(!absent || !present,"COUNT(column) skips unmatched right rows")
+    verify.invariant(SqlCountHit(true,absent,stored),"COUNT(*) includes every retained pair")
+    verify.invariant(!absent || SqlDistinct(missing,otherNull,different) == !otherNull,"an unmatched cell is distinct exactly from a present operand")
+}
+
 verify "three_valued_logic"(a: bool, na: bool, b: bool, nb: bool) {
     let invalid = (a && na) || (b && nb)
     let yes = SqlBoth(a,b)
