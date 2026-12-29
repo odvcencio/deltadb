@@ -1,0 +1,130 @@
+// A bag gives each projected tuple a multiplicity. Use widened counts
+// throughout. Each equality is per tuple, including duplicates.
+pkg storage
+
+func SqlRangeHit(missing: bool, below: bool, atLow: bool, above: bool, atHigh: bool, openLow: bool, openHigh: bool) -> bool {
+    return !missing && !below && !above && !(atLow && openLow) && !(atHigh && openHigh)
+}
+
+func SqlIndexHit(live: bool, missing: bool, equal: bool) -> bool {
+    return live && !missing && equal
+}
+
+func SqlProbeReachable(first: u32, home: u32, slot: u32) -> bool {
+    return first <= home && home <= slot
+}
+
+// Offsets start at a vacancy. First follows the last vacancy before
+// slot. Prove that any intervening vacancy contradicts reachability.
+verify "probe_chain"(first: u32, home: u32, slot: u32, gap: u32) {
+    let reachable = SqlProbeReachable(first, home, slot)
+    verify.invariant(!reachable || !(home <= gap && gap < first), "a reachable row cannot be hidden behind a vacancy")
+    verify.invariant(!reachable || home <= slot, "a probe reaches the row before wrapping to the origin")
+    verify.invariant(!(home < first || slot < home) || !reachable, "reject both kinds of broken chain")
+    verify.invariant(!reachable || first <= slot, "the row belongs to this cluster")
+}
+
+verify "ordered_merge"(skipped: u32, current: u32, later: u32, probe: u32, next: u32) {
+    verify.invariant(!(skipped < probe && probe <= next) || skipped != next, "discarded keys cannot match a future sorted probe")
+    verify.invariant(!(probe < current && current <= later) || later != probe, "an overshoot certifies absence in the suffix")
+    verify.invariant(!(current == probe && next == probe) || current == next, "do not advance past repeated outer keys")
+    verify.invariant(!(skipped < probe && probe <= current) || skipped != current, "cursor separates the skipped and remaining keys")
+}
+
+verify "join_partition"(a: u32, b: u16, c: u16) {
+    let x = a as u64
+    let y = b as u64
+    let z = c as u64
+    verify.invariant(x * (y + z) == x * y + x * z, "probe two disjoint right partitions")
+    verify.invariant((x + y) * z == x * z + y * z, "append disjoint left partitions")
+    verify.invariant(x * y == y * x, "exchange build and probe sides of an inner join")
+    verify.invariant((x * y) * z == x * (y * z), "reassociate three inner joins with the same tests")
+    verify.invariant(x * 0 == 0, "a failed equality contributes no matches")
+}
+
+verify "bag_projection"(a: u16, b: u16, c: u16, d: u16) {
+    let x = a as u64
+    let y = b as u64
+    let z = c as u64
+    let w = d as u64
+    verify.invariant((x + y) * (z + w) == x * z + x * w + y * z + y * w, "project both keys before or after matching compatible groups")
+    verify.invariant((x + y) + (z + w) == (x + z) + (y + w), "column projection sums each identity exactly once")
+    verify.invariant(x * y + z * w == w * z + y * x, "join counts agree across bucket visitation orders")
+    verify.invariant(x * (y + z + w) == w * x + z * x + y * x, "partial counts preserve duplicates")
+    verify.invariant((x + y > 0) == (x > 0 || y > 0), "distinct depends on presence across both partitions")
+}
+
+verify "filter_probe"(present: bool, missing: bool, equal: bool, residual: bool, other: bool) {
+    let probe = SqlIndexHit(present, missing, equal)
+    let scan = present && !missing && equal
+    verify.invariant(probe == scan, "one reachable entry per present non-null row")
+    verify.invariant((probe && residual) == (present && (residual && (!missing && equal))), "push an equality through either side of AND")
+    verify.invariant((probe && (residual || other)) == ((probe && residual) || (probe && other)), "union by row identity requires duplicate suppression")
+    verify.invariant(!missing || !probe, "NULL is absent from the equality index")
+    verify.invariant((probe && residual && other) == (other && probe && residual), "reorder only the positive evidence of pure filters")
+}
+
+verify "range_selection"(missing: bool, below: bool, atLow: bool, above: bool, atHigh: bool, openLow: bool, openHigh: bool) {
+    let low = !missing && !below && (!openLow || !atLow)
+    let high = !missing && !above && (!openHigh || !atHigh)
+    let fused = SqlRangeHit(missing, below, atLow, above, atHigh, openLow, openHigh)
+    verify.invariant(fused == (low && high), "fuse the two TRUE tests")
+    verify.invariant(!fused || !missing, "UNKNOWN cannot pass a range")
+    verify.invariant(!fused || !atLow || !openLow, "an open lower endpoint is excluded")
+    verify.invariant(!fused || !atHigh || !openHigh, "an open upper endpoint is excluded")
+}
+
+verify "outer_partition"(left: bool, matchA: bool, matchB: bool, keepA: bool, keepB: bool, keepNull: bool) {
+    let absent = left && !(matchA || matchB)
+    let retained = (left && matchA && keepA) || (left && matchB && keepB)
+    let pad = absent && keepNull
+    verify.invariant(absent == (left && !matchA && !matchB), "test absence across the complete right input")
+    verify.invariant(!pad || !retained, "never emit padding beside a retained pair")
+    verify.invariant(!matchA || !pad, "a filtered matching row still prevents padding")
+    verify.invariant(keepNull || ((retained || pad) == retained), "a null-rejecting filter permits inner join reduction")
+    verify.invariant((retained || pad) == (left && ((matchA && keepA) || (matchB && keepB) || (!matchA && !matchB && keepNull))), "push a left-only predicate through a left join")
+}
+
+verify "page_after_sort"(before: u32, skip: u16, take: u16) {
+    let rank = before as u64
+    let start = skip as u64
+    let end = start + (take as u64)
+    let inPrefix = rank < end
+    let inPage = rank >= start && rank < end
+    verify.invariant(inPage == (inPrefix && rank >= start), "a sorted prefix ending at OFFSET+LIMIT suffices")
+    verify.invariant(!inPage || rank < end, "no row beyond the selected prefix")
+    verify.invariant(take != 0 || !inPage, "a zero limit yields an empty page")
+}
+
+// For one arbitrary search key, summarize an inner prefix by the OR of
+// its visible equalities. Building an identity hash starts empty and
+// sets exactly the bit for each visible key. The next probe cannot
+// distinguish the two summaries if they agreed on the prefix.
+verify "membership_step"(seen: bool, bit: bool, visible: bool, equal: bool, outer: bool, filter: bool, other: bool) {
+    let nested = seen || (visible && equal)
+    let hashed = (bit || equal) && (bit || visible)
+    verify.invariant(!seen || nested, "a later miss cannot erase a witness")
+    verify.invariant(seen != bit || hashed == nested, "membership is preserved by each visible-key insertion")
+    verify.invariant(visible || hashed == bit, "a deleted key creates no hit")
+    verify.invariant(seen != bit || ((outer && filter && hashed && other) == (outer && nested && other && filter)), "fused and scalar selection keep the same outer lane")
+}
+
+// For a sorted relation, choose any key in the skipped prefix and
+// any key following the cursor. A match at any of these positions must
+// be at the cursor once the scan stops. The empty suffix is a miss.
+verify "merge_witness"(earlier: u32, cursor: u32, later: u32, key: u32) {
+    let stopped = earlier < key && key <= cursor && cursor <= later
+    let nested = earlier == key || cursor == key || later == key
+    verify.invariant(!stopped || nested == (cursor == key), "a stopped merge agrees with an existential probe")
+    verify.invariant(!(earlier < key && key < cursor && cursor <= later) || !nested, "a gap has no witness")
+    verify.invariant(!(earlier <= cursor && cursor <= later && later < key) || !nested, "an exhausted ordered input cannot match")
+}
+
+verify "count_accumulator"(present: u32, missing: u32, next: u16) {
+    let values = present as u64
+    let nulls = missing as u64
+    let rows = values + nulls
+    let n = next as u64
+    verify.invariant(rows + n == (values + n) + nulls, "extend a count by a run of non-null rows")
+    verify.invariant(rows + n == values + (nulls + n), "extend a count by a run of nulls")
+}

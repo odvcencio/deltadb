@@ -504,6 +504,22 @@ args main.field out,p,sqlCell[0..size]
 5 return 5
 
 # Resolve and validate the full filter before choosing a candidate set.
+check storage.TblSelectIntRange
+args storage.SqlRangeHit missing,v<low,v==low,v>high,v==high,openLow,openHigh
+0 call.storage.SqlRangeHit 1
+1 let.hit=SqlRangeHit(missing,v<low,v==low,v>high,v==high,openLow,openHigh) 2
+2 yes.hit 3
+2 not.hit 0
+3 set.out[kept]=rasu32 4
+4 set.kept=kept+1 0
+0 return 0
+
+check main.rangeRows
+args storage.TblSelectIntRange tid,col,low,high,openLow,openHigh,queryRows
+0 call.storage.TblSelectIntRange 1
+0 return 0
+1 return 1
+
 check main.whereRows
 args main.compileWhere s,tid,-1
 args main.candidate tid
@@ -515,7 +531,13 @@ args main.matches rowasi32,-1
 1 ok.main.candidate 2
 2 call.storage.TblSelectNull 3
 2 call.storage.TblSelectEq 4
-2 call.storage.TblScan 4
+args main.rangeRows tid
+2 call.main.rangeRows 9
+9 let.ranged=rangeRows(tid) 10
+10 yes.ranged>=0 11
+10 not.ranged>=0 12
+11 return 11
+12 call.storage.TblScan 4
 4 ok.main.matches 7
 7 let.hit=matches(rowasi32,-1)? 8
 8 yes.hit 5
@@ -642,10 +664,23 @@ args storage.IdxLookup i,where_val,out_rows
 1 return 1
 2 return 2
 
+# Publish only a candidate whose non-null rows are all reachable once.
+check storage.TblCreateIndex
+args storage.indexComplete i
+0 guard.storage.indexComplete 1
+1 set.g_tbl.indexes=i+1 2
+0 return 0
+2 return 2
+
+check storage.indexComplete
+args storage.SqlProbeReachable firstasu32,startasu32,offsetasu32
+0 guard.storage.SqlProbeReachable 0
+0 return 0
+
 check storage.IdxLookup
-args storage.SqlEqualHit TblIsNull(rasi32,g_tbl.idx_col[iid]asi32),false,TblEqual(tbl_cell(r,g_tbl.idx_col[iid]asusize),key)
+args storage.SqlIndexHit tbl_live(r,g_tbl.idx_tbl[iid]asi32),TblIsNull(rasi32,g_tbl.idx_col[iid]asi32),TblEqual(tbl_cell(r,g_tbl.idx_col[iid]asusize),key)
 0 let.key=cellKey(g_tbl.idx_tbl[iid]asi32,g_tbl.idx_col[iid]asi32,val,scratch) 1
-1 call.storage.SqlEqualHit 1
+1 call.storage.SqlIndexHit 1
 0 return 0
 1 return 1
 

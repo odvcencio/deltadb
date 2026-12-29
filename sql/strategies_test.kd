@@ -1,0 +1,86 @@
+pkg sql
+
+import deltadb.storage
+
+// MVCC keys are unique. Duplicate outer rows may still probe a key
+// many times, and the join must retain every matching outer identity.
+func compareProbes(ts: u64) {
+    for j in 0..3 {
+        g_qir.join_ops[j] = (j + 4) as u32
+        qir_build_inner(j, 5, ts)
+    }
+    for key in 0..1024 {
+        storage.MvccGetAsOf(5, key as u64, ts)
+        let present = storage.MvccLastFound()
+        for j in 0..3 {
+            assert(qir_probe(j, key as u32) == present)
+            assert(qir_probe(j, key as u32) == present)
+        }
+    }
+    // Merge requires ascending outer keys. Hash and nested probes do not.
+    for k in 0..1024 {
+        let key = (k * 379 + 91) % 1024
+        storage.MvccGetAsOf(5, key as u64, ts)
+        let present = storage.MvccLastFound()
+        assert(qir_probe(0, key as u32) == present && qir_probe(2, key as u32) == present)
+    }
+    var query: QirQuery
+    query.table_id = 1
+    query.join_count = 1
+    query.join_tables[0] = 5
+    query.as_of_hlc = ts
+    for op in 4..7 {
+        g_qir_count = 0
+        g_qir.join_ops[0] = op as u32
+        qir_build_inner(0, 5, ts)
+        for block in 0..32 {
+            qir_batch(&query, block * 32, ts)
+        }
+        var n: u32
+        for key in 0..1024 {
+            let val = storage.MvccGetAsOf(1, key as u64, ts)
+            if !storage.MvccLastFound() {
+                continue
+            }
+            storage.MvccGetAsOf(5, key as u64, ts)
+            if !storage.MvccLastFound() {
+                continue
+            }
+            assert(n < QirOutCount() && QirOutID(n) == key as u64 && QirOutVal(n) == val as i64)
+            n += 1
+        }
+        assert(n == QirOutCount())
+    }
+}
+
+test "hash, ordered merge and nested joins match every visible MVCC key" {
+    QirSeedDemo()
+    assert(storage.MvccGetAsOf(5, 1, 0xffffffffffffffffu64) == 10)
+    let snapshot = storage.MvccLastHlc()
+    assert(snapshot > 0)
+    compareProbes(snapshot)
+    var query: QirQuery
+    query.table_id = 1
+    query.join_count = 1
+    query.join_tables[0] = 5
+    query.cache_ttl_ms = 100
+    query.covering = true
+    assert(QirExec(&query, 1) == 64 && !QirLastCacheHit())
+    assert(QirExec(&query, 2) == 64 && QirLastCacheHit())
+    let tx = storage.MvccTxBegin(10)
+    assert(tx >= 0)
+    for k in 0..8 {
+        assert(storage.MvccTxDelete(tx, 5, (k * 8 + 1) as u64, 10) == 0)
+    }
+    assert(storage.MvccTxPut(tx, 5, 0, 7, 10) == 0 && storage.MvccTxPut(tx, 5, 1023, 9, 10) == 0)
+    assert(storage.MvccTxCommit(tx, 10) > 0)
+    assert(storage.MvccGetAsOf(5, 1023, 0xffffffffffffffffu64) == 9)
+    let changed = storage.MvccLastHlc()
+    assert(changed > snapshot)
+    assert(QirExec(&query, 11) == 56 && !QirLastCacheHit())
+    assert(QirExec(&query, 12) == 56 && QirLastCacheHit())
+    compareProbes(snapshot)
+    compareProbes(changed)
+    query.as_of_hlc = snapshot
+    assert(QirExec(&query, 13) == 64 && !QirLastCacheHit())
+}

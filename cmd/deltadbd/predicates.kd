@@ -340,6 +340,34 @@ func candidate(tid: i32) -> usize ! StmtErr {
     return stack[0]
 }
 
+// Recognize only a single bound, or two opposed bounds on the same
+// signed integer column. The complete program has already passed the
+// stack check. A negative result asks the caller to do a normal scan.
+func rangeRows(tid: i32) -> i32 {
+    if terms != 1 && (terms != 3 || program[2].op != OP_AND) { return -1 }
+    let col = program[0].col
+    var low: i64 = -9223372036854775807i64-1
+    var high: i64 = 9223372036854775807i64
+    var openLow: bool
+    var openHigh: bool
+    var lower: bool
+    var upper: bool
+    for j in 0..min(terms,2) {
+        let term = program[j]
+        if term.col != col || term.oid != 20 || term.other >= 0 || term.missing { return -1 }
+        if !lower && (term.op == OP_GT || term.op == OP_GE) {
+            low = term.integer
+            openLow = term.op == OP_GT
+            lower = true
+        } else if !upper && (term.op == OP_LT || term.op == OP_LE) {
+            high = term.integer
+            openHigh = term.op == OP_LT
+            upper = true
+        } else { return -1 }
+    }
+    return storage.TblSelectIntRange(tid,col,low,high,openLow,openHigh,queryRows)
+}
+
 func whereRows(s: []u8, tid: i32) -> usize ! StmtErr {
     compileWhere(s,tid,-1)?
     let seed = candidate(tid)?
@@ -353,7 +381,14 @@ func whereRows(s: []u8, tid: i32) -> usize ! StmtErr {
         probeColumn = ins.col
         count = storage.TblSelectEq(tid,ins.col,operands[ins.start..ins.end],queryRows) as usize
         if terms == 1 { return count }
-    } else { count = storage.TblScan(tid,queryRows) }
+    } else {
+        let ranged = rangeRows(tid)
+        if ranged >= 0 {
+            probeColumn = -2
+            return ranged as usize
+        }
+        count = storage.TblScan(tid,queryRows)
+    }
     var kept: usize
     for j in 0..count {
         let row = queryRows[j]

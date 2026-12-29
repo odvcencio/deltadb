@@ -1,0 +1,56 @@
+# Use the same version timestamp and table on both physical paths.
+# Hash buckets are initialized even on misses. Ordered vectors append
+# one key per visible version. Reset the merge cursor on each build.
+check sql.qir_build_inner
+args storage.MvccGetAsOf t,kasu64,ts
+0 set.g_qir.inner_size[j]=0 1
+1 set.g_qir.cursor[j]=0 2
+2 call.storage.MvccGetAsOf 3
+3 set.g_qir.inner_keys[base+k]=0 4
+4 call.storage.MvccLastFound 5
+5 set.g_qir.inner_keys[base+k]=1 2
+5 call.storage.MvccGetAsOf 3
+3 call.storage.MvccLastFound 6
+6 set.g_qir.inner_keys[base+g_qir.inner_size[j]]=kasu32 7
+7 set.g_qir.inner_size[j]=g_qir.inner_size[j]+1 2
+6 call.storage.MvccGetAsOf 3
+2 return 2
+5 return 5
+6 return 6
+
+# Merge skips only strictly smaller keys. The first possible match
+# remains available to the next outer row.
+check sql.qir_probe
+0 let.current=g_qir.inner_keys[base+g_qir.cursor[j]] 1
+1 yes.current>=key 2
+1 not.current>=key 3
+3 set.g_qir.cursor[j]=g_qir.cursor[j]+1 0
+2 return 2
+0 return 0
+
+# Refine the same lane through all joins. Reject any write that
+# re-enables it in the probe loop.
+check sql.qir_batch
+args sql.qir_probe j,qir_join_key(t,base+i)asu32
+args sql.qir_filter q,k,v
+args storage.MvccGetAsOf q.table_id,kasu64,ts
+0 call.storage.MvccGetAsOf 1
+1 call.storage.MvccLastFound 0
+0 set.g_qir.selected[lane]=0 2
+2 call.sql.qir_filter 3
+3 set.g_qir.selected[lane]=1 0
+2 set.g_qir.selected[lane]=0 2
+3 set.g_qir.selected[lane]=0 2
+2 call.storage.MvccGetAsOf 1
+3 call.storage.MvccGetAsOf 1
+0 call.sql.qir_probe 4
+2 call.sql.qir_probe 4
+3 call.sql.qir_probe 4
+4 set.g_qir.selected[i]=0 5
+4 call.sql.qir_probe 4
+5 call.sql.qir_probe 4
+0 return 0
+2 return 2
+3 return 3
+4 return 4
+5 return 5
