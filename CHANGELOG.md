@@ -2,6 +2,26 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## [0.7.0] - 2026-12-29
+
+### Breaking Changes
+
+- Servers write WAL kind 13 for new table writes (including inside transactions and SQL dump imports) and TBS1 snapshot version 3 when a snapshot holds SQL `NULL` values or explicit required non-key columns (#21). Older servers cannot read the new records or images; upgrade all replicas together before accepting writes. Existing empty-text cells are not converted to `NULL`, and historical WAL kind 7 and snapshot formats 1 and 2 continue to replay/decode.
+
+### Added
+
+- SQL `NULL` handling distinct from empty text across table storage, `IS NULL` / `IS NOT NULL`, equality, joins, sorting, required-column `NOT NULL` checks (`23502`), and PGWire extended-query prepared parameters (#21).
+- Vectorized covering aggregates (`SUM` and `COUNT`) over compact visible projections (#13).
+- Bounded WAL batch replication (`--raft-batch 1..64`, default `16`) with per-peer prefix backtracking, rotating snapshot transfer turns, and live catch-up metrics in `INFO` and `SHOW deltadb.status` (#14, #15, #19).
+- Joint-consensus voter changes within a fixed 2-to-5-node roster via `--raft-voters` and `RAFT.VOTERS` (#17).
+- Formal verification suites: `storage/raft_safety.kd` (58 invariants), `storage/raft_refinement.kd` (39 invariants), `storage/raft_progress.kd` (24 invariants), `storage/values.kd` (41 invariants), `tests/deltadb_verify.kd` (19 invariants), `tests/server.protocol` (47 handler functions), and native safety/history/schedule/liveness/power-cut tests (#16, #18, #19, #20, #21).
+
+### Fixed
+
+- Hardened Raft vote, commit, ballot-term (`lastLogTerm < term`), stale-suffix fencing, snapshot replacement, and election progress guarantees (#16, #18, #19).
+- Settle replicated writes before reporting client success, reject legacy checkpoints unless absent, and replay SQL dump statements with recovery semantics (#20, #21).
+- Stricter 64-bit WAL frame and snapshot size bounds (#21).
+
 ## Unreleased
 
 ### Changed
