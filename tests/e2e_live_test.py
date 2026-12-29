@@ -1181,7 +1181,12 @@ def test_auth(binary, work_dir):
                 pg.close()
             before = rc.info()
             meta = data / "raft_meta.dat"
-            original = meta.read_bytes()
+            # A fresh node creates its vote file on the first durable
+            # term change. Invalid input must not even create the file.
+            def metadata():
+                return meta.read_bytes() if meta.exists() else None
+
+            original = metadata()
             args = (1, before["term"] + 10, 2, 0, 0, 0, b"")
             frame = raft_frame(*args, version=2)
             tag = hmac.digest(secret, frame, "sha256")
@@ -1198,7 +1203,7 @@ def test_auth(binary, work_dir):
                         assert sock.recv(1) == b""
                     except ConnectionResetError:
                         pass
-                assert rc.info() == before and meta.read_bytes() == original
+                assert rc.info() == before and metadata() == original
             with socket.create_connection(("127.0.0.1", srv.raft_port), timeout=3) as sock:
                 sock.sendall(frame + tag)
                 reply = bytearray()
@@ -1211,6 +1216,9 @@ def test_auth(binary, work_dir):
                 assert len(reply) == 89 and reply[4:6] == b"\x02\x04" and reply[56] == 1
                 assert hmac.compare_digest(reply[57:], hmac.digest(secret, reply[:57], "sha256"))
             assert rc.info()["term"] == args[1]
+            persisted = meta.read_bytes()
+            assert len(persisted) == 32 and struct.unpack_from("<QQ", persisted, 8) == args[1:3]
+            assert struct.unpack_from("<I", persisted, 28)[0] == crc32c(persisted[:28])
             rc.close()
         finally:
             srv.kill()

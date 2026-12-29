@@ -55,8 +55,19 @@ round's target index and term can count toward quorum.
 
 A peer that rejects the batch opcode at the same previous index gets
 single entries for the rest of the term. A shorter prefix hint can move
-the next probe back. A timeout never advances the peer. The WAL and
-snapshot file formats stay the same.
+the next probe back. If the follower ran `SAVE` after a lost reply,
+it can return its committed index and term. The leader checks that
+position against its retained log, then probes again. A hint never
+counts toward quorum. A timeout leaves the cursor unchanged.
+
+Each outbound peer request shares one 200 ms budget across connect,
+send and receive. A rejected ballot preserves the election deadline.
+A new leader writes a current-term no-op after the first term, even
+when its own log is fully committed. This resolves an unpublished
+suffix on a returning replica without waiting for another client
+write. A heartbeat alone preserves the suffix. Use the published log
+position to wait for replication, since elections and voter changes
+can advance it without adding a key.
 
 Read `INFO` over RESP or run `SHOW deltadb.status` over PostgreSQL.
 These counters cover all peers since server startup.
@@ -170,29 +181,44 @@ without `--raft-voters` keeps its existing wire and storage formats.
 This command changes voting rights within the roster. It cannot add an
 address or migrate an existing fixed-membership directory.
 
-## Verify replication safety
+## Verify replication safety and progress
 
 Use a standalone compiler that includes [Kuda #286](https://github.com/odvcencio/kuda/pull/286).
 From the project root, choose a fresh path for the test disk.
 
 ```sh
 kuda verify --json storage/raft_safety.kd
+kuda verify --json storage/raft_refinement.kd
+kuda verify --json storage/raft_progress.kd
 kuda verify --json tests/deltadb_verify.kd
 kuda run tests/native_safety -- ./new-test-disk
 kuda run tests/native_histories
 kuda run tests/native_schedules
+kuda run tests/native_liveness
 kuda test ./raft
 kuda build -o deltadbd ./cmd/deltadbd
 python3 tests/replication_safety_test.py ./deltadbd
 python3 tests/joint_consensus_test.py ./deltadbd
+python3 tests/progress_live_test.py ./deltadbd
 ```
 
-The verifier checks 58 invariants in 21 blocks in
-[raft_safety.kd](storage/raft_safety.kd). The server and the WAL writer
-call the same vote, reply, commit and configuration predicates. The
-proofs cover unsigned positions and terms, single votes, quorum
-intersection, ordered membership transitions and the prefix that must
-survive a crash.
+The three replication files contain 121 invariants in 39 blocks.
+
+| Kuda source | Invariants | What they check |
+|---|---:|---|
+| [raft_safety.kd](storage/raft_safety.kd) | 58 | Terms, votes, quorums, membership transitions and crash recovery |
+| [raft_refinement.kd](storage/raft_refinement.kd) | 39 | Published state, replay, evidence for a commit and client confirmation |
+| [raft_progress.kd](storage/raft_progress.kd) | 24 | Election deadlines, retry order, checkpoint hints and term barriers |
+
+The [server](cmd/deltadbd/refinement.kd) checks the replicated state at
+startup and database lock handoffs, including both sides of an outbound
+request. The lock can pass to another handler while a peer replies.
+A local commit must match the election and quorum for this term.
+A follower can publish only through the smaller of the received
+commit position and the prefix it matched. Recovery and live delivery
+share an application cursor. A mismatch stops successful responses.
+Both PostgreSQL and RESP check the proposal position before reporting
+a confirmed write.
 
 A candidate must report a last log term strictly below the election
 term. A follower rejects an impossible ballot before it changes its
@@ -213,14 +239,38 @@ of these replicas and possible election certificates across 7,266
 states. Of those combinations, 115,125 use ballots from earlier views
 only. It keeps each possible certificate intact when paths meet. The
 separate three-node log model checks 353,148 histories of four terms.
+After client traffic stops, it checks 793,074 eligible winners. In
+192,450 of those elections a peer holds an unpublished suffix beyond
+the winner’s fully committed log.
 
 The single-position model has no bound on message deliveries or
 successive voter changes. The term argument uses induction on earlier
 leaders. It assumes unique IDs, crash-only failures, log matching,
 retention of durable entries by matching appends and storage that
-honors syncs and atomic rename. The tests do not establish liveness
-or prove that every network or filesystem execution of the server
-implements that model.
+honors syncs and atomic rename.
+
+### When progress is possible
+
+The [liveness model](tests/native_liveness) checks 535,788 completed
+probe turns. Search moves toward a matching prefix, a batch can fall
+back to single entries once per term, and a matched peer moves toward
+a fixed target. Timeouts can leave a turn unchanged.
+
+The model also checks all 30,752 combinations of voter sets and
+available peers on a five-node roster. It works backward from a
+confirmed write through the possible election and handoff paths.
+Of those combinations, 7,266 have the required majorities, including
+6,880 voter changes. Either the leader stays eligible or a replacement
+must be able to win and publish an entry in its own term.
+
+These results assume fair scheduling, a fresh candidate with time to
+win, a stable target, working storage, room in the log and counters,
+and eventually timely replies from each required quorum in the same
+round. Alternating minorities, a permanent partition or repeated power
+loss can prevent completion. The verifier proves the stated Kuda
+predicates. The finite models and runtime checks leave the compiler,
+scheduler, operating system, and the full SQL and RESP implementations
+outside the formal proof.
 
 ### Cut power to a disposable three-node guest
 
