@@ -17,7 +17,7 @@ struct SortKey {
 }
 
 struct RowOrder {
-    keys: [32]SortKey,
+    keys: [64]SortKey,
     count: usize,
     joined: bool,
 }
@@ -27,7 +27,11 @@ func presentOrder(a: i32, b: i32, col: i32, oid: u32) -> i32 {
     if oid == 25 { return storage.TblCompareText(a,b,col) }
     let x = storage.TblCellView(a,col)
     let y = storage.TblCellView(b,col)
-    if x.len == 0 || y.len == 0 { return storage.TblCompareText(a,b,col) }
+    return compareTyped(x,y,oid)
+}
+
+func compareTyped(x: []u8, y: []u8, oid: u32) -> i32 {
+    if x.len == 0 || y.len == 0 { return (x.len as i32)-(y.len as i32) }
     if oid == 16 { return (booleanValue(x)-booleanValue(y)) as i32 }
     let left = decimal(x) ?? 0.0f32
     let right = decimal(y) ?? 0.0f32
@@ -103,19 +107,21 @@ func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | D
     if take(s,b"order") {
         if !take(s,b"by") { fail StmtErr.Syntax }
         while true {
-            if order.count == order.keys.len { fail StmtErr.TooLong }
+            if order.count == 32 { fail StmtErr.TooLong }
             var key: SortKey
             let token = nextToken(s)
-            let name = stripQual(token)
-            var tid = left
-            if token.len != name.len {
-                tid = storage.TblFind(token[0..token.len-name.len-1])
-                if tid < 0 || (tid != left && tid != right) { fail StmtErr.NoTable }
-            } else if storage.TblFindCol(left,name) < 0 { tid = right }
-            key.col = storage.TblFindCol(tid,name)
-            if key.col < 0 { fail StmtErr.NoColumn }
-            key.right = tid == right
-            key.oid = storage.TblColPgOid(tid,key.col)
+            if right >= 0 {
+                let field = joinColumn(left,right,token)?
+                key.col = field.col
+                key.right = field.right
+                key.oid = storage.TblColPgOid(field.tid,field.col)
+            } else {
+                let name = stripQual(token)
+                if token.len != name.len && storage.TblFind(token[0..token.len-name.len-1]) != left { fail StmtErr.NoTable }
+                key.col = storage.TblFindCol(left,name)
+                if key.col < 0 { fail StmtErr.NoColumn }
+                key.oid = storage.TblColPgOid(left,key.col)
+            }
             key.descending = take(s,b"desc")
             if !key.descending { take(s,b"asc") }
             key.nullsFirst = key.descending
@@ -155,13 +161,17 @@ func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | D
 }
 
 func countReply(mut out: []mut u8, star: bool, col: i32, n: usize, visible: bool) -> usize ! DbErr {
+    var hits: u64
+    for j in 0..n {
+        if storage.SqlCountHit(star,false,storage.TblIsNull(queryRows[j] as i32,col)) { hits += 1 }
+    }
+    return sendCount(out,hits,visible)?
+}
+
+func sendCount(mut out: []mut u8, hits: u64, visible: bool) -> usize ! DbErr {
     if out.len < 128 { fail DbErr.ReplyTooLarge }
     let start = wire.PgwEncodeRowDesc1Col(b"count",20,out)
     if !visible { return selected(out,start,0) }
-    var hits: u64
-    for j in 0..n {
-        if star || !storage.TblIsNull(queryRows[j] as i32,col) { hits += 1 }
-    }
     let end = numeric(out,beginRow(out,start,68,1),hits)
     be(out,start+1,end-start-1)
     return selected(out,end,1)

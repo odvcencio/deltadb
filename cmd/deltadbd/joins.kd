@@ -1,0 +1,274 @@
+// Resolve both sides before scanning. A null-extended right row is -1.
+// Keep row identities paired until the last result column is written.
+pkg main
+
+import (
+    deltadb.storage
+    std.sort
+)
+
+struct BoundColumn {
+    tid: i32,
+    col: i32,
+    right: bool,
+}
+
+func bindColumn(left: i32, right: i32, token: []u8) -> BoundColumn ! StmtErr {
+    var field: BoundColumn
+    field.tid = left
+    field.col = storage.TblFindCol(left,token)
+    if right < 0 { return field }
+    let name = stripQual(token)
+    if name.len != token.len {
+        let table = storage.TblFind(token[0..token.len-name.len-1])
+        if table != left && table != right { fail StmtErr.NoTable }
+        field.tid = table
+        field.col = storage.TblFindCol(table,name)
+        field.right = table == right
+        if field.col < 0 { fail StmtErr.NoColumn }
+    } else {
+        let col = storage.TblFindCol(right,name)
+        if col >= 0 {
+            if field.col >= 0 { fail StmtErr.NoColumn }
+            field.tid = right
+            field.col = col
+            field.right = true
+        }
+    }
+    return field
+}
+
+func joinColumn(left: i32, right: i32, token: []u8) -> BoundColumn ! StmtErr {
+    let field = bindColumn(left,right,token)?
+    if field.col < 0 { fail StmtErr.NoColumn }
+    return field
+}
+
+struct Projection {
+    fields: [64]BoundColumn,
+    count: usize,
+}
+
+func expandTable(mut p: &mut Projection, tid: i32, right: bool) -> void ! StmtErr {
+    for i in 0..32 {
+        if storage.TblColPgOid(tid,i as i32) == 0 { break }
+        if p.count == p.fields.len { fail StmtErr.TooLong }
+        p.fields[p.count].tid = tid
+        p.fields[p.count].col = i as i32
+        p.fields[p.count].right = right
+        p.count += 1
+    }
+}
+
+func projectJoin(s: []u8, start: usize, left: i32, right: i32, star: bool, counting: bool, mut p: &mut Projection) -> void ! StmtErr {
+    if star {
+        if !counting {
+            expandTable(p,left,false)?
+            expandTable(p,right,true)?
+        }
+        return
+    }
+    let saved = cursor
+    cursor = start
+    while true {
+        let token = nextToken(s)
+        if !quoted && token.len > 2 && token[token.len-2] == 46 && token[token.len-1] == 42 {
+            if counting { fail StmtErr.Syntax }
+            let table = storage.TblFind(token[0..token.len-2])
+            if table != left && table != right { fail StmtErr.NoTable }
+            expandTable(p,table,table == right)?
+        } else {
+            if p.count == p.fields.len { fail StmtErr.TooLong }
+            p.fields[p.count] = joinColumn(left,right,token)?
+            p.count += 1
+        }
+        if !take(s,b",") { break }
+    }
+    cursor = saved
+}
+
+func filterJoin(s: []u8, left: i32, right: i32, n: usize) -> usize ! StmtErr {
+    compileWhere(s,left,right)?
+    // Validate the complete stack even if the join is empty. Filtering a
+    // left join before it has produced its null rows changes the answer.
+    let _checked = candidate(-1)?
+    var kept: usize
+    for j in 0..n {
+        let a = joinLeft[j]
+        let b = joinRight[j]
+        let hit = matches(a as i32,b)?
+        if hit {
+            joinLeft[kept] = a
+            joinRight[kept] = b
+            kept = kept+1
+        }
+    }
+    return kept
+}
+
+func distinctJoin(p: &Projection, n: usize) -> usize ! DbErr {
+    if n < 2 { return n }
+    var order: RowOrder
+    order.joined = true
+    order.count = p.count
+    for j in 0..p.count {
+        let field = p.fields[j]
+        order.keys[j].right = field.right
+        order.keys[j].col = field.col
+        order.keys[j].oid = storage.TblColPgOid(field.tid,field.col)
+    }
+    for j in 0..n { positions[j] = j as u32 }
+    if !sort.StableSortBy(&order,positions[0..n],sortScratch[0..n]) { fail DbErr.Full }
+    // Mark representatives before changing either input to the comparator.
+    for j in 0..n {
+        sortScratch[positions[j]] = 0
+        if j == 0 || compareProjection(&order,positions[j-1],positions[j]) != 0 {
+            sortScratch[positions[j]] = 1
+        }
+    }
+    var kept: usize
+    for j in 0..n {
+        if sortScratch[j] != 0 {
+            joinLeft[kept] = joinLeft[j]
+            joinRight[kept] = joinRight[j]
+            kept += 1
+        }
+    }
+    return kept
+}
+
+func joinedRow(field: BoundColumn, pos: usize) -> i32 {
+    if field.right { return joinRight[pos] }
+    return joinLeft[pos] as i32
+}
+
+func joinedCount(star: bool, field: BoundColumn, n: usize) -> u64 {
+    if star { return n as u64 }
+    var hits: u64
+    for j in 0..n {
+        let row = joinedRow(field,j)
+        let present = storage.SqlCountHit(star,row < 0,storage.TblIsNull(row,field.col))
+        if present { hits = hits+1 }
+    }
+    return hits
+}
+
+func joinedReply(mut out: []mut u8, cols: &Projection, n: usize) -> usize ! DbErr {
+    if 7 + cols.count*128 + 64 > out.len { fail DbErr.ReplyTooLarge }
+    var p = beginRow(out,0,84,cols.count)
+    for j in 0..cols.count {
+        let field = cols.fields[j]
+        p = column(out,p,storage.TblColumnName(field.tid,field.col),storage.TblColPgOid(field.tid,field.col))
+    }
+    be(out,1,p-1)
+    for pos in 0..n {
+        let r = positions[pos] as usize
+        if p + 7 + cols.count*4 + 64 > out.len { fail DbErr.ReplyTooLarge }
+        let base = p
+        p = beginRow(out,p,68,cols.count)
+        for j in 0..cols.count {
+            let field = cols.fields[j]
+            let row = joinedRow(field,r)
+            p = cellField(out,p,row,field.col)?
+        }
+        be(out,base+1,p-base-1)
+    }
+    return selected(out,p,n)
+}
+
+// A byte lookup cannot match 2.50 to 2.5 or TRUE to 1. For real and
+// boolean keys sort the right row ids by value and find each equal run.
+struct TypedKey {
+    col: i32,
+    oid: u32,
+}
+
+func (key: &TypedKey) less(a: u32, b: u32) -> bool {
+    let x = storage.TblIsNull(a as i32,key.col)
+    let y = storage.TblIsNull(b as i32,key.col)
+    if x || y { return !x && y }
+    return presentOrder(a as i32,b as i32,key.col,key.oid) < 0
+}
+
+func typedJoin(left: i32, lc: i32, right: i32, rc: i32, outer: bool, oid: u32) -> usize ! DbErr {
+    let n = storage.TblScan(left,positions)
+    var m = storage.TblScan(right,queryRows)
+    var key: TypedKey
+    key.col = rc
+    key.oid = oid
+    if !sort.StableSortBy(&key,queryRows[0..m],sortScratch[0..m]) { fail DbErr.Full }
+    while m > 0 && storage.TblIsNull(queryRows[m-1] as i32,rc) { m -= 1 }
+    var count: usize
+    for i in 0..n {
+        let a = positions[i] as i32
+        let first = count
+        if !storage.TblIsNull(a,lc) {
+            var lo: usize
+            var hi = m
+            while lo < hi {
+                let mid = lo + (hi-lo)/2
+                if compareTyped(storage.TblCellView(a,lc),storage.TblCellView(queryRows[mid] as i32,rc),oid) > 0 { lo = mid+1 }
+                else { hi = mid }
+            }
+            while lo < m {
+                let b = queryRows[lo] as i32
+                if compareTyped(storage.TblCellView(a,lc),storage.TblCellView(b,rc),oid) != 0 { break }
+                if count >= positions.len { fail DbErr.ReplyTooLarge }
+                joinLeft[count] = a as u32
+                joinRight[count] = b
+                count += 1
+                lo += 1
+            }
+        }
+        if count == first && outer {
+            if count >= positions.len { fail DbErr.ReplyTooLarge }
+            joinLeft[count] = a as u32
+            joinRight[count] = -1
+            count += 1
+        }
+    }
+    return count
+}
+
+func selectJoin(s: []u8, start: usize, left: i32, outer: bool, explain: bool, star: bool, counting: bool, distinct: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    let right = storage.TblFind(nextToken(s))
+    if right < 0 { fail StmtErr.NoTable }
+    if left == right || !take(s,b"on") { fail StmtErr.Syntax }
+    let a = joinColumn(left,right,nextToken(s))?
+    if !take(s,b"=") { fail StmtErr.Syntax }
+    let b = joinColumn(left,right,nextToken(s))?
+    if a.right == b.right { fail StmtErr.Syntax }
+    var lc = a.col
+    var rc = b.col
+    if a.right { lc = b.col; rc = a.col }
+    let oid = storage.TblColPgOid(left,lc)
+    if oid != storage.TblColPgOid(right,rc) { fail StmtErr.BadType }
+    var cols: Projection
+    projectJoin(s,start,left,right,star,counting,&mut cols)?
+    var n: usize
+    if !explain && !describing {
+        if oid == 16 || oid == 700 {
+            n = typedJoin(left,lc,right,rc,outer,oid)?
+        } else {
+            // Ask for one extra pair so a full result never gets truncated.
+            n = storage.TblSelectJoin(left,lc,right,rc,outer,joinLeft,joinRight) as usize
+            if n > positions.len { fail DbErr.ReplyTooLarge }
+        }
+    }
+    if take(s,b"where") { n = filterJoin(s,left,right,n)? }
+    if distinct { n = distinctJoin(&cols,n)? }
+    if counting {
+        if take(s,b"order") { fail StmtErr.Syntax }
+        let visible = orderRows(s,left,right,1)?
+        if explain { return single(out,b"QUERY PLAN",b"Aggregate",true) }
+        return sendCount(out,joinedCount(star,cols.fields[0],n),visible != 0)?
+    }
+    let size = orderRows(s,left,right,n)?
+    if explain {
+        if oid == 16 || oid == 700 { return single(out,b"QUERY PLAN",b"Sorted Join",true) }
+        var plan: [256]u8
+        let used = storage.TblExplainJoin(left,lc,right,rc,outer,plan)
+        return single(out,b"QUERY PLAN",plan[0..used],true)
+    }
+    return joinedReply(out,&cols,size)?
+}

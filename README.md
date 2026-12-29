@@ -248,7 +248,7 @@ kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 53 functions against
+The [protocol file](tests/server.protocol) checks 56 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -506,6 +506,32 @@ COUNT(column) counts present values and COUNT(DISTINCT column) counts
 different present values. These forms return one 64-bit count, including
 zero for an empty input. The current aggregate form takes one expression
 and has no GROUP BY.
+
+## Select the columns of a join
+
+```sql
+SELECT jobs.id, owners.name
+  FROM jobs LEFT JOIN owners ON owners.id = jobs.owner
+ WHERE owners.name IS NULL OR jobs.score >= 10
+ ORDER BY jobs.id;
+SELECT COUNT(DISTINCT owners.id) FROM jobs JOIN owners ON jobs.owner = owners.id;
+```
+
+For one INNER or LEFT JOIN, give the two names in the equality in
+either order. The keys must have the same type. Qualify a column
+with the table name if both tables have that column. You can list
+columns in any order, use `owners.*` for one side or use `*` for both.
+An absent right row contributes NULL for each of its columns.
+WHERE runs after that step. For example, `WHERE owners.id IS NULL`
+keeps jobs without a match when owners.id is a primary key.
+Use single quotes for text literals.
+
+DISTINCT compares only projected values. COUNT(*) includes unmatched
+left rows. COUNT(owners.id) skips nulls. Integer and text joins can
+use an index on the right key. Boolean and real joins sort by value
+so that 2.50 equals 2.5. The server rejects more than 8,192 pairs
+before filtering or LIMIT. Table aliases, self joins and chained
+joins are outside this syntax.
 
 ## SQL null values and upgrades
 

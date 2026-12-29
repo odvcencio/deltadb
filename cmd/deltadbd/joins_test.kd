@@ -1,0 +1,71 @@
+pkg main
+
+import deltadb.storage
+
+func joinForTest(s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
+    cursor = 0
+    return selectTable(s,-1,false,out)?
+}
+
+test "join projection preserves column order, side and outer nulls" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE l (id INT PRIMARY KEY, x INT, name TEXT)")?
+    applyRecord(13,b"CREATE TABLE r (id INT PRIMARY KEY, x INT, item TEXT)")?
+    applyRecord(13,b"INSERT INTO l VALUES (1,42,'a')")?
+    applyRecord(13,b"INSERT INTO l VALUES (2,NULL,'b')")?
+    applyRecord(13,b"INSERT INTO r VALUES (42,81,'one')")?
+    var out: [2048]u8
+    let n = joinForTest(b"r.item,l.name FROM l LEFT JOIN r ON r.id=l.x ORDER BY l.id",out)?
+    let p = readBE(out,1)+1
+    assert(n > p+32 && out[6] == 2 && out[p] == 68)
+    assert(readBE(out,p+7) == 3 && out[p+11] == 111 && out[p+18] == 97)
+    let q = p+1+readBE(out,p+1)
+    assert(out[q] == 68 && readBE(out,q+7) == 0xffffffff && out[q+15] == 98)
+    let _only = joinForTest(b"name FROM l LEFT JOIN r ON l.x=r.id WHERE r.id IS NULL",out)?
+    let i = readBE(out,1)+1
+    assert(out[6] == 1 && out[i+11] == 98 && out[i+12] == 67)
+    let _qualified = joinForTest(b"r.*,l.name FROM l JOIN r ON l.x=r.id WHERE r.id=l.x AND r.x>l.id",out)?
+    assert(out[6] == 4 && out[readBE(out,1)+1] == 68)
+    let _unknown = joinForTest(b"l.name FROM l LEFT JOIN r ON r.id=l.x WHERE NOT (r.id=l.x)",out)?
+    assert(out[readBE(out,1)+1] == 67)
+    let bad = joinForTest(b"id FROM l JOIN r ON l.x=r.id",out)
+    let wrong = joinForTest(b"r.id FROM l JOIN r ON l.x=l.id",out)
+    let ambiguous = joinForTest(b"l.id FROM l JOIN r ON l.x=r.id ORDER BY id",out)
+    let invalid = joinForTest(b"l.id FROM l JOIN r ON l.x=r.id WHERE r.item=bogus",out)
+    assert(bad.err != 0 && wrong.err != 0 && ambiguous.err != 0 && invalid.err != 0)
+}
+
+test "typed equality, duplicate pairs, distinctness and joined counts" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE a (x REAL, f BOOL)")?
+    applyRecord(13,b"CREATE TABLE b (x REAL, f BOOL)")?
+    applyRecord(13,b"INSERT INTO a VALUES(2.50,true)")?
+    applyRecord(13,b"INSERT INTO a VALUES(NULL,NULL)")?
+    applyRecord(13,b"INSERT INTO b VALUES(2.5,1)")?
+    applyRecord(13,b"INSERT INTO b VALUES(2.500,true)")?
+    applyRecord(13,b"INSERT INTO b VALUES(NULL,NULL)")?
+    var out: [2048]u8
+    let _count = joinForTest(b"count(*) FROM a LEFT JOIN b ON a.x=b.x",out)?
+    assert(out[readBE(out,1)+12] == 51)
+    let _present = joinForTest(b"count(b.x) FROM a LEFT JOIN b ON a.f=b.f WHERE b.x>1.25 OR b.x IS NULL",out)?
+    assert(out[readBE(out,1)+12] == 50)
+    let _distinct = joinForTest(b"count(DISTINCT b.f) FROM a LEFT JOIN b ON a.x=b.x",out)?
+    assert(out[readBE(out,1)+12] == 49)
+    let _page = joinForTest(b"DISTINCT b.x FROM a LEFT JOIN b ON a.f=b.f ORDER BY b.x NULLS LAST LIMIT 1 OFFSET 1",out)?
+    assert(readBE(out,readBE(out,1)+8) == 0xffffffff)
+    let _empty = joinForTest(b"count(*) FROM a JOIN b ON a.f=b.f WHERE a.x IS DISTINCT FROM b.x",out)?
+    assert(out[readBE(out,1)+12] == 48)
+}
+
+test "a join larger than the row buffer fails before LIMIT can hide truncation" {
+    storage.TblReset()
+    applyRecord(13,b"CREATE TABLE a (v INT)")?
+    applyRecord(13,b"CREATE TABLE b (v INT)")?
+    for i in 0..91 {
+        applyRecord(13,b"INSERT INTO a VALUES(1)")?
+        applyRecord(13,b"INSERT INTO b VALUES(1)")?
+    }
+    var out: [512]u8
+    let huge = joinForTest(b"a.v FROM a JOIN b ON a.v=b.v LIMIT 1",out)
+    assert(huge.err != 0)
+}

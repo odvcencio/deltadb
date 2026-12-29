@@ -505,19 +505,19 @@ args main.field out,p,sqlCell[0..size]
 
 # Resolve and validate the full filter before choosing a candidate set.
 check main.whereRows
-args main.compileWhere s,tid
+args main.compileWhere s,tid,-1
 args main.candidate tid
 args storage.TblSelectEq tid,ins.col,operands[ins.start..ins.end],queryRows
 args storage.TblSelectNull tid,program[0].col,program[0].op==OP_PRESENT,queryRows
 args storage.TblScan tid,queryRows
-args main.matches rowasi32
+args main.matches rowasi32,-1
 0 ok.main.compileWhere 1
 1 ok.main.candidate 2
 2 call.storage.TblSelectNull 3
 2 call.storage.TblSelectEq 4
 2 call.storage.TblScan 4
 4 ok.main.matches 7
-7 let.hit=matches(rowasi32)? 8
+7 let.hit=matches(rowasi32,-1)? 8
 8 yes.hit 5
 8 not.hit 4
 5 set.queryRows[kept]=row 6
@@ -525,14 +525,57 @@ args main.matches rowasi32
 3 return 3
 4 return 4
 
+# A joined row survives only on TRUE, and both row ids must move together.
+check main.filterJoin
+args main.compileWhere s,left,right
+args main.candidate -1
+args main.matches aasi32,b
+0 ok.main.compileWhere 1
+1 ok.main.candidate 2
+2 let.a=joinLeft[j] 3
+3 let.b=joinRight[j] 4
+4 ok.main.matches 5
+5 let.hit=matches(aasi32,b)? 6
+6 not.hit 2
+6 yes.hit 7
+7 set.joinLeft[kept]=a 8
+8 set.joinRight[kept]=b 9
+9 set.kept=kept+1 2
+2 return 2
+
+check main.joinedCount
+args main.joinedRow field,j
+args storage.SqlCountHit star,row<0,storage.TblIsNull(row,field.col)
+0 call.main.joinedRow 1
+1 let.row=joinedRow(field,j) 2
+2 call.storage.SqlCountHit 3
+3 let.present=storage.SqlCountHit(star,row<0,storage.TblIsNull(row,field.col)) 4
+4 yes.present 5
+4 not.present 0
+5 set.hits=hits+1 0
+0 return 0
+
+check main.joinedReply
+args main.joinedRow field,r
+args main.cellField out,p,row,field.col
+0 let.r=positions[pos]asusize 1
+1 let.field=cols.fields[j] 2
+0 let.field=cols.fields[j] 0
+2 call.main.joinedRow 3
+3 let.row=joinedRow(field,r) 4
+4 ok.main.cellField 1
+1 let.r=positions[pos]asusize 1
+0 return 0
+1 return 1
+
 check main.matches
-args main.evaluate row,i
+args main.evaluate row,right,i
 0 yes.op==OP_NOT 9
 0 not.op==OP_NOT 10
 10 yes.op==OP_AND 11
 10 not.op==OP_AND 12
 10 ok.main.evaluate 4
-4 set.stack[depth]=evaluate(row,i)? 0
+4 set.stack[depth]=evaluate(row,right,i)? 0
 11 call.storage.SqlBoth(a.yes,b.yes) 1
 1 set.stack[depth-1].yes=storage.SqlBoth(a.yes,b.yes) 5
 5 call.storage.SqlEither(a.no,b.no) 6
@@ -546,15 +589,19 @@ args main.evaluate row,i
 0 return 0
 
 check main.evaluate
+0 call.storage.SqlProjectedNull(row<0,storage.TblIsNull(row,program[i].col)) 2
+2 let.a=storage.SqlProjectedNull(row<0,storage.TblIsNull(row,program[i].col)) 3
+3 call.storage.SqlProjectedNull(other<0,storage.TblIsNull(other,program[i].other)) 4
+4 set.b=storage.SqlProjectedNull(other<0,storage.TblIsNull(other,program[i].other)) 3
 args storage.SqlDistinct a,b,cmp!=0
 args storage.SqlNullHit a,op==OP_PRESENT
-args main.compareValues row,i
-0 yes.op==OP_DISTINCT 1
-0 not.op==OP_DISTINCT 0
-1 call.storage.SqlDistinct 0
-0 call.storage.SqlNullHit 0
-0 ok.main.compareValues 0
-0 return 0
+args main.compareValues row,other,i
+3 yes.op==OP_DISTINCT 1
+3 not.op==OP_DISTINCT 3
+1 call.storage.SqlDistinct 3
+3 call.storage.SqlNullHit 3
+3 ok.main.compareValues 3
+3 return 3
 
 check main.filterRows
 args storage.TblSelectNull tid,cid,negated,queryRows

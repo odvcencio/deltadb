@@ -58,8 +58,8 @@ var (
     lut: [512]f32
     scratchPath: [4096]u8
     queryRows: [8192]u32
-    joinRight: [8192]i32
-    joinLeft: [8192]u32
+    joinRight: [8193]i32
+    joinLeft: [8193]u32
     clients: [40]Session
     // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
     snapshot: [16777216]u8
@@ -1196,56 +1196,6 @@ func cellField(mut out: []mut u8, p: usize, row: i32, col: i32) -> usize ! DbErr
     return field(out,p,sqlCell[0..size])
 }
 
-func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
-    let rightName = nextToken(s)
-    let rightTid = storage.TblFind(rightName)
-    if rightTid < 0 { fail StmtErr.NoTable; }
-    if !take(s,b"on") { fail StmtErr.Syntax; }
-    let ltok = stripQual(nextToken(s))
-    if !take(s,b"=") { fail StmtErr.Syntax; }
-    let rtok = stripQual(nextToken(s))
-    var lcid = storage.TblFindCol(leftTid,ltok)
-    var rcid = storage.TblFindCol(rightTid,rtok)
-    if lcid < 0 || rcid < 0 {
-        lcid = storage.TblFindCol(leftTid,rtok)
-        rcid = storage.TblFindCol(rightTid,ltok)
-    }
-    if lcid < 0 || rcid < 0 { fail StmtErr.NoColumn; }
-    var matches: usize = 0
-    if !explain && !describing {
-        matches = storage.TblSelectJoin(leftTid,lcid,rightTid,rcid,outer,joinLeft,joinRight) as usize
-    }
-    let n = orderRows(s,leftTid,rightTid,matches)?
-    if explain {
-        var plan: [256]u8
-        let size = storage.TblExplainJoin(leftTid,lcid,rightTid,rcid,outer,plan)
-        return single(out,b"QUERY PLAN",plan[0..size],true)
-    }
-    var lcols: usize = 0
-    var rcols: usize = 0
-    while lcols < 32 && storage.TblColPgOid(leftTid,lcols as i32) != 0 { lcols = lcols+1; }
-    while rcols < 32 && storage.TblColPgOid(rightTid,rcols as i32) != 0 { rcols = rcols+1; }
-    if 7 + (lcols+rcols)*128 + 64 > out.len { fail DbErr.ReplyTooLarge; }
-    var p = beginRow(out,0,84,lcols+rcols)
-    for i in 0..lcols { p = column(out,p,storage.TblColumnName(leftTid,i as i32),storage.TblColPgOid(leftTid,i as i32)); }
-    for j in 0..rcols { p = column(out,p,storage.TblColumnName(rightTid,j as i32),storage.TblColPgOid(rightTid,j as i32)); }
-    be(out,1,p-1)
-    for pos in 0..n {
-        let r = positions[pos]
-        if p + 7 + (lcols+rcols)*4 + 64 > out.len { fail DbErr.ReplyTooLarge; }
-        let base = p
-        p = beginRow(out,p,68,lcols+rcols)
-        for i in 0..lcols {
-            p = cellField(out,p,joinLeft[r] as i32,i as i32)?
-        }
-        for j in 0..rcols {
-            p = cellField(out,p,joinRight[r],j as i32)?
-        }
-        be(out,base+1,p-base-1)
-    }
-    return selected(out,p,n)
-}
-
 func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
     let original = cursor
     let counting = take(s,b"count") && take(s,b"(")
@@ -1285,8 +1235,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     if outer { take(s,b"outer"); }
     else { take(s,b"inner"); }
     if take(s,b"join") {
-        if counting || distinct { fail StmtErr.Syntax }
-        return selectJoin(s,tid,outer,explain,out)?
+        return selectJoin(s,start,tid,outer,explain,star,counting,distinct,out)?
     }
     cursor = suffix
     var cols: [32]i32
