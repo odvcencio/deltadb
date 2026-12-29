@@ -43,7 +43,14 @@ args system.fs_rename disk.tmpPath[0..a].as_str(),disk.dstPath[0..b].as_str()
 4 set.disk.blocked=false 5
 5 return 5
 
+check storage.writeSnapshotPages
+args storage.writeAll fd,(rankasu64)*8192,page
+0 ok.storage.writeAll 0
+0 return 0
+
 check storage.publishFile
+args storage.writeSnapshotPages fd,hdr,data
+1 ok.storage.writeSnapshotPages 3
 args storage.syncFile fd
 args system.fs_sync_dir dir
 args system.fs_rename disk.tmpPath[0..a].as_str(),disk.dstPath[0..b].as_str()
