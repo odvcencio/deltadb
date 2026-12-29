@@ -44,7 +44,7 @@ func WalAcceptGroup(prev: u64, prevTerm: u64, leaderTerm: u64, committed: u64, d
     var change: u64
     for i in 0..(data[0] as usize) {
         let size = frameSize(data[pos..],(data.len-pos) as u64)
-        if size == 0 || data[pos+3] < 5 || (data[pos+3] > 11 && (!voters || data[pos+3] != 12 || size != 90)) { return false }
+        if size == 0 || !WalKindFits(data[pos+3],voters,size-80) { return false }
         if wire.WireGetU32LE(data,pos+72) != wire.WireCrc(data[pos+80..pos+size]) { return false }
         if wire.WireGetU64LE(data,pos+24) != seq || wire.WireGetU64LE(data,pos+16) != seq+1 { return false }
         seq += 1
