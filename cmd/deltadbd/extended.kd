@@ -82,6 +82,7 @@ func saveSlot(c: usize, slot: usize, name: []u8, query: []u8) {
 
 struct PgArgs {
     start: [16]usize,
+    missing: [16]bool,
     end: [16]usize,
     count: usize,
 }
@@ -127,7 +128,12 @@ func parameters(query: []u8, frame: []u8, mut args: &mut PgArgs, c: usize, slot:
             let j = (index.val as usize)-1
             if bind {
                 if j >= args.count { fail ExtErr.WrongCount; }
-                p = appendParam(frame[args.start[j]..args.end[j]],p,pgStmts[c].slots[slot].oids[j])?
+                if args.missing[j] {
+                    if p+4 > 8192 { fail DbErr.Full }
+                    p = copyAt(bound,p,b"NULL")
+                } else {
+                    p = appendParam(frame[args.start[j]..args.end[j]],p,pgStmts[c].slots[slot].oids[j])?
+                }
             } else if j >= args.count { args.count = j+1; }
             continue
         }
@@ -182,6 +188,7 @@ func bindPrepared(c: usize, s: []u8) -> void ! (ExtErr | wire.FrameErr | DbErr) 
         if p+4 > s.len { fail ExtErr.WrongLength; }
         let len = readBE(s,p)
         p = p+4
+        if len == 0xffffffff { args.missing[i] = true; continue }
         if len > s.len-p { fail ExtErr.WrongLength; }
         args.start[i] = p
         p = p+len

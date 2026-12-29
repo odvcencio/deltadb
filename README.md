@@ -133,8 +133,8 @@ call sends data over the network or installs a snapshot. Run
 `kuda test ./raft` for damaged frames and `kuda run tests/native_replica`
 for deterministic checks against a five-node quorum model.
 
-Use Kuda with atomic replacement support for
-`kuda verify --json tests/deltadb_verify.kd`. Expect six entries
+Use a standalone Kuda build with symbolic byte verification for
+`kuda verify --json tests/deltadb_verify.kd`. Expect seven entries
 in `verify_blocks`. The batch model checks that a cursor no greater
 than the durable position advances by at most the remaining log and the
 budget. Both positions span the full unsigned 64-bit range. The budget
@@ -192,14 +192,16 @@ address or migrate an existing fixed-membership directory.
 
 ## Verify replication safety and progress
 
-Use a standalone compiler that includes [Kuda #286](https://github.com/odvcencio/kuda/pull/286).
+Use the standalone compiler with [strong task fairness and byte verification](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#check-handler-protocols).
 From the project root, choose a fresh path for the test disk.
 
 ```sh
 kuda verify --json storage/raft_safety.kd
 kuda verify --json storage/raft_refinement.kd
 kuda verify --json storage/raft_progress.kd
+kuda verify --json storage/values.kd
 kuda verify --json tests/deltadb_verify.kd
+kuda test ./storage
 kuda run tests/native_safety -- ./new-test-disk
 kuda run tests/native_histories
 kuda run tests/native_schedules
@@ -238,7 +240,7 @@ The original 0.18.0 binary predates this option.
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 30 functions against
+The [protocol file](tests/server.protocol) checks 44 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -248,21 +250,27 @@ path. During peer I/O the caller releases the database lock and checks
 the replica again on reacquisition.
 
 The scheduler interleaves two clients of each protocol, one inbound
-Raft request, a ticker and a worker. It checks that each reachable
-combination of their protocol states has a path back to idle. The ticker
-finishes a cycle when it releases its last permit. A stalled branch must
-reach its own release or exit. The check assumes
-distinct single-permit channels and treats nested calls as separate
-checks. This result allows unfair schedules that never finish.
+Raft request, a ticker and a worker. Each active instance must return
+to state zero on every strongly fair run. This assumes a task runs
+infinitely often if it is enabled infinitely often. The ticker finishes
+a cycle when it releases its last permit. The model assumes distinct
+single-permit channels, finite internal work and eventual completion
+of I/O. It treats nested calls as separate checks. It gives no time
+bound or admission guarantee for an idle task.
 
-Direct assignments and calls use the source expressions in the table.
-The check covers the selected events. Arbitrary SQL results, byte
-contents, aliases, operating system behavior and unlisted calls remain
-outside it. Two
-separate crash checks use an atomic rename model. A cut before directory
-sync can preserve either file length. A cut after file and directory sync
-must preserve the replacement length. Run the live tests below to check
-real data across restarts.
+The [value predicates](storage/values.kd) check SQL equality, null
+tests, outer joins, constraints, record kinds and frame lengths.
+The protocol checks selected expressions in the server, including
+the arguments to the WAL and table validators and the distinction
+between a PostgreSQL null and a field with zero bytes. It compares
+source expressions and cannot resolve arbitrary aliases.
+
+The [crash model](tests/deltadb_verify.kd) checks equal-length records
+with different bytes. Before directory sync either complete record may
+survive an atomic rename. After file and directory sync only the new
+bytes may survive. A separate check writes four arbitrary bytes in two
+chunks, syncs them and loses an unsynced suffix. These checks model a
+file and one replacement. The live tests exercise real storage.
 
 An election may finish one catch-up batch before the new term's log
 entry reaches the returning voter. The election test waits for both
@@ -400,6 +408,38 @@ framing and 512 KiB for sort keys. The WAL and checkpoint formats are unchanged.
 See [`RESULTS.md`](RESULTS.md) for measurements from the published release. For deployment manifests, see [`deploy/README.md`](deploy/README.md).
 
 *(The prior Go-hosted `v0.1.0` release remains tagged at `v0.1.0`.)*
+
+## SQL null values and upgrades
+
+```sql
+CREATE TABLE notes (id INT PRIMARY KEY, body TEXT, author TEXT NOT NULL);
+INSERT INTO notes VALUES (1, NULL, 'Ada');
+INSERT INTO notes VALUES (2, '', 'Ada');
+INSERT INTO notes (id, author) VALUES (3, 'Lin');
+SELECT id FROM notes WHERE body IS NULL ORDER BY id;
+```
+
+The last query returns 1 and 3. Equality with `''` finds only 2.
+Equality with `NULL` returns no rows. Use `IS NULL` and `IS NOT NULL`
+for reads, updates and deletes. Equality joins skip null keys. Ascending
+sorts put nulls last and descending sorts put them first. Prepared
+parameters preserve the distinction between NULL, empty text and the
+literal text `'null'`. An omitted nullable column becomes null. An
+omitted or null required column raises SQLSTATE `23502`. The server
+supports a single primary column. It does not evaluate SQL defaults.
+
+Upgrade all replicas together before accepting writes. New table writes
+use WAL kind 13, including within transactions. Kind 7 replays with its
+historical behavior. An old snapshot cannot distinguish empty text
+from a null it already stored as empty text. Recreate any previously
+ignored constraints when migrating an old schema. Table images use
+TBS1 version 3 when they contain a null or an explicit required
+non-key column. Other images retain version 2. The reader also accepts
+version 1. Older servers cannot read the new records and images.
+
+Use `TblIsNull` before interpreting a zero-length result from
+`TblGetCell`. In version 3 the little-endian length `0xffffffff`
+means null. A length of zero means a present empty value.
 
 ## Table storage limits
 

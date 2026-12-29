@@ -95,6 +95,7 @@ verify "deltadb_wal_durable_commit_and_power_cut" {
 
         fs_srv.simulate_power_cut()
         let survived = plan9.read_file("/fs/db/active.wal")?
+        verify.invariant(verify.bytes_equal(survived,b"KDB1_WAL_FRAME_1"), "recover the written frame, byte for byte")
         verify.invariant(survived.len == 16, "durable fsynced WAL frame must survive power cut")
     }
 }
@@ -155,20 +156,20 @@ verify "pending_directory" {
         let media = memfs.faulty()
         mount(media, "/fs/log")
         let first = plan9.open("/fs/log/commit", 4)?
-        plan9.write_all(first, b"old")?
+        plan9.write_all(first, b"\x07\0\xff")?
         plan9.ctl(first, 0)
         plan9.clunk(first)
         let dir = plan9.open("/fs/log/ctl", 5)?
         plan9.ctl(dir, 1)
         let temp = plan9.open("/fs/log/next", 4)?
-        plan9.write_all(temp, b"published")?
+        plan9.write_all(temp, b"\x0d\0\xff")?
         plan9.ctl(temp, 0)
         plan9.clunk(temp)
         plan9.rename("/fs/log/next", "/fs/log/commit")?
         plan9.clunk(dir)
         media.simulate_power_cut()
         let data = plan9.read_file("/fs/log/commit")?
-        verify.invariant(data.len == 3 || data.len == 9, "only a complete permitted version survives")
+        verify.invariant(verify.bytes_equal(data,b"\x07\0\xff") || verify.bytes_equal(data,b"\x0d\0\xff"), "only a complete permitted version survives")
     }
 }
 
@@ -177,13 +178,13 @@ verify "durable_directory" {
         let media = memfs.faulty()
         mount(media, "/fs/log")
         let first = plan9.open("/fs/log/commit", 4)?
-        plan9.write_all(first, b"old")?
+        plan9.write_all(first, b"\x07\0\xff")?
         plan9.ctl(first, 0)
         plan9.clunk(first)
         let dir = plan9.open("/fs/log/ctl", 5)?
         plan9.ctl(dir, 1)
         let temp = plan9.open("/fs/log/next", 4)?
-        plan9.write_all(temp, b"published")?
+        plan9.write_all(temp, b"\x0d\0\xff")?
         plan9.ctl(temp, 0)
         plan9.clunk(temp)
         plan9.rename("/fs/log/next", "/fs/log/commit")?
@@ -191,6 +192,32 @@ verify "durable_directory" {
         plan9.clunk(dir)
         media.simulate_power_cut()
         let data = plan9.read_file("/fs/log/commit")?
-        verify.invariant(data.len == 9, "only a complete permitted version survives")
+        verify.invariant(verify.bytes_equal(data,b"\x0d\0\xff"), "only a complete permitted version survives")
+    }
+}
+
+// The two variants of a nullable table cell both occupy four bytes.
+// A four-byte payload follows its own little-endian length.
+verify "snapshot_cell_run"(a: u8, b: u8, c: u8, d: u8) {
+    rfork(1) {
+        let media = memfs.faulty()
+        mount(media, "/fs/log")
+        let file = plan9.open("/fs/log/table", 4)?
+        plan9.write_all(file,b"\xff\xff\xff\xff\0\0\0\0")?
+        plan9.write_all(file,[4,0,0,0,a,b])?
+        plan9.write_all(file,[c,d])?
+        plan9.ctl(file,0)
+        plan9.write_all(file,b"\xff\xff")?
+        plan9.clunk(file)
+        let dir = plan9.open("/fs/log/ctl",5)?
+        plan9.ctl(dir,1)
+        plan9.clunk(dir)
+        media.simulate_power_cut()
+        let data = plan9.read_file("/fs/log/table")?
+        verify.invariant(data.len == 16, "discard the torn unsynced length")
+        verify.invariant(data[0] == 255 && data[1] == 255 && data[2] == 255 && data[3] == 255, "null marker")
+        verify.invariant(data[4] == 0 && data[5] == 0 && data[6] == 0 && data[7] == 0, "empty marker")
+        verify.invariant(data[8] == 4 && data[9] == 0 && data[10] == 0 && data[11] == 0, "four bytes follow")
+        verify.invariant(data[12] == a && data[13] == b && data[14] == c && data[15] == d, "arbitrary payload spans two writes")
     }
 }
