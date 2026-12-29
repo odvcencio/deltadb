@@ -245,6 +245,7 @@ The original 0.18.0 binary predates this option.
 
 ```sh
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
+kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
 The [protocol file](tests/server.protocol) checks 53 functions against
@@ -271,6 +272,14 @@ permit requested at a time in increasing order, the rank argument
 applies to any finite number of those roles. Input before the first
 permit stays outside this rank. Separate checks cover the deadline
 arguments on the wire and the [expiry rule](cmd/deltadbd/deadlines.kd).
+
+The [I/O protocol](tests/io.protocol) checks 16 functions, six shared
+with the scheduler and replication checks. It follows PostgreSQL
+startup, the login exchange, message headers and bodies, RESP read
+batches, worker rollback and socket close. It also follows a peer
+exchange from connect through reply. A partial transfer checks its
+remaining time before retrying. Zero transferred bytes fail the
+operation. The model assumes the operating system honors timed I/O.
 
 The [value predicates](storage/values.kd) check SQL equality, null
 tests, outer joins, constraints, record kinds and frame lengths.
