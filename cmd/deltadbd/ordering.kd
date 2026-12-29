@@ -93,11 +93,11 @@ func distinctRows(tid: i32, cols: []i32, n: usize) -> usize ! DbErr {
     var kept: usize
     for j in 0..n {
         if j == 0 || compareProjection(&order,positions[j-1],positions[j]) != 0 {
-            joinLeft[kept] = queryRows[positions[j]]
+            sortScratch[kept] = queryRows[positions[j]]
             kept += 1
         }
     }
-    for j in 0..kept { queryRows[j] = joinLeft[j] }
+    for j in 0..kept { queryRows[j] = sortScratch[j] }
     return kept
 }
 

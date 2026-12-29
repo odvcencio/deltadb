@@ -146,8 +146,8 @@ func verify_capacity() -> i32 {
     for i in 0..8192 {
         if storage.TblInsert(t, i as i64) != (i as i32) { return 68 }
     }
-    if storage.TblInsert(t, 8192) != -53100 || storage.TblUpdateWhere(t, 0, b"", 0, b"v") != 8192 { return 69 }
-    if storage.TblDeleteWhere(t, 0, b"v") != 8192 || storage.TblRowCount(t) != 0 { return 70 }
+    if storage.TblInsert(t, 8192) != 8192 || storage.TblUpdateWhere(t, 0, b"", 0, b"v") != 8193 { return 69 }
+    if storage.TblDeleteWhere(t, 0, b"v") != 8193 || storage.TblRowCount(t) != 0 { return 70 }
     return 0
 }
 

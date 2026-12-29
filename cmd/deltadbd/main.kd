@@ -57,16 +57,16 @@ var (
     clientBudgetNs: u64 = 60000000000u64
     lut: [512]f32
     scratchPath: [4096]u8
-    queryRows: [8192]u32
+    queryRows: [1048576]u32
     joinRight: [8193]i32
     joinLeft: [8193]u32
     clients: [40]Session
     // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
-    snapshot: [16777216]u8
-    rpc: [16777216]u8
+    snapshot: [234881024]u8
+    rpc: [234881024]u8
     replay: [65536]u8
     halted: bool = false
-    outBuf: [16777216]u8
+    outBuf: [234881024]u8
     sqlCell: [32768]u8
     editBuf: [65536]u8
     editOff: [32]usize
@@ -336,7 +336,7 @@ func encode() -> usize ! (StmtErr | DbErr) {
     for i in 0..KV_CAP {
         if db.state[i] == KV_LIVE {
             wire.WirePutU64LE(snapshot,p+2,db.expiresMs[i])
-            let size = 8+packKV(snapshot[p+10..16777216], keyAt(i), valueAt(i))?
+            let size = 8+packKV(snapshot[p+10..snapshot.len], keyAt(i), valueAt(i))?
             wire.WirePutU16LE(snapshot, p, size as u16)
             p = p+2+size
         }
@@ -347,7 +347,7 @@ func encode() -> usize ! (StmtErr | DbErr) {
         wire.WirePutU16LE(snapshot, p, n as u16)
         p = copyAt(snapshot, p+2, db.vectors[j*1024..j*1024+n])
     }
-    let size = storage.TblSnapshotEncode(snapshot[p..16777216])
+    let size = storage.TblSnapshotEncode(snapshot[p..snapshot.len])
     if size == 0 { fail DbErr.Full; }
     return p+size
 }
@@ -598,7 +598,21 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
             count = count+1
         }
     }
-    if !take(s,b"values") || !take(s,b"(") { fail StmtErr.Syntax; }
+    if !take(s,b"values") { fail StmtErr.Syntax }
+    affected = 0
+    while true {
+        if !take(s,b"(") { fail StmtErr.Syntax }
+        insertTuple(s,legacy,tid,cols[0..count])?
+        affected += 1
+        if !take(s,b",") { break }
+    }
+    if !done(s) { fail StmtErr.Syntax }
+}
+
+// The entire VALUES list shares one preview, one constraint check per
+// tuple and one WAL record. An error in any tuple rolls back all of them.
+func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtErr | DbErr) {
+    let count = cols.len
     let start = cursor
     let primary = storage.TblPrimaryColumn(tid)
     var supplied: [32]bool
@@ -626,7 +640,7 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
         }
     }
     if primary >= 0 && !found { fail StmtErr.MissingKey; }
-    if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
+    if !take(s,b")") { fail StmtErr.Syntax; }
     var row: i32 = -1
     if primary < 0 { row = storage.TblInsertAuto(tid); }
     else { row = storage.TblInsert(tid,pk); }
@@ -651,6 +665,7 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
             if storage.TblSetCell(row,cols[i],v) != 0 { fail StmtErr.Refused; }
         }
     }
+    if !take(s,b")") { fail StmtErr.Syntax }
 }
 
 // Preserve the historical grammar for WAL kinds 7 and 13.
@@ -1180,8 +1195,8 @@ func stripQual(s: []u8) -> []u8 {
 // Sort positions rather than moving table rows or separating join pairs.
 @guarded
 var (
-    positions: [8192]u32
-    sortScratch: [8192]u32
+    positions: [1048576]u32
+    sortScratch: [1048576]u32
     describing: bool
 )
 
@@ -1446,7 +1461,10 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
         change(id,SQL_VALUES,s,2,0)?
         if index { return complete(out,0,b"CREATE INDEX"); }
         if create { return complete(out,0,b"CREATE TABLE"); }
-        return complete(out,0,b"INSERT 0 1")
+        var tag: [32]u8
+        copyAt(tag,0,b"INSERT 0 ")
+        let end = digits(tag,9,affected as u64)
+        return complete(out,0,tag[0..end])
     }
     let explain = take(s,b"explain")
     let select = take(s,b"select")

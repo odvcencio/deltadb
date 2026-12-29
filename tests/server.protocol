@@ -440,6 +440,9 @@ args storage.tbl_cell r,c
 args storage.tbl_copy dst,off+4,val
 0 call.wire.WirePutU32LE(dst,0,0x31534254) 1
 1 set.version=3 1
+1 call.wire.WirePutU16LE(dst,off,(r>>16)asu16) 11
+11 call.wire.WirePutU16LE(dst,off,rasu16) 2
+11 return 11
 1 call.wire.WirePutU16LE(dst,off,rasu16) 2
 2 call.wire.WirePutU64LE(dst,off+3,g_tbl.row_pk[r]asu64) 1
 1 call.storage.TblIsNull 3
@@ -449,8 +452,10 @@ args storage.tbl_copy dst,off+4,val
 5 let.val=tbl_cell(r,c) 6
 6 call.wire.WirePutU32LE(dst,off,val.lenasu32) 7
 7 call.storage.tbl_copy 1
-1 call.wire.WirePutU16LE(dst,4,version) 8
-8 call.wire.WirePutU16LE(dst,8,count) 9
+1 set.version=4 12
+12 call.wire.WirePutU32LE(dst,8,count) 8
+1 call.wire.WirePutU16LE(dst,8,countasu16) 8
+8 call.wire.WirePutU16LE(dst,4,version) 9
 9 call.wire.WirePutU32LE(dst,off,wire.WireCrc(dst[0..off])) 10
 0 return 0
 1 return 1
@@ -474,6 +479,8 @@ args storage.TblSetCell rasi32,casi32,value
 0 set.off=end 0
 0 set.off=next 0
 0 set.off=off+11 0
+0 set.off=off+2 0
+0 set.off=12 0
 0 set.off=off+1 0
 0 set.off=off+4 0
 0 guard.storage.TableCellFrame 1
