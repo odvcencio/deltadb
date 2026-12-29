@@ -322,10 +322,24 @@ func RaftNetDial(addr: str) -> !i32 uses /net/tcp:rw { return net.dial(addr)?; }
 // of these. A number is an error of the socket.
 enum RpcErr { Closed, Timeout, BadHeader, TooLarge, WrongLength, BadTag, BadChecksum, }
 
-func sendAll(fd: i32, data: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw {
+const RpcBudgetNs: u64 = 200000000
+
+// Use one monotonic budget across the connect, header, body, tag and
+// reply. Short reads and writes never buy a peer another timeout.
+func remaining(deadline: u64) -> u32 ! RpcErr uses /clock:ro {
+    let now = clock.mono_ns() as u64
+    if now >= deadline { fail RpcErr.Timeout }
+    return ((deadline-now+999999)/1000000) as u32
+}
+
+func RaftDialUntil(addr: str, deadline: u64) -> i32 ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
+    return net.dial_timeout(addr,remaining(deadline)?)?
+}
+
+func sendAll(fd: i32, deadline: u64, data: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < data.len {
-        let n = net.write(fd, data[p..data.len])?
+        let n = net.write_timeout(fd, data[p..data.len], remaining(deadline)?)?
         if n == 0 { fail RpcErr.Closed; }
         p = p + n
     }
@@ -334,9 +348,7 @@ func sendAll(fd: i32, data: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw {
 func recvAll(fd: i32, deadline: u64, mut dst: []mut u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < dst.len {
-        let now = clock.mono_ns() as u64
-        if now >= deadline { fail RpcErr.Timeout; }
-        let ms = ((deadline - now + 999999) / 1000000) as u32
+        let ms = remaining(deadline)?
         let n = net.read_timeout(fd, dst[p..dst.len], ms)?
         if n == 0 { fail RpcErr.Closed; }
         p = p + n
@@ -364,15 +376,19 @@ func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u6
     return true
 }
 
-func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw {
+func RaftNetSendFrame(fd: i32, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
+    RaftSendUntil(fd,(clock.mono_ns() as u64)+RpcBudgetNs,kind,term,from,index,log_term,commit,payload)?
+}
+
+func RaftSendUntil(fd: i32, deadline: u64, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> void ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     var h: [56]u8
     if !RaftEncodeHeader(h, kind, term, from, index, log_term, commit, payload) { fail RpcErr.BadHeader; }
-    sendAll(fd, h)?
-    if payload.len > 0 { sendAll(fd, payload)?; }
+    sendAll(fd,deadline,h)?
+    if payload.len > 0 { sendAll(fd,deadline,payload)?; }
     if authenticated {
         var mac: Sha256Digest
         frameMAC(h,payload,&mut mac)
-        sendAll(fd,mac.bytes)?
+        sendAll(fd,deadline,mac.bytes)?
     }
 }
 
@@ -387,8 +403,12 @@ func RaftNetRecvFrame(fd: i32, timeout_ms: u32, mut out_payload: []mut u8) -> i3
 // The daemon has concurrent inbound and outbound sockets. Keep each
 // verified header in caller-owned memory across yields.
 func RaftReceive(fd: i32, timeout_ms: u32, mut h: []mut u8, mut out_payload: []mut u8) -> i32 ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
-    if h.len != 56 { fail RpcErr.BadHeader; }
     let deadline = (clock.mono_ns() as u64) + (timeout_ms as u64) * 1000000
+    return RaftReceiveUntil(fd,deadline,h,out_payload)?
+}
+
+func RaftReceiveUntil(fd: i32, deadline: u64, mut h: []mut u8, mut out_payload: []mut u8) -> i32 ! (RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
+    if h.len != 56 { fail RpcErr.BadHeader; }
     recvAll(fd, deadline, h)?
     let size = frameSize(h)?
     if size > out_payload.len { fail RpcErr.TooLarge; }

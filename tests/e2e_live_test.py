@@ -25,13 +25,15 @@ def free_port():
 
 def wait_port(port, timeout=5.0):
     deadline = time.monotonic() + timeout
+    last = None
     while time.monotonic() < deadline:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return
-        except OSError:
+        except OSError as exc:
+            last = exc
             time.sleep(0.02)
-    raise RuntimeError(f"port {port} did not open within {timeout}s")
+    raise RuntimeError(f"port {port} did not open within {timeout}s") from last
 
 
 class RespClient:
@@ -260,10 +262,14 @@ class NodeProc:
             args += ["--peers", ",".join(f"127.0.0.1:{p}" for p in peers)]
         self.log_file = open(log_path, "w") if log_path else subprocess.DEVNULL
         self.proc = subprocess.Popen(args + list(extra), env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
-        wait_port(resp_port)
-        wait_port(pg_port)
-        if raft_port is not None:
-            wait_port(raft_port)
+        try:
+            wait_port(resp_port)
+            wait_port(pg_port)
+            if raft_port is not None:
+                wait_port(raft_port)
+        except BaseException:
+            self.kill()
+            raise
 
     def kill(self):
         if self.proc.poll() is None:
