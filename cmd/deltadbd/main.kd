@@ -2965,6 +2965,13 @@ func tableAllowed(name: []u8) -> bool {
     return false
 }
 
+// A failed import can leave a durable prefix with no checkpoint. Apply
+// each statement with the exact same SQL version used by WAL recovery.
+func restoreTable(norm: []u8) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+    applyRecord(SQL_VALUES,norm)?
+    appendRecord(SQL_VALUES,norm)?
+}
+
 func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro, /io/stdout:wo {
     let fd = fs.open_ro(path)?
     defer fs.close(fd)
@@ -3039,8 +3046,7 @@ func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.W
                 restoreSkipped = restoreSkipped + 1
                 continue
             }
-            mutateTable(norm,false)?
-            appendRecord(7, norm)?
+            restoreTable(norm)?
             restoreTables = restoreTables + 1
             continue
         }
@@ -3054,8 +3060,7 @@ func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.W
                 restoreSkipped = restoreSkipped + 1
                 continue
             }
-            mutateTable(norm,false)?
-            appendRecord(7, norm)?
+            restoreTable(norm)?
             restoreRows = restoreRows + 1
             continue
         }

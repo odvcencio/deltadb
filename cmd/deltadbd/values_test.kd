@@ -63,3 +63,27 @@ test "bind preserves empty text, SQL null and quoted null" {
     let invalid = bindPrepared(2, b"\0\0\0\0\0\x03\xff\xff\xff\xfe\0\0")
     assert(invalid.err != 0)
 }
+
+test "import without a checkpoint preserves nulls and required columns" {
+    testReplica()?
+    defer closeTestReplica()
+    peerCount = 0
+    db.term = 1
+    restoreTable(b"CREATE TABLE restored (id INT PRIMARY KEY,v TEXT,w TEXT NOT NULL)")?
+    restoreTable(b"INSERT INTO restored VALUES (1,NULL,'x')")?
+    restoreTable(b"INSERT INTO restored VALUES (2,'','y')")?
+    let bad = restoreTable(b"INSERT INTO restored VALUES (3,NULL,NULL)")
+    assert(bad.err != 0 && storage.WalDurableLSN() == 3)
+    let size = storage.TblSnapshotEncode(snapshot)
+    assert(size > 0)
+    storage.TblReset()
+    var kind: u8
+    for i in 1..4 {
+        let n = storage.WalReadSeq(i as u64, &mut kind, replay)?
+        assert(kind == SQL_VALUES && n > 0)
+        applyRecord(kind, replay[0..n as usize])?
+    }
+    assert(storage.TblSnapshotEncode(rpc) == size)
+    assert(storage.TblEqual(snapshot[0..size], rpc[0..size]))
+    assert(storage.TblRequired(0, 2) && storage.TblIsNull(0, 1) && !storage.TblIsNull(1, 1))
+}

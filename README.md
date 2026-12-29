@@ -240,7 +240,7 @@ The original 0.18.0 binary predates this option.
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 44 functions against
+The [protocol file](tests/server.protocol) checks 46 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -430,7 +430,12 @@ supports a single primary column. It does not evaluate SQL defaults.
 
 Upgrade all replicas together before accepting writes. New table writes
 use WAL kind 13, including within transactions. Kind 7 replays with its
-historical behavior. An old snapshot cannot distinguish empty text
+historical behavior. The SQL dump importer also writes kind 13. If an
+import stops before the final checkpoint, reopening the directory
+replays the completed statements with their original nulls and
+constraints. The whole dump is not a single transaction.
+
+An old snapshot cannot distinguish empty text
 from a null it already stored as empty text. Recreate any previously
 ignored constraints when migrating an old schema. Table images use
 TBS1 version 3 when they contain a null or an explicit required

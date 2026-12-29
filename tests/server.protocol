@@ -513,3 +513,18 @@ args main.filterRows s,tid,filter,false
 0 ok.main.filterRows 0
 0 ok.main.cellField 0
 0 return 0
+
+# The restore command may stop before its final checkpoint. Recovery
+# must see the same statement bytes and SQL version as the importer.
+check main.restoreTable
+args main.applyRecord SQL_VALUES,norm
+args main.appendRecord SQL_VALUES,norm
+0 ok.main.applyRecord 1
+1 ok.main.appendRecord 2
+2 return 2
+
+check main.restoreSqlDump
+args main.restoreTable norm
+0 ok.main.restoreTable 0
+0 ok.main.checkpoint 1
+1 return 1
