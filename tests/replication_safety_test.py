@@ -48,6 +48,29 @@ def marker(term):
     return head + struct.pack("<I", crc32c(head))
 
 
+def ballot_order(binary, root):
+    # A campaign starts after its last log term. An impossible request
+    # must neither consume the vote nor advance the durable term.
+    path = root / "ballot-order"
+    with isolated(binary, path) as node:
+        with connect(node) as client:
+            before = client.info()["term"]
+        assert send_raft_frame(node.raft_port, 1, 40, 2, 1, 40, 0, b"") == 0
+        assert send_raft_frame(node.raft_port, 1, 41, 2, 1, 42, 0, b"") == 0
+        with connect(node) as client:
+            assert client.info()["term"] == before
+    with isolated(binary, path) as node:
+        assert send_raft_frame(node.raft_port, 1, 40, 3, 0, 0, 0, b"") == 1
+        # Only a leader may now append an entry tagged with term 40.
+        data = struct.pack("<Q", 40) + bytes([5, 1, 97, 97])
+        assert send_raft_frame(node.raft_port, 2, 40, 3, 0, 0, 1, data) == 1
+    with isolated(binary, path) as node:
+        assert send_raft_frame(node.raft_port, 1, 41, 2, 2, 41, 0, b"") == 0
+        assert send_raft_frame(node.raft_port, 1, 41, 3, 1, 40, 0, b"") == 1
+        check_state(node, 1, 1)
+    print("same-term ballots rejected across restart and same-term appends accepted")
+
+
 def reordered_replies(binary, root):
     # These are independently delayed transmissions from the same leader.
     # The competing candidate lacks both entries. Exhaust the delivery order
@@ -229,6 +252,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         snapshot_cuts(args.binary, Path(tmp))
+        ballot_order(args.binary, Path(tmp))
         reordered_replies(args.binary, Path(tmp))
     for n in (3, 5):
         with tempfile.TemporaryDirectory() as tmp:

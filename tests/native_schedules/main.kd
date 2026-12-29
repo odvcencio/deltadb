@@ -197,7 +197,111 @@ func configurationGraph() uses /io/stdout:wo {
     println("{} stable and {} joint electorates, {} directed transitions",stable,end-stable,edges)
 }
 
+// Follow a chosen log position through any number of subsequent
+// configurations. Each state records the active electorate and the sites
+// that have signed the entry or a later barrier. For each such state keep
+// the union of ballot masks eligible anywhere along a path to it. Each bit
+// denotes an entire certificate, so joining paths never pools their votes.
+//
+// Consider the first election missing the position. Earlier leaders have
+// the position by induction. Each new certificate they obtain adds durable
+// witnesses. An earlier witness cannot be erased by a matching shorter
+// append, a restart or a delayed term. See leader_term_descent and the
+// local send and recovery checks. For a configuration retired before the
+// position was chosen, apply the same argument starting at its retirement
+// entry. A candidate using that old view must lack the retirement entry.
+var quorums: [1024]u64
+var disjoint: [32]u64
+var historyMasks: [32768]u64
+var eligible: [1024]u64
+var edges: [1024][31]usize
+var degree: [1024]usize
+
+func carryForward() uses /io/stdout:wo {
+    for mask in 0..32 {
+        for other in 0..32 {
+            if (mask & other) == 0 { disjoint[mask] |= 1u64 << other }
+        }
+    }
+    for c in 32..1024 {
+        let old = c / 32
+        let next = c % 32
+        if old == next { continue }
+        for votes in 1..32 {
+            if storage.VoterQuorum(old as u64,next as u64,votes as u64) {
+                quorums[c] |= 1u64 << votes
+            }
+        }
+    }
+    for c in 32..1024 {
+        if quorums[c] == 0 { continue }
+        eligible[c] = quorums[c]
+        for d in 32..1024 {
+            if !storage.RaftConfigStep(7,7,9,(c/32) as u64,(c%32) as u64,(d/32) as u64,(d%32) as u64,31) { continue }
+            // A pending entry can govern an election even if a different
+            // successor eventually commits. Include those ballots too.
+            eligible[c] |= quorums[d]
+            edges[c][degree[c]] = d
+            degree[c] += 1
+        }
+        for signed in 1..32 {
+            if (quorums[c] & (1u64 << signed)) != 0 {
+                historyMasks[c*32+signed] = eligible[c]
+            }
+        }
+    }
+    var changed = true
+    var lost: bool
+    while changed {
+        changed = false
+        for c in 32..1024 {
+            for copies in 1..32 {
+                let seen = historyMasks[c*32+copies]
+                if seen == 0 { continue }
+                assert((seen & disjoint[copies]) == 0)
+                for i in 0..degree[c] {
+                    let d = edges[c][i]
+                    for signed in 1..32 {
+                        if (quorums[d] & (1u64 << signed)) == 0 { continue }
+                        // Keeping only the latest set of signers would
+                        // lose the witness for some delayed elections.
+                        if (seen & disjoint[signed]) != 0 { lost = true }
+                        let loc = d*32+(copies | signed)
+                        let combined = historyMasks[loc] | seen | eligible[d]
+                        if combined != historyMasks[loc] {
+                            historyMasks[loc] = combined
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var states: usize
+    var pairs: usize
+    var earlier: usize
+    for loc in 0..historyMasks.len {
+        if historyMasks[loc] == 0 { continue }
+        states += 1
+        for votes in 1..32 {
+            let bit = 1u64 << votes
+            if (historyMasks[loc] & bit) == 0 { continue }
+            pairs += 1
+            if (eligible[loc/32] & bit) == 0 { earlier += 1 }
+        }
+    }
+    assert(lost)
+    assert(states == 7266 && pairs == 211591 && earlier == 115125)
+    println("{} witness states, {} ballot pairs, {} from earlier views only",states,pairs,earlier)
+}
+
 func main() uses /io/stdout:wo {
+    let top = 0xffffffffffffffffu64
+    assert(!storage.RaftGrant(0,0,1,0,0,0,0))
+    assert(storage.RaftGrant(1,0,1,0,0,0,0))
+    assert(storage.RaftGrant(top,0,1,top-1,top,top-1,top))
+    assert(!storage.RaftGrant(top,0,1,top-1,top,top,top))
+    assert(storage.RaftMayReceive(top,top,top))
     let append = closure(false,Correct)
     let ballot = closure(true,Correct)
     assert(append == 7 && ballot == 7)
@@ -209,4 +313,5 @@ func main() uses /io/stdout:wo {
     assert(reachable(closure(true,ForgetVote),31,31))
     certificates(append)
     configurationGraph()
+    carryForward()
 }
