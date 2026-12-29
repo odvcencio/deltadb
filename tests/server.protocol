@@ -240,6 +240,7 @@ args raft.RaftNetSendFrame fd,4,current,node,matched,matchedTerm,committed,reply
 7 return 7
 
 check main.ticker
+idle 5 give.gate
 0 return 0
 0 take.gate 1
 1 take.lock 2
@@ -329,7 +330,11 @@ check main.applyRaftRequest lock
 
 # Recovery of snapshots, saved commit and live replay.
 check storage.WalOpenMode
-0 unchecked.system.fs_open_ro 0
+0 unchecked.system.fs_open_ro 8
+8 yes.legacy.err!=2 9
+9 okvar.legacy 10
+10 call.system.fs_close 11
+8 not.legacy.err!=2 0
 0 ok.storage.loadSnapshot 1
 1 ok.system.fs_open_append 2
 2 ok.system.fs_open_ro 3

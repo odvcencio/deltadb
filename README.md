@@ -249,7 +249,9 @@ the replica again on reacquisition.
 
 The scheduler interleaves two clients of each protocol, one inbound
 Raft request, a ticker and a worker. It checks that each reachable
-combination of their protocol states has a path back to idle. It assumes
+combination of their protocol states has a path back to idle. The ticker
+finishes a cycle when it releases its last permit. A stalled branch must
+reach its own release or exit. The check assumes
 distinct single-permit channels and treats nested calls as separate
 checks. This result allows unfair schedules that never finish.
 
