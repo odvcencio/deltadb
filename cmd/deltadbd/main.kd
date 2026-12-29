@@ -317,13 +317,13 @@ func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> void ! (Stmt
     if size > 0 {
         storage.TxStageDel(tx,1,0,storage.TxHashBytes(batch[4..4+(batch[3] as usize)]))
         certify(tx)?
-        appendRecord(9,batch[0..size])?
-        if peerCount == 0 { applyBatch(batch[0..size])?; }
+        proposeRecord(9,batch[0..size])?
+        if !batcher.collecting && peerCount == 0 { applyBatch(batch[0..size])?; }
         return
     }
     certify(tx)?
-    appendRecord(kind, buf[0..n])?
-    if peerCount > 0 { return; }
+    proposeRecord(kind, buf[0..n])?
+    if batcher.collecting || peerCount > 0 { return; }
     applyRecord(kind,buf[0..n])?
 }
 
@@ -877,7 +877,7 @@ func applyBatch(s: []u8) -> void ! (StmtErr | DbErr) {
     }
 }
 
-const MetricCount: usize = 22
+const MetricCount: usize = 27
 
 func metric(i: usize) -> []u8 {
     if i == 0 { return b"append_lsn"; }
@@ -901,6 +901,11 @@ func metric(i: usize) -> []u8 {
     if i == 19 { return b"raft_next_voters" }
     if i == 20 { return b"raft_config_lsn" }
     if i == 21 { return b"raft_effective_lsn" }
+    if i == 22 { return b"group_commits" }
+    if i == 23 { return b"group_writes" }
+    if i == 24 { return b"group_peak" }
+    if i == 25 { return b"table_pages" }
+    if i == 26 { return b"table_bytes" }
     return b"term"
 }
 
@@ -926,6 +931,11 @@ func reading(i: usize) -> u64 {
     if i == 19 { return applied.next }
     if i == 20 { return applied.index }
     if i == 21 { return effective.index }
+    if i == 22 { return batcher.commits }
+    if i == 23 { return batcher.writes }
+    if i == 24 { return batcher.peak }
+    if i == 25 { return storage.TblPageCount() as u64 }
+    if i == 26 { return storage.TblPageBytes() as u64 }
     return db.term
 }
 
@@ -982,7 +992,7 @@ func resp(s: []u8, cmd: &wire.RespCommand, mut out: []mut u8) -> usize uses /fs:
     if k == wire.RespVoters { return changeVoters(s[cmd.Start[1]..cmd.End[1]],s[cmd.Start[2]..cmd.End[2]],out) }
     if k == 10 { return wire.RespOK(out); }
     if k == 7 {
-        var info: [1024]u8
+        var info: [2048]u8
         var p: usize = 0
         for j in 0..MetricCount {
             p = copyAt(info,p,metric(j))
@@ -1340,7 +1350,7 @@ struct SavedKV {
 }
 @guarded
 var (
-    savedKV: [33]SavedKV
+    savedKV: [1200]SavedKV
     savedCount: usize = 0
     preview: bool = false
     stagedVectors: bool = false
@@ -1348,7 +1358,7 @@ var (
 
 func rememberKV(i: usize) -> void ! DbErr {
     for j in 0..savedCount { if savedKV[j].slot == i { return; } }
-    if savedCount == 33 { fail DbErr.Full; }
+    if savedCount == savedKV.len { fail DbErr.Full; }
     savedKV[savedCount].slot = i
     savedKV[savedCount].deadline = db.expiresMs[i]
     savedKV[savedCount].state = db.state[i]
@@ -1403,8 +1413,8 @@ func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> void 
     }
     if clients[id].tx < 0 {
         certify(tx)?
-        appendRecord(kind,payload)?
-        if peerCount == 0 && kind == 8 {
+        proposeRecord(kind,payload)?
+        if !batcher.collecting && peerCount == 0 && kind == 8 {
             preview = false
             upsert(payload,false)?
         }
@@ -1495,6 +1505,7 @@ func rollback(id: usize) {
 }
 
 func runQuery(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
+    previewPrefix()?
     cursor = 0
     if take(s,b"begin") && done(s) {
         if clients[id].tx >= 0 { fail StmtErr.InTransaction; }
@@ -1519,8 +1530,8 @@ func runQuery(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr
             if pending > 0 {
                 let batch = clients[id].batch[0..pending]
                 applyBatch(batch)?
-                appendRecord(9,batch)?
-                if peerCount == 0 && stagedVectors {
+                proposeRecord(9,batch)?
+                if !batcher.collecting && peerCount == 0 && stagedVectors {
                     preview = false
                     persistVectors(batch)?
                 }
@@ -1547,7 +1558,7 @@ func pgQuery(id: usize, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock
     preview = true
     let res = runQuery(id,s,out)
     preview = false
-    if peerCount > 0 || res.err != 0 || clients[id].tx >= 0 {
+    if batcher.collecting || peerCount > 0 || res.err != 0 || clients[id].tx >= 0 {
         let restored = undoPreview()
         if restored.err != 0 { halted = true; return pgError(out,b"XX000",b"restore failed"); }
     } else { storage.TblRelease(); }
@@ -1685,6 +1696,12 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
         if buf[0] == 88 { break; }
         receive(fd,buf[5..n+1],deadline)?
         var size: usize = 0
+        let reserve = pgReserve(id,buf[0],buf[5..n+1])
+        if reserve > 0 {
+            let amount = groupRequest(id,buf[5..n+1],reserve,lock,gate,out)
+            if amount > 0 { send(fd,out[0..amount])? }
+            continue
+        }
         if peerCount == 0 {
             let token = <-lock
             size = pgMessage(id,buf[0],buf[5..n+1],out)
@@ -1732,7 +1749,7 @@ func endRead(lock: chan<u8>) {
     }
 }
 
-func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+func respSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var authed = !passwordSet
     var deadline = clientDeadline()
     var size: usize = 0
@@ -1799,6 +1816,11 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
                     if !readOnly(next) { break; }
                 }
                 endRead(lock)
+                continue
+            }
+            if respWrites(kind) {
+                used = used+groupRequest(id,buf[p..p+cmd.Consumed],400,lock,gate,dst)
+                p = p+cmd.Consumed
                 continue
             }
             var len: usize
@@ -2274,7 +2296,7 @@ func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/
             if id == 36 {
                 let _rpc = raftSession(fd,lock)
             } else if id < 16 {
-                let _resp = respSession(fd,lock,gate,clients[id].input,clients[id].output)
+                let _resp = respSession(fd,id,lock,gate,clients[id].input,clients[id].output)
             } else {
                 let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
                 let token = <-lock
@@ -2559,7 +2581,7 @@ func checkPrepared() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.
     if !checkMessage(69,b"\x00\x00\x00\x00\x00",68) || clients[16].output[15] != 67 || !checkMessage(83,b"",90) { fail CheckErr.Failed(209); }
 }
 
-func selfCheck() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | raft.RpcErr | Errno) uses /fs:rw, /clock:ro {
+func selfCheck() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | raft.RpcErr | Errno) uses /net/tcp:rw, /fs:rw, /clock:ro {
     if db.commit_lsn != 0 || peerCount != 0 { fail StartErr.NotEmpty; }
     node = 1
     checkCapacity()?
@@ -2606,6 +2628,7 @@ func selfCheck() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalE
         checkWorker(lock,3)
     }
     if !expectResp(b"GET counter\r\n",b"$3\r\n103\r\n") { fail CheckErr.Failed(129); }
+    checkGroup()?
     checkRecovery()?
     checkFollower()?
 }

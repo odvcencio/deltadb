@@ -181,6 +181,7 @@ check main.pgSession
 0 let.deadline=clientDeadline() 0
 0 call.main.receive(fd,buf[0..5],deadline) 0
 0 call.main.receive(fd,buf[5..n+1],deadline) 0
+0 call.main.groupRequest 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -214,6 +215,7 @@ args main.clientRemaining deadline
 args linuxrt.ReadTimeout fd,buf[size..buf.len],ms
 0 ok.main.clientRemaining 0
 0 ok.linuxrt.ReadTimeout 0
+0 call.main.groupRequest 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -236,6 +238,39 @@ args main.settleProposal lock,before
 8 give.gate 0
 0 call.main.send 0
 0 return 0
+
+check main.groupRequest
+0 take.gate 1
+1 take.lock 2
+2 call.main.flushGroup 3
+2 give.lock 4
+3 give.lock 4
+4 give.gate 5
+5 return 5
+
+check main.flushGroup gate lock
+args main.publishGroup lock,before
+0 call.storage.WalDurableLSN 1
+1 call.main.stageMember 1
+1 call.main.publishGroup 2
+2 call.main.pgFinish 2
+2 return 2
+
+check main.publishGroup gate lock
+args main.settleProposal lock,before
+0 call.main.syncGroup 1
+0 call.main.settleProposal 2
+1 call.main.settleProposal 2
+0 return 0
+1 return 1
+2 return 2
+
+check main.syncGroup gate lock
+args main.appendRecord 9,data
+0 ok.main.appendRecord 1
+1 ok.main.applyBatch 2
+1 return 1
+2 return 2
 
 check main.settleProposal gate lock
 args main.confirmWrite lock
