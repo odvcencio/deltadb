@@ -1,0 +1,131 @@
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.raft
+    deltadb.wire
+)
+
+// old is the stable voter mask. During a change, both old and next
+// must independently authorize elections and commits. The live view
+// includes unpublished configuration entries, as required by Raft.
+struct Voters {
+    old: u64,
+    next: u64,
+    index: u64,
+}
+
+@guarded
+var (
+    initialVoters: u64
+    roster: u64
+    effective: Voters
+    applied: Voters
+)
+
+func voterList(s: []u8) -> u64 {
+    if s.len == 0 || s.len > 9 || s.len%2 == 0 { return 0 }
+    var bits: u64
+    for i in 0..s.len {
+        if i%2 == 1 {
+            if s[i] != 44 { return 0 }
+        } else {
+            if s[i] < 49 || s[i] > 53 { return 0 }
+            let bit = storage.VoterBit((s[i]-48) as u64)
+            if (bit & bits) != 0 { return 0 }
+            bits |= bit
+        }
+    }
+    return bits
+}
+
+func member(id: u64) -> bool {
+    return initialVoters == 0 || (storage.VoterBit(id) & (effective.old | effective.next)) != 0
+}
+
+func quorum(seen: []u64, count: usize) -> bool {
+    if count > peerCount+1 || count > seen.len { return false }
+    if initialVoters == 0 { return storage.RaftMajority(count,peerCount+1-count) }
+    var replies: u64
+    for i in 0..count { replies |= storage.VoterBit(seen[i]) }
+    return storage.VoterQuorum(effective.old,effective.next,replies)
+}
+
+func initRoster(list: str, configured: bool) -> void ! (StartErr | storage.WalErr | Errno) uses /fs:rw {
+    if configured {
+        initialVoters = voterList(list.bytes())
+        roster = (1u64 << (peerCount+1))-1
+        if peerCount == 0 || node == 0 || node > (peerCount+1) as u64 || initialVoters == 0 || initialVoters > roster ||
+           restoreSqlPath != "" { fail StartErr.Peers }
+        applied = Voters.{old:initialVoters}
+        effective = applied
+        raft.RaftSetRoster((initialVoters << 8) | roster)
+    }
+    storage.RaftBindRoster(dataDir,node,roster,initialVoters)?
+}
+
+func configStep(prev: Voters, seq: u64, payload: []u8) -> Voters ! DbErr {
+    if initialVoters == 0 || payload.len != 10 { fail DbErr.BadRecord }
+    let old = payload[8] as u64
+    let next = payload[9] as u64
+    if !storage.RaftConfigStep(prev.index,wire.WireGetU64LE(payload,0),seq,prev.old,prev.next,old,next,roster) {
+        fail DbErr.BadRecord
+    }
+    return Voters.{old:old,next:next,index:seq}
+}
+
+// Restore after startup, truncation or a catch-up batch. Never assume
+// that an acknowledged record has received its commit notice.
+func restoreVoters() -> void ! (DbErr | storage.WalErr | Errno) uses /fs:rw {
+    if initialVoters == 0 { return }
+    effective = applied
+    var seq = db.commit_lsn
+    while seq < storage.WalDurableLSN() {
+        seq += 1
+        var kind: u8
+        let n = storage.WalReadSeq(seq,&mut kind,replay)?
+        if n < 0 { fail DbErr.LostEntry }
+        if kind == 12 { effective = configStep(effective,seq,replay[0..n as usize])? }
+    }
+}
+
+func appendVoters(old: u64, next: u64) -> void ! (DbErr | storage.WalErr | Errno) uses /fs:rw {
+    var payload: [10]u8
+    wire.WirePutU64LE(payload,0,effective.index)
+    payload[8] = old as u8
+    payload[9] = next as u8
+    let seq = storage.WalAppendDurable(12,db.term,payload)?
+    effective = configStep(effective,seq,payload)?
+    refreshLog()?
+}
+
+func changeVoters(expected: []u8, list: []u8, mut out: []mut u8) -> usize uses /fs:rw {
+    if initialVoters == 0 || !passwordSet { return wire.RespError(out,b"voter administration disabled") }
+    if db.follower { return wire.RespReadonly(out,b"change requires leader") }
+    let version = number(expected)
+    let target = voterList(list)
+    if version.err != 0 || target > roster ||
+       !storage.StartChange(effective.index,version.val,effective.next != 0,db.commit_lsn,storage.WalDurableLSN(),effective.old,target) {
+        return wire.RespError(out,b"invalid, stale or pending voter change")
+    }
+    let result = appendVoters(effective.old,target)
+    if result.err != 0 { halted = true; return wire.RespError(out,b"storage failure") }
+    // The surrounding proposal gate calls confirmWrite before sending OK.
+    return wire.RespOK(out)
+}
+
+func writeVoters(mut data: []mut u8) {
+    wire.WirePutU32LE(data,4,0x34564444)
+    wire.WirePutU64LE(data,8,initialVoters)
+    wire.WirePutU64LE(data,16,applied.old)
+    wire.WirePutU64LE(data,24,applied.next)
+    wire.WirePutU64LE(data,32,applied.index)
+}
+
+func readVoters(data: []u8, index: u64) -> Voters ! DbErr {
+    if data.len < 40 || wire.WireGetU32LE(data,4) != 0x34564444 || wire.WireGetU64LE(data,8) != initialVoters { fail DbErr.BadRecord }
+    let v = Voters.{old:wire.WireGetU64LE(data,16),next:wire.WireGetU64LE(data,24),index:wire.WireGetU64LE(data,32)}
+    if v.old == 0 || v.old > roster || v.next > roster || v.old == v.next || v.index > index || v.index < applied.index { fail DbErr.BadRecord }
+    if v.index == applied.index && (v.old != applied.old || v.next != applied.next) { fail DbErr.BadRecord }
+    return v
+}

@@ -261,7 +261,17 @@ func RaftCheckMAC() -> bool {
     return constTimeEq(mac.bytes,b"\x60\xe4\x31\x59\x1e\xe0\xb6\x7f\x0d\x8a\x26\xaa\xcb\xf5\xb7\x7f\x8e\x0b\xc6\x21\x37\x28\xc5\x14\x05\x46\x04\x0f\x0e\xe3\x7f\x54")
 }
 
+// Versions 3 and 4 are reserved for configured voters. Bind the origin
+// and roster to every frame, including the existing checksum and MAC.
+var frameRoster: u64
+
+func RaftSetRoster(tag: u64) { frameRoster = tag }
+
 func frameVersion() -> u8 {
+    if frameRoster != 0 {
+        if authenticated { return 4 }
+        return 3
+    }
     if authenticated { return 2; }
     return 1
 }
@@ -335,6 +345,7 @@ func recvAll(fd: i32, deadline: u64, mut dst: []mut u8) -> void ! (RpcErr | Errn
 
 func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u64, log_term: u64, commit: u64, payload: []u8) -> bool {
     if h.len != 56 || kind < 1 || kind > 5 || payload.len > 0x7fffffff { return false; }
+    if frameRoster != 0 && (from == 0 || from > 5) { return false }
     h[0] = (RaftMagic >> 24) as u8
     h[1] = (RaftMagic >> 16) as u8
     h[2] = (RaftMagic >> 8) as u8
@@ -345,7 +356,7 @@ func RaftEncodeHeader(mut h: []mut u8, kind: u8, term: u64, from: u64, index: u6
     wire.WirePutU32LE(h, 8, payload.len as u32)
     wire.WirePutU32LE(h, 12, 0)
     wire.WirePutU64LE(h, 16, term)
-    wire.WirePutU64LE(h, 24, from)
+    wire.WirePutU64LE(h, 24, from | (frameRoster << 8))
     wire.WirePutU64LE(h, 32, index)
     wire.WirePutU64LE(h, 40, log_term)
     wire.WirePutU64LE(h, 48, commit)
@@ -392,6 +403,14 @@ func RaftReceive(fd: i32, timeout_ms: u32, mut h: []mut u8, mut out_payload: []m
     return verifyFrame(h,out_payload[0..size])?
 }
 
+// Keep the verified wire header intact. The public receiver may decode
+// it again, and the roster tag participates in both integrity checks.
+func RaftSender(h: []u8) -> u64 {
+    let sender = wire.WireGetU64LE(h,24)
+    if frameRoster != 0 { return sender & 255 }
+    return sender
+}
+
 func frameSize(h: []u8) -> usize ! RpcErr {
     if h.len != 56 { fail RpcErr.BadHeader; }
     if wire.WireGetU32LE(h, 0) != 0x54464152 || h[4] != frameVersion() || h[5] < 1 || h[5] > 5 || wire.WireGetU16LE(h, 6) != 24 { fail RpcErr.BadHeader; }
@@ -408,6 +427,9 @@ func verifyFrame(mut h: []mut u8, payload: []u8) -> i32 ! RpcErr {
     let crc = wire.WireCrcExtend(wire.WireCrc(h), payload)
     wire.WirePutU32LE(h, 12, expected)
     if crc != expected { fail RpcErr.BadChecksum; }
+    if frameRoster != 0 {
+        if (wire.WireGetU64LE(h,24) >> 8) != frameRoster || RaftSender(h) == 0 || RaftSender(h) > 5 { fail RpcErr.BadHeader }
+    }
     return size as i32
 }
 
@@ -415,7 +437,7 @@ func RaftDecodeFrame(mut h: []mut u8, payload: []u8) -> i32 ! RpcErr {
     let size = verifyFrame(h,payload)?
     lastRPC.kind = h[5]
     lastRPC.term = wire.WireGetU64LE(h, 16)
-    lastRPC.sender = wire.WireGetU64LE(h, 24)
+    lastRPC.sender = RaftSender(h)
     lastRPC.index = wire.WireGetU64LE(h, 32)
     lastRPC.logTerm = wire.WireGetU64LE(h, 40)
     lastRPC.commit = wire.WireGetU64LE(h, 48)

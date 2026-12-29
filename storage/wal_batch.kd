@@ -29,6 +29,10 @@ func WalCopyBatch(prev: u64, through: u64, mut dst: []mut u8) -> usize ! (WalErr
 // appending anything. A short write can leave whole frames on disk. The
 // normal restart scan recovers that prefix and the leader can retry.
 func WalAcceptBatch(prev: u64, prevTerm: u64, leaderTerm: u64, committed: u64, data: []u8) -> bool ! (WalErr | Errno) uses /fs:rw {
+    return WalAcceptGroup(prev,prevTerm,leaderTerm,committed,data,false)?
+}
+
+func WalAcceptGroup(prev: u64, prevTerm: u64, leaderTerm: u64, committed: u64, data: []u8, voters: bool) -> bool ! (WalErr | Errno) uses /fs:rw {
     if writer < 0 || disk.blocked { fail WalErr.Blocked }
     if data.len < 9 || data[0] < 2 || (data[0] as u64) > MaxWalBatch { return false }
     if (data[0] as u64) > 0xffffffffffffffffu64-prev || prev < disk.base || prev > disk.durable { return false }
@@ -40,7 +44,7 @@ func WalAcceptBatch(prev: u64, prevTerm: u64, leaderTerm: u64, committed: u64, d
     var change: u64
     for i in 0..(data[0] as usize) {
         let size = frameSize(data[pos..],(data.len-pos) as u64)
-        if size == 0 || data[pos+3] < 5 || data[pos+3] > 11 { return false }
+        if size == 0 || data[pos+3] < 5 || (data[pos+3] > 11 && (!voters || data[pos+3] != 12 || size != 90)) { return false }
         if wire.WireGetU32LE(data,pos+72) != wire.WireCrc(data[pos+80..pos+size]) { return false }
         if wire.WireGetU64LE(data,pos+24) != seq || wire.WireGetU64LE(data,pos+16) != seq+1 { return false }
         seq += 1
