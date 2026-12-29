@@ -189,8 +189,30 @@ func RaftMayReceive(local: u64, incoming: u64, lastTerm: u64) -> bool {
     return incoming >= local && lastTerm <= incoming
 }
 
+// A candidate increments its term before campaigning. Only an elected
+// leader can create entries in that new term. AppendEntries may carry
+// those entries, but a ballot may never use one to establish freshness.
+func RaftBallotTerm(term: u64, candidateTerm: u64) -> bool {
+    return candidateTerm < term
+}
+
 func RaftGrant(term: u64, vote: u64, from: u64, localTerm: u64, last: u64, candidateTerm: u64, index: u64) -> bool {
-    return RaftVoteStep(term,vote,term,from) && RaftFresh(localTerm,last,candidateTerm,index)
+    return RaftBallotTerm(term,candidateTerm) && RaftVoteStep(term,vote,term,from) && RaftFresh(localTerm,last,candidateTerm,index)
+}
+
+// Pick the first elected leader that lacks a chosen entry (t,i). A
+// shared voter has a log at least as new as (t,i). In the same log
+// term, log matching supplies the entry. A later last entry was made
+// by a strictly earlier leader, contradicting minimality. This argument
+// requires an actual overlapping voter and log matching, not a clock.
+verify "leader_term_descent"(t: u64, i: u64, vt: u64, vi: u64, ct: u64, ci: u64, election: u64) {
+    let eligible = RaftGrant(election,0,1,vt,vi,ct,ci)
+    let witness = vt >= t && vi >= i
+    verify.invariant(!eligible || ct < election, "a campaign cannot cite an entry from its own term")
+    verify.invariant(!witness || !eligible || election > t, "the shared vote belongs to a later election")
+    verify.invariant(!witness || !eligible || (ct == t && ci >= i) || (t < ct && ct < election), "the entry is covered or the preceding leader is strictly nearer to the commit")
+    verify.invariant(!RaftBallotTerm(election,ct) || !RaftBallotTerm(ct,t) || RaftBallotTerm(election,t), "descending election terms cannot cycle")
+    verify.invariant(!RaftBallotTerm(0,ct) && !RaftBallotTerm(election,election), "term zero and a same-term campaign have no predecessor")
 }
 
 verify "delayed_append_or_ballot"(t: u64, i: u64, higher: u64, now: u64, ct: u64, ci: u64, vote: u64, from: u64) {

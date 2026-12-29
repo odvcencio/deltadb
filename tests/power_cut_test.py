@@ -160,25 +160,43 @@ def guest(args, root, boot, known, previous, password, final):
                 else:
                     previous["key"] = f"inflight{boot}"
                     command = ("SET", previous["key"], "pending")
-                skip = boot % 6
-                (root/"arm").write_bytes(bytes(skip))
-                (root/"arm").rename(root/"power.cut")
+                # Pair each fault point with both operations. Alternating
+                # operations and indexing by boot alone misses half the cuts.
+                skip = (boot // 2) % 7
+                after_ok = skip == 6
+                if not after_ok:
+                    (root/"arm").write_bytes(bytes(skip))
+                    (root/"arm").rename(root/"power.cut")
                 reply = None
                 try:
                     reply = c.cmd(*command)
                 except (OSError, EOFError):
                     pass
+                if after_ok:
+                    assert reply == "OK", (command[0], reply)
+                    # Drop the write-back cache immediately after the
+                    # client reply, without waiting for a new disk request.
+                    assert disk.poll() is None
+                    stop(disk)
+                    stop(vm)
                 if reply == "OK":
+                    previous["published"] += 1
                     if boot % 2:
                         previous["voters"] = {target}
                         previous["config"] += 2
                     else:
                         known[previous["key"]] = "pending"
                         previous["key"] = None
+                if after_ok:
+                    print(command[0], "POWER_CUT after client OK")
+                    return
                 if skip == 0:
                     assert reply != "OK", "acknowledged a volatile write"
-                    previous["absent"].add(previous["key"])
-                    previous["key"] = None
+                    if boot % 2:
+                        previous["voters"] = {voters}
+                    else:
+                        previous["absent"].add(previous["key"])
+                        previous["key"] = None
                 assert disk.wait(timeout=10) == 0
                 stop(vm)
                 cut = disk.stdout.read().strip()
@@ -197,7 +215,7 @@ if __name__ == "__main__":
     parser.add_argument("disk", type=Path)
     parser.add_argument("kernel", type=Path)
     parser.add_argument("--busybox", type=Path, default=Path("/usr/bin/busybox"))
-    parser.add_argument("--cuts", type=int, default=6)
+    parser.add_argument("--cuts", type=int, default=14)
     args = parser.parse_args()
     args.disk = args.disk.resolve()
     if args.cuts < 1:

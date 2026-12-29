@@ -1856,6 +1856,8 @@ func stepDown(term: u64) -> void ! (storage.WalErr | Errno) uses /fs:rw, /clock:
 
 func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, commit: u64, payload: []u8) -> u8 ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
     if !storage.RaftMayReceive(db.term,term,logTerm) || from == 0 || from == node { return 0 }
+    // Reject an impossible log before stepDown persists a higher term.
+    if k == 1 && !storage.RaftBallotTerm(term,logTerm) { return 0 }
     if initialVoters != 0 {
         if from > (peerCount+1) as u64 { return 0 }
         if k == 1 && !storage.AcceptBallot(applied.index,commit,effective.index,member(from)) { return 0 }
