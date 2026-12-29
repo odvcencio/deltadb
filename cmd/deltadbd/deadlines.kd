@@ -1,0 +1,21 @@
+pkg main
+
+func validBudget(ms: u64) -> bool {
+    return ms > 0 && ms <= 3600000
+}
+
+func clientOpen(now: u64, deadline: u64) -> bool {
+    return now < deadline
+}
+
+func remainingMs(now: u64, deadline: u64) -> u32 ! LinkErr {
+    if !clientOpen(now,deadline) { fail LinkErr.Timeout }
+    return (1+(deadline-now-1)/1000000) as u32
+}
+
+verify "client_progress"(ms: u64, now: u64, later: u64, deadline: u64) {
+    verify.invariant(!validBudget(ms) || (ms >= 1 && ms <= 3600000),"timeout fits the socket API and is never zero")
+    verify.invariant(!clientOpen(deadline,deadline),"the read budget expires at equality")
+    verify.invariant(clientOpen(now,deadline) || later < now || !clientOpen(later,deadline),"a partial frame cannot reopen an expired budget as time advances")
+    verify.invariant(later >= deadline || !clientOpen(now,deadline) || clientOpen(later,deadline),"a live budget lasts until expiry")
+}

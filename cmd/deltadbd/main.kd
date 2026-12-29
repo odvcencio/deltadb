@@ -54,6 +54,7 @@ struct Session {
 @guarded
 var (
     db: ServerState
+    clientBudgetNs: u64 = 60000000000u64
     lut: [512]f32
     scratchPath: [4096]u8
     queryRows: [8192]u32
@@ -148,7 +149,7 @@ enum StartErr {
 }
 
 // Why a connection ends.
-enum LinkErr { Closed, BadStartup, BadLength, }
+enum LinkErr { Timeout, Closed, BadStartup, BadLength, }
 
 // The self-check that failed. The number is unique in this file.
 enum CheckErr { Failed(u32), }
@@ -1682,19 +1683,32 @@ func systemError(code: i32, mut out: []mut u8) -> usize {
     return pgError(out,b"58030",b"storage failure")
 }
 
-func send(fd: i32, data: []u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw {
+func clientDeadline() -> u64 uses /clock:ro {
+    let now = clock.mono_ns() as u64
+    return now+min(clientBudgetNs,18446744073709551615u64-now)
+}
+
+func clientRemaining(deadline: u64) -> u32 ! LinkErr uses /clock:ro {
+    let now = clock.mono_ns() as u64
+    return remainingMs(now,deadline)?
+}
+
+func send(fd: i32, data: []u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
+    let deadline = clientDeadline()
     var p: usize = 0
     while p < data.len {
-        let n = net.write(fd,data[p..data.len])?
+        let ms = clientRemaining(deadline)?
+        let n = net.write_timeout(fd,data[p..data.len],ms)?
         if n == 0 { fail LinkErr.Closed; }
         p = p+n
     }
 }
 
-func receive(fd: i32, mut dst: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
+func receive(fd: i32, mut dst: []mut u8, deadline: u64) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro {
     var p: usize = 0
     while p < dst.len {
-        let n = net.read_timeout(fd,dst[p..dst.len],60000)?
+        let ms = clientRemaining(deadline)?
+        let n = net.read_timeout(fd,dst[p..dst.len],ms)?
         if n == 0 { fail LinkErr.Closed; }
         p = p+n
     }
@@ -1731,11 +1745,13 @@ func pgPasswordValid(frame: []u8, mut scratch: []mut u8) -> bool {
 }
 
 func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    // Negotiation, startup and authentication share one read budget.
+    let opening = clientDeadline()
     while true {
-        receive(fd,buf[0..4])?
+        receive(fd,buf[0..4],opening)?
         let n = readBE(buf,0)
         if n < 8 || n > buf.len { fail LinkErr.BadLength; }
-        receive(fd,buf[4..n])?
+        receive(fd,buf[4..n],opening)?
         let code = readBE(buf,4)
         if code == 196608 { break; }
         if code != 80877103 || n != 8 { fail LinkErr.BadStartup; }
@@ -1743,11 +1759,11 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
     }
     if passwordSet {
         send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x03")?
-        receive(fd,buf[0..5])?
+        receive(fd,buf[0..5],opening)?
         let length = readBE(buf,1)
         var valid = false
         if length >= 5 && length < buf.len {
-            receive(fd,buf[5..length+1])?
+            receive(fd,buf[5..length+1],opening)?
             valid = pgPasswordValid(buf[0..length+1],out)
         }
         if !valid {
@@ -1759,11 +1775,12 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
     resetPrepared(id-16)
     send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I")?
     while true {
-        receive(fd,buf[0..5])?
+        let deadline = clientDeadline()
+        receive(fd,buf[0..5],deadline)?
         let n = readBE(buf,1)
         if n < 4 || n >= buf.len { fail LinkErr.BadLength; }
         if buf[0] == 88 { break; }
-        receive(fd,buf[5..n+1])?
+        receive(fd,buf[5..n+1],deadline)?
         var size: usize = 0
         if peerCount == 0 {
             let token = <-lock
@@ -1814,6 +1831,7 @@ func endRead(lock: chan<u8>) {
 
 func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var authed = !passwordSet
+    var deadline = clientDeadline()
     var size: usize = 0
     var cmd: wire.RespCommand
     while true {
@@ -1822,7 +1840,8 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
             send(fd,out[0..err])?
             break
         }
-        let n = net.read_timeout(fd,buf[size..buf.len],60000)?
+        let ms = clientRemaining(deadline)?
+        let n = net.read_timeout(fd,buf[size..buf.len],ms)?
         if n == 0 { break; }
         size = size+n
         var p: usize = 0
@@ -1902,6 +1921,7 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
         // Flush before waiting for a split request. Never hold the database
         // lock while a slow client drains the output.
         if used > 0 { send(fd,out[0..used])?; }
+        if p > 0 { deadline = clientDeadline() }
         size = size-p
         for i in 0..size { buf[i] = buf[p+i]; }
     }
@@ -3100,6 +3120,11 @@ func run() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | r
         else if storage.TblEqual(flag,b"--resp") { redis = value; }
         else if storage.TblEqual(flag,b"--raft") { peer = value; }
         else if storage.TblEqual(flag,b"--data") { dataDir = value; }
+        else if storage.TblEqual(flag,b"--client-timeout-ms") {
+            let ms = number(str.as_bytes(value)) ?? 0
+            if !validBudget(ms) { fail StartErr.Option }
+            clientBudgetNs = ms*1000000
+        }
         else if storage.TblEqual(flag,b"--raft-secret") { raftSecret = value; }
         else if storage.TblEqual(flag,b"--password") { secret = value; }
         else if storage.TblEqual(flag,b"--peers") { peers = value; }

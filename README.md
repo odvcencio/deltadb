@@ -21,7 +21,7 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--password`, `--raft-secret`, `--self-check`) |
+| `cmd/deltadbd/` | `main.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
@@ -39,6 +39,13 @@ negative codes.
 ## Bounded replica catch-up
 
 ### Live servers
+
+Use `--client-timeout-ms 5000` to give each incoming frame and each
+outgoing response buffer five seconds. The default is 60000 ms. The
+range is 1 to 3600000 ms. PostgreSQL negotiation and login share one
+read deadline. Fragments of a PostgreSQL message or RESP command do
+not restart the timer. Idle clients disconnect and open transactions
+roll back. This setting does not limit query execution or Raft RPCs.
 
 Start a leader candidate with `--raft-batch 16` to send at most 16
 consecutive WAL entries to each peer per round. The default is 16.
@@ -240,7 +247,7 @@ The original 0.18.0 binary predates this option.
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 47 functions against
+The [protocol file](tests/server.protocol) checks 49 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -257,6 +264,13 @@ a cycle when it releases its last permit. The model assumes distinct
 single-permit channels, finite internal work and eventual completion
 of I/O. It treats nested calls as separate checks. It gives no time
 bound or admission guarantee for an idle task.
+
+`liveness strong ranked` also checks for cycles in the active control
+flow of each of the five roles. Under the same assumptions, with one
+permit requested at a time in increasing order, the rank argument
+applies to any finite number of those roles. Input before the first
+permit stays outside this rank. Separate checks cover the deadline
+arguments on the wire and the [expiry rule](cmd/deltadbd/deadlines.kd).
 
 The [value predicates](storage/values.kd) check SQL equality, null
 tests, outer joins, constraints, record kinds and frame lengths.

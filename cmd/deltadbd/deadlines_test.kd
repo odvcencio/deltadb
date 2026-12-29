@@ -1,0 +1,12 @@
+pkg main
+
+test "socket budgets round up without extending an expired request" {
+    assert(!validBudget(0) && validBudget(1) && validBudget(3600000) && !validBudget(3600001))
+    assert(remainingMs(1,3600000000001u64)? == 3600000)
+    assert(remainingMs(0,1000001)? == 2)
+    assert(remainingMs(1,1000001)? == 1)
+    assert(remainingMs(18446744073709551614u64,18446744073709551615u64)? == 1)
+    let expired = remainingMs(15,15)
+    let late = remainingMs(16,15)
+    assert(expired.err != 0 && late.err != 0)
+}

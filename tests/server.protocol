@@ -1,6 +1,23 @@
 locks gate lock
 schedule main.pgSession main.respSession main.raftSession main.ticker main.worker main.pgSession main.respSession
-liveness strong
+liveness strong ranked
+
+# Budget a whole response or incoming frame. Each partial transfer
+# must recheck the same deadline before issuing the next timed syscall.
+check main.send
+args main.clientRemaining deadline
+args linuxrt.WriteTimeout fd,data[p..data.len],ms
+0 let.deadline=clientDeadline() 1
+1 ok.main.clientRemaining 2
+2 ok.linuxrt.WriteTimeout 1
+1 return 1
+
+check main.receive
+args main.clientRemaining deadline
+args linuxrt.ReadTimeout fd,dst[p..dst.len],ms
+0 ok.main.clientRemaining 1
+1 ok.linuxrt.ReadTimeout 0
+0 return 0
 
 # Durable file and rename sequence.
 check storage.syncFile
@@ -156,6 +173,14 @@ check main.markCommitted
 # Standalone clients use just the database lock. Replicated clients
 # must settle their own proposal before releasing either permit.
 check main.pgSession
+0 let.opening=clientDeadline() 0
+0 call.main.receive(fd,buf[0..4],opening) 0
+0 call.main.receive(fd,buf[4..n],opening) 0
+0 call.main.receive(fd,buf[0..5],opening) 0
+0 call.main.receive(fd,buf[5..length+1],opening) 0
+0 let.deadline=clientDeadline() 0
+0 call.main.receive(fd,buf[0..5],deadline) 0
+0 call.main.receive(fd,buf[5..n+1],deadline) 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -185,6 +210,10 @@ args main.settleProposal lock,before
 0 return 0
 
 check main.respSession
+args main.clientRemaining deadline
+args linuxrt.ReadTimeout fd,buf[size..buf.len],ms
+0 ok.main.clientRemaining 0
+0 ok.linuxrt.ReadTimeout 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
