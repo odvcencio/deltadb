@@ -240,7 +240,7 @@ The original 0.18.0 binary predates this option.
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 46 functions against
+The [protocol file](tests/server.protocol) checks 47 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -263,12 +263,18 @@ tests, outer joins, constraints, record kinds and frame lengths.
 The protocol checks selected expressions in the server, including
 the arguments to the WAL and table validators and the distinction
 between a PostgreSQL null and a field with zero bytes. It compares
-source expressions and cannot resolve arbitrary aliases.
+source expressions and cannot resolve arbitrary aliases. The encoder
+check distinguishes writes of the table header, null marker, cell
+length and checksum by the arguments at each call.
 
 The [crash model](tests/deltadb_verify.kd) checks equal-length records
 with different bytes. Before directory sync either complete record may
 survive an atomic rename. After file and directory sync only the new
-bytes may survive. A separate check writes four arbitrary bytes in two
+bytes may survive. The recovered-row check in `storage/values.kd`
+reads two little-endian lengths, validates them and applies the SQL
+filters. A null key selects both original bytes. An empty key selects
+both replacement bytes. The four payload bytes are independent inputs.
+A separate check writes four arbitrary bytes in two
 chunks, syncs them and loses an unsynced suffix. These checks model a
 file and one replacement. The live tests exercise real storage.
 

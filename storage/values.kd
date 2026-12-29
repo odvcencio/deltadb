@@ -95,3 +95,44 @@ verify "record_kinds"(kind: u8, voters: bool, size: usize) {
     verify.invariant(kind != 12 || !voters || size != 10 || ok, "valid voter changes can replay")
     verify.invariant(kind != 13 || ok, "new SQL can replay regardless of the roster")
 }
+
+// Both versions contain two cells and occupy ten bytes. A torn rename
+// could pass the frame checks while pairing the old key with new data.
+// Follow the surviving marker into the same predicates used by SQL.
+verify "recovered_row"(oldA: u8, oldB: u8, newA: u8, newB: u8) {
+    rfork(1) {
+        let media = memfs.faulty()
+        mount(media, "/fs/log")
+        let prior = plan9.open("/fs/log/table", 4)?
+        plan9.write_all(prior, b"\xff\xff\xff\xff")?
+        plan9.write_all(prior, [2, 0, 0, 0, oldA, oldB])?
+        plan9.ctl(prior, 0)
+        plan9.clunk(prior)
+        let dir = plan9.open("/fs/log/ctl", 5)?
+        plan9.ctl(dir, 1)
+        let next = plan9.open("/fs/log/next", 4)?
+        plan9.write_all(next, b"\0\0\0\0")?
+        plan9.write_all(next, [2, 0, 0, 0, newA, newB])?
+        plan9.ctl(next, 0)
+        plan9.clunk(next)
+        plan9.rename("/fs/log/next", "/fs/log/table")?
+        plan9.clunk(dir)
+        media.simulate_power_cut()
+        let data = plan9.read_file("/fs/log/table")?
+        verify.invariant(data.len == 10, "both cell lengths and the full payload survived")
+        let keyWindow = data.len - 4
+        let valueWindow = data.len - 8
+        let key = (data[0] as usize) + (data[1] as usize) * 256 + (data[2] as usize) * 65536 + (data[3] as usize) * 16777216
+        let size = (data[4] as usize) + (data[5] as usize) * 256 + (data[6] as usize) * 65536 + (data[7] as usize) * 16777216
+        verify.invariant(key == 4294967295 || key == 0, "a whole null or empty key")
+        verify.invariant(TableCellFrame(3u16, false, key, 32768, keyWindow), "the key frame can be decoded")
+        verify.invariant(size == 2 && TableCellFrame(3u16, true, size, 32768, valueWindow), "a full non-null value follows")
+        let missing = key == 4294967295
+        let isNull = SqlNullHit(missing, false)
+        let isEmpty = SqlEqualHit(missing, false, key == 0)
+        verify.invariant(isNull || isEmpty, "one filter retrieves the recovered row")
+        verify.invariant(!isNull || !isEmpty, "the filters never overlap")
+        verify.invariant(!isNull || (data[8] == oldA && data[9] == oldB), "IS NULL retrieves the original value")
+        verify.invariant(!isEmpty || (data[8] == newA && data[9] == newB), "empty text retrieves the replacement value")
+    }
+}

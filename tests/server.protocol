@@ -382,6 +382,32 @@ args storage.WalFrameFits size,payload,remaining,disk.frame.len
 2 return 2
 3 return 3
 
+# The table header, null marker, cell length and final checksum all use
+# one writer. Check its arguments in each phase, including the payload offset.
+check storage.TblSnapshotEncode
+args storage.TblIsNull rasi32,casi32
+args storage.tbl_cell r,c
+args storage.tbl_copy dst,off+4,val
+0 call.wire.WirePutU32LE(dst,0,0x31534254) 1
+1 set.version=3 1
+1 call.wire.WirePutU16LE(dst,off,rasu16) 2
+2 call.wire.WirePutU64LE(dst,off+3,g_tbl.row_pk[r]asu64) 1
+1 call.storage.TblIsNull 3
+3 set.version=3 4
+4 call.wire.WirePutU32LE(dst,off,0xffffffff) 1
+3 call.storage.tbl_cell 5
+5 let.val=tbl_cell(r,c) 6
+6 call.wire.WirePutU32LE(dst,off,val.lenasu32) 7
+7 call.storage.tbl_copy 1
+1 call.wire.WirePutU16LE(dst,4,version) 8
+8 call.wire.WirePutU16LE(dst,8,count) 9
+9 call.wire.WirePutU32LE(dst,off,wire.WireCrc(dst[0..off])) 10
+0 return 0
+1 return 1
+3 return 3
+6 return 6
+10 return 10
+
 # Preflight the entire snapshot before detaching a live table.
 check storage.TblSnapshotDecode
 0 guard.storage.tbl_restore 1
