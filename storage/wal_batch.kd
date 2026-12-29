@@ -1,0 +1,80 @@
+pkg storage
+
+import deltadb.wire
+
+// A catch-up message has one count byte, the last term (u64 LE) and
+// consecutive ordinary WAL frames. No new on-disk representation.
+const MaxWalBatch: u64 = 64
+
+func WalCopyBatch(prev: u64, through: u64, mut dst: []mut u8) -> usize ! (WalErr | Errno) uses /fs:rw {
+    if prev < disk.base || through > disk.durable || through <= prev || through-prev > MaxWalBatch { fail WalErr.WrongPosition }
+    if dst.len < 9 { fail WalErr.TooLarge }
+    var off = locate(prev+1)?
+    var seq = prev
+    var pos: usize = 9
+    while seq < through {
+        if dst.len-pos < disk.frame.len { fail WalErr.TooLarge }
+        let size = readFrame(off,dst[pos..])?
+        if size == 0 || wire.WireGetU64LE(dst,pos+24) != seq || wire.WireGetU64LE(dst,pos+16) != seq+1 { fail WalErr.Damaged }
+        seq += 1
+        if seq == through { wire.WirePutU64LE(dst,1,wire.WireGetU64LE(dst,pos+32)) }
+        pos += size
+        off += size as u64
+    }
+    dst[0] = (through-prev) as u8
+    return pos
+}
+
+// Check the complete message before truncating a conflicting suffix or
+// appending anything. A short write can leave whole frames on disk. The
+// normal restart scan recovers that prefix and the leader can retry.
+func WalAcceptBatch(prev: u64, prevTerm: u64, leaderTerm: u64, committed: u64, data: []u8) -> bool ! (WalErr | Errno) uses /fs:rw {
+    if writer < 0 || disk.blocked { fail WalErr.Blocked }
+    if data.len < 9 || data[0] < 2 || (data[0] as u64) > MaxWalBatch { return false }
+    if (data[0] as u64) > 0xffffffffffffffffu64-prev || prev < disk.base || prev > disk.durable { return false }
+    if committed > disk.durable || WalTermAt(prev)? != prevTerm { return false }
+    var seq = prev
+    var term = prevTerm
+    var pos: usize = 9
+    var first = data.len
+    var change: u64
+    for i in 0..(data[0] as usize) {
+        let size = frameSize(data[pos..],(data.len-pos) as u64)
+        if size == 0 || data[pos+3] < 5 || data[pos+3] > 11 { return false }
+        if wire.WireGetU32LE(data,pos+72) != wire.WireCrc(data[pos+80..pos+size]) { return false }
+        if wire.WireGetU64LE(data,pos+24) != seq || wire.WireGetU64LE(data,pos+16) != seq+1 { return false }
+        seq += 1
+        let nextTerm = wire.WireGetU64LE(data,pos+32)
+        if nextTerm < term || nextTerm > leaderTerm { return false }
+        term = nextTerm
+        if first == data.len && (seq > disk.durable || WalTermAt(seq)? != term) {
+            if seq <= committed { return false }
+            change = seq
+            first = pos
+        }
+        pos += size
+    }
+    if pos != data.len || term != wire.WireGetU64LE(data,1) { return false }
+    if first == data.len { return true }
+    if change <= disk.durable { WalTruncateFrom(change)? }
+    disk.blocked = true
+    pos = first
+    while pos < data.len {
+        let n = fs.append(writer,data[pos..])?
+        if n == 0 { fail WalErr.NotWritten }
+        pos += n
+    }
+    syncFile(writer)?
+    pos = first
+    while pos < data.len {
+        let size = wire.WireGetU32LE(data,pos+8) as usize
+        remember(change,disk.bytes,wire.WireGetU64LE(data,pos+32))
+        disk.bytes += size as u64
+        pos += size
+        if pos < data.len { change += 1 }
+    }
+    disk.end = seq
+    disk.durable = seq
+    disk.blocked = false
+    return true
+}

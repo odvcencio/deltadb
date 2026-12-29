@@ -21,7 +21,7 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--password`, `--raft-secret`, `--self-check`) |
+| `cmd/deltadbd/` | `main.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-batch`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
@@ -37,6 +37,52 @@ choose the RESP error text. The table and transaction engines still return
 negative codes.
 
 ## Bounded replica catch-up
+
+### Live servers
+
+Start a leader candidate with `--raft-batch 16` to send at most 16
+consecutive WAL entries to each peer per round. The default is 16.
+Each server accepts a limit from 1 through 64 and uses it when leading.
+Use 1 for single-entry replication. Each turn sends one RPC per peer.
+A peer behind the checkpoint receives a snapshot in its own turn.
+
+The leader sends retained WAL frames in log order. The follower checks
+every length, sequence, predecessor, term and checksum before it changes
+the log. It skips an already matched prefix, protects committed entries,
+and syncs all new frames together before replying. A conflicting suffix
+requires a separate synced truncation. Only an acknowledgment of the
+round's target index and term can count toward quorum.
+
+A peer that rejects the batch opcode at the same previous index gets
+single entries for the rest of the term. A shorter prefix hint can move
+the next probe back. A timeout never advances the peer. The WAL and
+snapshot file formats stay the same.
+
+Read `INFO` over RESP or run `SHOW deltadb.status` over PostgreSQL.
+These counters cover all peers since server startup.
+
+| Metric | Meaning |
+|---|---|
+| `raft_batch_limit` | Maximum entries per peer per round |
+| `raft_batch_peak` | Largest acknowledged entry count in one RPC |
+| `raft_batch_yields` | Acknowledged entry batches that ended before the round target |
+| `raft_entry_acks` | Entries acknowledged, including single entries and retries |
+| `raft_snapshot_acks` | Acknowledged snapshot installations |
+| `raft_backtracks` | Rejected prefix probes that moved the cursor back |
+
+Build `deltadbd` as shown below, then run the local tests. Each live
+test starts separate server processes with private data directories and
+loopback TCP ports. The WAL test takes the path of a new directory.
+
+```sh
+python3 tests/live_catchup_test.py ./deltadbd --nodes 5 --entries 512 --budget 32
+python3 tests/live_catchup_test.py ./deltadbd --snapshot --entries 256 --budget 8
+python3 tests/live_catchup_test.py ./deltadbd --partial-vote --entries 128 --budget 4
+python3 tests/live_catchup_test.py ./deltadbd --election
+kuda run tests/native_wal_batch -- "$(mktemp -d)/wal"
+```
+
+### In-memory model
 
 Use `raft.ReplCatchupBatch(peer, term, max_frames)` in the in-memory
 five-node replication model. For example, this call checks at most
@@ -67,12 +113,14 @@ call sends data over the network or installs a snapshot. Run
 `kuda test ./raft` for damaged frames and `kuda run tests/native_replica`
 for deterministic checks against a five-node quorum model.
 
-With the [standalone verifier](https://github.com/odvcencio/kuda/pull/244)
-run `kuda verify --json tests/deltadb_verify.kd`. Check for four entries
-in `verify_blocks`. Older compilers could skip the blocks and exit
-successfully. The batch model checks that progress stays between the
-starting position and both upper bounds over all three unsigned 32-bit
-inputs. Run `kuda test tests/deltadb_verify.kd` separately for wire sizes.
+Use [Kuda with checked subtraction](https://github.com/odvcencio/kuda/pull/259)
+for `kuda verify --json tests/deltadb_verify.kd`. Expect four entries
+in `verify_blocks`. The batch model checks that a cursor no greater
+than the durable position advances by at most the remaining log and the
+budget. Both positions span the full unsigned 64-bit range. The budget
+is an unsigned 32-bit value. These assertions cover the arithmetic.
+The live tests cover packet exchange and recovery. Run
+`kuda test tests/deltadb_verify.kd` separately for wire sizes.
 
 ## Recovery after a crash
 

@@ -1,5 +1,5 @@
 // DeltaDB (δDB) formal verification & deterministic simulation suite.
-// Use the standalone compiler from Kuda #244 or newer.
+// Use standalone Kuda with checked unsigned subtraction in verify blocks.
 //   kuda verify --json tests/deltadb_verify.kd
 //   kuda test tests/deltadb_verify.kd
 //   kuda run tests/native_replica
@@ -132,16 +132,16 @@ verify "deltadb_tx_and_pgwire_fsm_invariants" {
 // A retained batch advances by at most the budget and the remaining
 // durable prefix. The executable test also covers partitions, log gaps,
 // term changes and frame checks against the actual replication code.
-verify "deltadb_catchup_batch_bounds"(matched: u32, remaining: u32, budget: u32) {
-    let start: u64 = matched as u64
-    let available: u64 = remaining as u64
-    let limit: u64 = budget as u64
-    var work: u64 = available
+verify "deltadb_catchup_batch_bounds"(matched: u64, durable: u64, budget: u32) {
+    var start = matched
+    if start > durable { start = durable }
+    let limit = budget as u64
+    var work = durable - start
     if work > limit { work = limit }
-    let next: u64 = start + work
+    let next = start + work
     verify.invariant(start <= next, "matched prefix must not retreat")
-    verify.invariant(next <= start + available, "stop at the durable end")
-    verify.invariant(next <= start + limit, "respect the batch budget")
+    verify.invariant(next <= durable, "stop at the durable end")
+    verify.invariant(next - start <= limit, "respect the batch budget")
 }
 
 test "deltadb_wire_sizes" {
