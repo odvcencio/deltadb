@@ -502,8 +502,12 @@ func WalOpenMode(dir: str, cluster: bool) -> i32 ! (WalErr | Errno) uses /fs:rw 
     fs.mkdir_all(dir)?
     let legacyLen = pathJoin(disk.path,dir,b"checkpoint.snap")?
     let legacy = fs.open_ro(disk.path[0..legacyLen].as_str())
-    if legacy.err == 0 { fs.close(legacy.val); fail WalErr.OldFormat; }
-    if legacy.err != 2 { fail legacy.err; }
+    // Only an absent legacy checkpoint permits normal recovery.
+    if legacy.err != 2 {
+        let old = legacy?
+        fs.close(old)
+        fail WalErr.OldFormat
+    }
     disk.syncs = 0
     disk.baseTerm = 0
     disk.wal_corrupt_skipped = 0

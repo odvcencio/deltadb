@@ -61,16 +61,28 @@ def catchup(binary, root, count, entries, budget, snapshot=False, election=False
             leader.kill()
             restarted = laggards.pop()
             start(restarted)
-            leader, _ = wait_leader(nodes, timeout=12, exclude_id=leader.node_id)
-            # Election only establishes a term. Wait for the matched
-            # prefix before requiring that a new write can reach quorum.
-            with connect(nodes[restarted]) as client:
-                deadline = time.monotonic()+20
-                while client.info()["published_lsn"] < entries:
-                    assert time.monotonic() < deadline
-                    time.sleep(0.01)
+            leader, elected = wait_leader(nodes, timeout=12, exclude_id=leader.node_id)
+            # At an exact batch boundary the returning voter's last data
+            # frame can arrive one turn before the election barrier.
+            # Require both replicas to publish the new term before SET.
+            assert elected["term"] > original["term"]
+            barrier = before["published_lsn"] + 1
+            deadline = time.monotonic()+20
+            for peer in (leader, nodes[restarted]):
+                with connect(peer) as client:
+                    while True:
+                        status = client.info()
+                        check_info(status)
+                        if status["published_lsn"] >= barrier:
+                            assert status["term"] == elected["term"], status
+                            assert status["leader"] == leader.node_id, status
+                            assert status["durable_lsn"] == status["published_lsn"], status
+                            break
+                        assert time.monotonic() < deadline, (barrier, status)
+                        time.sleep(0.01)
             with connect(leader) as client:
-                assert client.cmd("SET", "newterm", "committed") == "OK"
+                reply = client.cmd("SET", "newterm", "committed")
+                assert reply == "OK", (reply, client.info())
                 before = client.info()
             laggards.append(original["leader"]-1)
         if partial_vote:

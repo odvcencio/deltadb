@@ -133,8 +133,8 @@ call sends data over the network or installs a snapshot. Run
 `kuda test ./raft` for damaged frames and `kuda run tests/native_replica`
 for deterministic checks against a five-node quorum model.
 
-Use [Kuda with checked subtraction](https://github.com/odvcencio/kuda/pull/259)
-for `kuda verify --json tests/deltadb_verify.kd`. Expect four entries
+Use Kuda with atomic replacement support for
+`kuda verify --json tests/deltadb_verify.kd`. Expect six entries
 in `verify_blocks`. The batch model checks that a cursor no greater
 than the durable position advances by at most the remaining log and the
 budget. Both positions span the full unsigned 64-bit range. The budget
@@ -229,6 +229,44 @@ commit position and the prefix it matched. Recovery and live delivery
 share an application cursor. A mismatch stops successful responses.
 Both PostgreSQL and RESP check the proposal position before reporting
 a confirmed write.
+
+To check the paths through the server, use a standalone Kuda build
+with [handler protocols](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#check-handler-protocols).
+The original 0.18.0 binary predates this option.
+
+```sh
+kuda verify --json --protocol tests/server.protocol cmd/deltadbd
+```
+
+The [protocol file](tests/server.protocol) checks 30 functions against
+the compiler's control flow. For a replicated write, PostgreSQL and
+RESP take the proposal gate before the database lock. They sample the
+durable position, run the command and settle the result before releasing
+the permits. A new write needs a quorum for this term and a published
+prefix covering the proposal. A failed confirmation takes the error
+path. During peer I/O the caller releases the database lock and checks
+the replica again on reacquisition.
+
+The scheduler interleaves two clients of each protocol, one inbound
+Raft request, a ticker and a worker. It checks that each reachable
+combination of their protocol states has a path back to idle. The ticker
+finishes a cycle when it releases its last permit. A stalled branch must
+reach its own release or exit. The check assumes
+distinct single-permit channels and treats nested calls as separate
+checks. This result allows unfair schedules that never finish.
+
+Direct assignments and calls use the source expressions in the table.
+The check covers the selected events. Arbitrary SQL results, byte
+contents, aliases, operating system behavior and unlisted calls remain
+outside it. Two
+separate crash checks use an atomic rename model. A cut before directory
+sync can preserve either file length. A cut after file and directory sync
+must preserve the replacement length. Run the live tests below to check
+real data across restarts.
+
+An election may finish one catch-up batch before the new term's log
+entry reaches the returning voter. The election test waits for both
+replicas to publish that entry, then requires the first write to succeed.
 
 The [server package tests](cmd/deltadbd/refinement_test.kd) compare
 the live quorum calculation with independent vote counts across all
