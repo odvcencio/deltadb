@@ -248,7 +248,7 @@ kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 56 functions against
+The [protocol file](tests/server.protocol) checks 60 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -456,7 +456,8 @@ sessions that need that lock.
 GET and MGET reuse the bulk frame stored with each value. SQL and snapshots
 read the same payload without its framing. Integer columns keep a parsed
 sort key for each nonempty cell. These changes reserve an extra 72 KiB for
-framing and 512 KiB for sort keys. The WAL and checkpoint formats are unchanged.
+framing and 512 KiB for sort keys. The range scan adds a 32 KiB validity bitmap.
+The WAL and checkpoint formats are unchanged.
 
 See [`RESULTS.md`](RESULTS.md) for measurements from the published release. For deployment manifests, see [`deploy/README.md`](deploy/README.md).
 
@@ -489,6 +490,45 @@ instructions including comparisons and boolean operations. IN and
 BETWEEN expand into comparisons. The [Kuda checks](storage/predicates.kd)
 cover three-valued logic and distinctness. The server protocol follows
 the actual truth stack and the final write of a matching row.
+
+For a single signed integer bound, or a lower and upper bound on the
+same integer column, `EXPLAIN` can report `Integer Range Scan`. This
+still scans row slots. It compares integers decoded when cells change.
+It skips nulls and falls back to the complete filter for a legacy empty
+cell or an invalid number. For example, try
+`EXPLAIN SELECT score FROM jobs WHERE score >= 5 AND score < 9`.
+Building or restoring a secondary index checks that every live non-null
+row has exactly one reachable entry, even across a wraparound.
+
+### Check equivalent query plans
+
+Use a standalone Kuda compiler with support for checked polynomial
+identities. Run these commands from the repository root.
+
+```sh
+kuda verify storage/algebra.kd
+kuda verify --protocol tests/server.protocol cmd/deltadbd
+kuda verify --protocol tests/strategies.protocol sql
+kuda test ./storage
+kuda test ./cmd/deltadbd
+kuda test ./sql
+kuda run tests/native_aggregate
+```
+
+The [algebra checks](storage/algebra.kd) treat a result as a bag.
+Each tuple has a count, so losing a duplicate changes the answer.
+They cover partitioned joins, projection, selection, null extension,
+counts and pagination at a given rank. The [query engine checks](tests/strategies.protocol)
+follow the build, probe and batch loops of the separate query IR. Its
+merge join requires sorted probes and its inner keys are unique within
+a snapshot. The tests compare all three join strategies with direct
+version reads. The PostgreSQL endpoint uses its own table executor.
+Its tests compare row identities against a full predicate evaluation
+and a partial sort against a full sort. These checks cover the stated
+operator laws and tested executions. They leave arbitrary SQL rewrites
+and the parser outside the proof.
+
+### Sort and page results
 
 Use up to 32 sort keys, each with ASC or DESC and optional NULLS FIRST
 or NULLS LAST. By default, nulls come last for ASC and first for DESC.

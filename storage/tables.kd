@@ -59,6 +59,7 @@ struct TableStorage {
     row_big_off: [262144]u32,
     // Derived on writes and undo. Snapshots omit this cache.
     row_number: [262144]i64,
+    decoded: [8192]u32,
     text_pool: [8388608]u8,
     text_pool_len: usize,
     idx_tbl: [16]u8,
@@ -236,6 +237,7 @@ func TblSetNull(row: i32, cid: i32) -> i32 {
     g_tbl.row_big_off[p] = 0
     g_tbl.row_val_len[p] = 0
     g_tbl.row_number[p] = 0
+    g_tbl.decoded[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     g_tbl.nulls[row] |= 1u32 << (cid as u32)
     return 0
 }
@@ -310,6 +312,40 @@ func idx_change(i: usize, r: usize, remove: bool) {
     }
 }
 
+// Check a complete candidate before publishing it. Starting at a vacant
+// slot linearizes every probe chain, including one spanning slot zero.
+// Without a vacancy every probe traverses the whole ring. A tombstone
+// keeps a chain open but cannot stand for a live row.
+func indexComplete(i: usize) -> bool {
+    let tid = g_tbl.idx_tbl[i] as i32
+    let col = g_tbl.idx_col[i] as i32
+    if !tbl_column(tid,col) { return false }
+    let base = i*TBL_IDX_SLOTS
+    var origin: usize
+    while origin < TBL_IDX_SLOTS && g_tbl.slots[base+origin] != 0 { origin += 1 }
+    var seen: [8192]bool
+    var first: usize
+    for offset in 0..TBL_IDX_SLOTS {
+        let entry = g_tbl.slots[base+((origin+offset)&16383)]
+        if entry == 0 {
+            first = offset+1
+            continue
+        }
+        if entry == 65535 { continue }
+        let r = (entry as usize)-1
+        if r >= TBL_MAX_ROWS || seen[r] || !tbl_live(r,tid) || TblIsNull(r as i32,col) { return false }
+        if origin < TBL_IDX_SLOTS {
+            let start = (IdxStart(tbl_cell(r,col as usize))+TBL_IDX_SLOTS-origin)&16383
+            if !SqlProbeReachable(first as u32,start as u32,offset as u32) { return false }
+        }
+        seen[r] = true
+    }
+    for r in 0..TBL_MAX_ROWS {
+        if seen[r] != (tbl_live(r,tid) && !TblIsNull(r as i32,col)) { return false }
+    }
+    return true
+}
+
 func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> i32 {
     if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
     if !tbl_column(tid, cid) { return -TBL_ERR_COL }
@@ -327,6 +363,7 @@ func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> 
     for r in 0..8192 {
         if tbl_live(r, tid) { idx_change(i, r, false) }
     }
+    if !indexComplete(i) { return -TBL_ERR_CORRUPT }
     g_tbl.indexes = i + 1
     return i as i32
 }
@@ -343,7 +380,7 @@ func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
         if entry == 0 || n == out_rows.len { break }
         if entry != 65535 {
             let r: usize = (entry as usize) - 1
-            if SqlEqualHit(TblIsNull(r as i32,g_tbl.idx_col[iid] as i32),false,TblEqual(tbl_cell(r, g_tbl.idx_col[iid] as usize), key)) {
+            if SqlIndexHit(tbl_live(r,g_tbl.idx_tbl[iid] as i32),TblIsNull(r as i32,g_tbl.idx_col[iid] as i32),TblEqual(tbl_cell(r, g_tbl.idx_col[iid] as usize), key)) {
                 out_rows[n] = r as u32
                 n = n + 1
             }
@@ -517,6 +554,7 @@ func TblInsert(tid: i32, pk: i64) -> i32 {
     g_tbl.row_tbl[free] = tid as u8
     g_tbl.row_pk[free] = pk
     g_tbl.nulls[free] = 0
+    g_tbl.decoded[free] = 0
     pk_link(free)
     g_tbl.counts[tid] = g_tbl.counts[tid] + 1
     for c in 0..32 {
@@ -547,9 +585,35 @@ func integerKey(val: []u8, mut scratch: []mut u8) -> []u8 {
 // Decode each integer once. Restoring a snapshot also uses TblSetCell.
 // Empty cells have no sort key and compare before nonempty cells.
 func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
+    let bit = 1u32 << (cid as u32)
+    g_tbl.decoded[p/32] &= 0xffffffffu32 ^ bit
     if value.len > 0 && TblColPgOid(tid,cid) == 20 {
-        g_tbl.row_number[p] = text.ParseInt(value) ?? 0i64
+        let parsed = text.ParseInt(value)
+        g_tbl.row_number[p] = parsed ?? 0i64
+        if parsed.err == 0 && value[0] != 43 { g_tbl.decoded[p/32] |= bit }
     }
+}
+
+// Each decoded bit says row_number was obtained from this nonempty
+// cell using the same signed parser as the SQL evaluator. Legacy or
+// malformed values require the ordinary path, including its errors.
+func TblSelectIntRange(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
+    if TblColPgOid(tid,cid) != 20 || out.len < TBL_MAX_ROWS { return -1 }
+    g_tbl.last_used_index = false
+    let bit = 1u32 << (cid as u32)
+    var kept: usize
+    for r in 0..TBL_MAX_ROWS {
+        if !tbl_live(r,tid) { continue }
+        let missing = (g_tbl.nulls[r] & bit) != 0
+        if !missing && (g_tbl.decoded[r] & bit) == 0 { return -1 }
+        let v = g_tbl.row_number[r*32+(cid as usize)]
+        let hit = SqlRangeHit(missing,v < low,v == low,v > high,v == high,openLow,openHigh)
+        if hit {
+            out[kept] = r as u32
+            kept = kept+1
+        }
+    }
+    return kept as i32
 }
 
 func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
@@ -889,6 +953,7 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             g_tbl.row_tbl[r] = t as u8
             g_tbl.row_pk[r] = key as i64
             g_tbl.nulls[r] = 0
+            g_tbl.decoded[r] = 0
             pk_link(r)
             g_tbl.counts[t] = g_tbl.counts[t] + 1
             for c in 0..32 {
@@ -951,7 +1016,7 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         for i in 0..indexes {
             let p: usize = names[i]
             let end: usize = p + 3 + (src[p + 2] as usize)
-            TblCreateIndex(src[p+3..end], src[p] as i32, src[p + 1] as i32, false)
+            if TblCreateIndex(src[p+3..end], src[p] as i32, src[p + 1] as i32, false) != i as i32 { return false }
         }
     }
     return true

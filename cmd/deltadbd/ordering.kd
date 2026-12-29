@@ -161,6 +161,7 @@ func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | D
 }
 
 func countReply(mut out: []mut u8, star: bool, col: i32, n: usize, visible: bool) -> usize ! DbErr {
+    if star { return sendCount(out,n as u64,visible)? }
     var hits: u64
     for j in 0..n {
         if storage.SqlCountHit(star,false,storage.TblIsNull(queryRows[j] as i32,col)) { hits += 1 }

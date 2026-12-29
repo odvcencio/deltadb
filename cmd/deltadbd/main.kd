@@ -1269,6 +1269,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     n = orderRows(s,tid,-1,n)?
     if explain {
         var plan: [256]u8
+        if filter == -2 { return single(out,b"QUERY PLAN",b"Integer Range Scan",true) }
         if filter < 0 { return single(out,b"QUERY PLAN",b"Seq Scan",true); }
         let size = storage.TblExplain(tid,filter,plan)
         return single(out,b"QUERY PLAN",plan[0..size],true)
