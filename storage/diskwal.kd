@@ -16,6 +16,10 @@ struct DiskWal {
     dirLen: usize,
     base: u64,
     baseTerm: u64,
+    committed: u64,
+    currentTerm: u64,
+    votedFor: u64,
+    metaLoaded: bool,
     covered: u64,
     wal_corrupt_skipped: u64,
     indices: [8192]u64,
@@ -36,6 +40,7 @@ var (
 
 func WalAppendLSN() -> u64 { return disk.end; }
 func WalDurableLSN() -> u64 { return disk.durable; }
+func WalCommittedLSN() -> u64 { return disk.committed; }
 func WalBaseLSN() -> u64 { return disk.base; }
 func WalBytes() -> u64 { return disk.bytes; }
 func WalFsyncCount() -> u64 { return disk.syncs; }
@@ -172,8 +177,21 @@ func WalCompactCheckpoint(dir: str, snap_path: str, snap_lsn: u64, snap_bytes: [
 }
 
 func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap_bytes: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
-    if writer < 0 || disk.blocked { fail WalErr.Blocked; }
     if snap_lsn < disk.durable { fail WalErr.WrongPosition; }
+    install(dir,snap_path,snap_lsn,term,snap_bytes,false,0)?
+}
+
+// A replacement can supersede an incompatible suffix, including entries
+// beyond the new base. Record the intent before touching the checkpoint.
+// Do not truncate even an unpublished suffix until the new base is durable.
+func WalReplaceSnapshot(dir: str, index: u64, term: u64, committed: u64, data: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
+    if committed < disk.committed || committed > disk.durable || !RaftMayReplace(committed,index) { fail WalErr.WrongPosition }
+    if index <= disk.durable && WalTermAt(index)? == term { fail WalErr.WrongPosition }
+    install(dir,"state.snap",index,term,data,true,committed)?
+}
+
+func install(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap_bytes: []u8, replaceLog: bool, committed: u64) -> void ! (WalErr | Errno) uses /fs:rw {
+    if writer < 0 || disk.blocked { fail WalErr.Blocked; }
     if snap_bytes.len > 0xffffffff { fail WalErr.TooLarge; }
     if !TblEqual(disk.dir[0..disk.dirLen], str.as_bytes(dir)) { fail WalErr.BadPath; }
     let path = str.as_bytes(snap_path)
@@ -183,6 +201,8 @@ func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap
     }
     let name = path[start..path.len]
     if name.len > 4092 || TblEqual(name, b"active.wal") || TblEqual(name, b"checkpoint.tmp") || TblEqual(name, b"checkpoint.ref") { fail WalErr.BadPath; }
+    if TblEqual(name,b"raft_install.dat") || TblEqual(name,b"raft_meta.dat") || TblEqual(name,b"raft_commit.dat") ||
+       TblEqual(name,b"raft_meta.tmp") || TblEqual(name,b"raft_commit.tmp") { fail WalErr.BadPath }
     var h: [32]u8
     wire.WirePutU32LE(h, 0, 0x32504e53)
     wire.WirePutU64LE(h, 4, snap_lsn)
@@ -191,12 +211,22 @@ func WalInstallSnapshot(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap
     wire.WirePutU64LE(h, 20, term)
     wire.WirePutU32LE(h, 28, wire.WireCrc(h[0..28]))
     disk.blocked = true
+    if replaceLog {
+        var intent: [28]u8
+        wire.WirePutU64LE(intent,0,committed)
+        wire.WirePutU64LE(intent,8,snap_lsn)
+        wire.WirePutU64LE(intent,16,term)
+        wire.WirePutU32LE(intent,24,wire.WireCrc(intent[0..24]))
+        publishFile(dir,b"raft_install.dat",intent,b"")?
+    }
     publishFile(dir, name, h, snap_bytes)?
     wire.WirePutU32LE(h, 0, wire.WireCrc(name))
     publishFile(dir, b"checkpoint.ref", h[0..4], name)?
     fs.truncate(writer, 0)?
     syncFile(writer)?
     fs.sync_dir(dir)?
+    if replaceLog { publishFile(dir,b"raft_install.dat",b"",b"")? }
+    disk.committed = snap_lsn
     disk.bytes = 0
     disk.covered = 0
     disk.baseTerm = term
@@ -248,6 +278,7 @@ func WalTermAt(index: u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
 }
 
 func WalTruncateFrom(index: u64) -> void ! (WalErr | Errno) uses /fs:rw {
+    if !RaftMayReplace(disk.committed,index) { fail WalErr.WrongPosition }
     let offset = locate(index)?
     trimTail(offset,index-1)?
     replayOffset = 0
@@ -431,16 +462,19 @@ func scanWal(cluster: bool) -> void ! (WalErr | Errno) uses /fs:rw {
     disk.covered = coveredPrefix()?
     var p = disk.covered
     var last = disk.base
+    var term = disk.baseTerm
     while p < disk.bytes {
         let start = findFrame(p,last)?
         if start == disk.bytes { break; }
         let seq = wire.WireGetU64LE(disk.frame,16)
-        if start != p || seq != last+1 {
+        let nextTerm = wire.WireGetU64LE(disk.frame,32)
+        if start != p || seq != last+1 || (cluster && nextTerm < term) {
             disk.wal_corrupt_skipped = disk.wal_corrupt_skipped+1
             if cluster { return; }
         }
         last = seq
-        remember(last,start,wire.WireGetU64LE(disk.frame,32))
+        term = nextTerm
+        remember(last,start,term)
         p = start+(wire.WireGetU32LE(disk.frame,8) as u64)
     }
     if p < disk.bytes {
@@ -480,9 +514,13 @@ func WalOpenMode(dir: str, cluster: bool) -> i32 ! (WalErr | Errno) uses /fs:rw 
     }
     reader = fs.open_ro(disk.path[0..n].as_str())?
     fs.sync_dir(dir)?
-    scanWal(cluster)?
     disk.dirLen = str.as_bytes(dir).len
     for i in 0..disk.dirLen { disk.dir[i] = disk.path[i]; }
+    disk.committed = disk.base
+    disk.metaLoaded = false
+    resumeInstall(dir)?
+    scanWal(cluster)?
+    if cluster && disk.wal_corrupt_skipped == 0 { let _commit = RaftLoadCommit()? }
     disk.blocked = false
     return writer
 }
@@ -511,7 +549,9 @@ func saveState(tmp: []u8, name: []u8, data: []u8) -> void ! (WalErr | Errno) use
 
 func loadState(name: []u8, mut data: []mut u8) -> bool ! (WalErr | Errno) uses /fs:rw {
     let n = pathJoin(disk.path,disk.dir[0..disk.dirLen].as_str(),name)?
-    let fd = fs.open_rw(disk.path[0..n].as_str())?
+    let opened = fs.open_ro(disk.path[0..n].as_str())
+    if opened.err == 2 { return false }
+    let fd = opened?
     defer fs.close(fd)
     let size = fs.fsize(fd)?
     if size == 0 { return false; }
@@ -521,7 +561,32 @@ func loadState(name: []u8, mut data: []mut u8) -> bool ! (WalErr | Errno) uses /
     return true
 }
 
+// loadSnapshot has already validated the reference, header and payload.
+// After a crash, either keep the entire old WAL or finish the truncation.
+// Clear the intent durably before the first append to the new log.
+func resumeInstall(dir: str) -> void ! (WalErr | Errno) uses /fs:rw {
+    var intent: [28]u8
+    if !loadState(b"raft_install.dat",intent)? { return }
+    let old = wire.WireGetU64LE(intent,0)
+    let target = wire.WireGetU64LE(intent,8)
+    let term = wire.WireGetU64LE(intent,16)
+    // A stale intent cannot authorize deleting a newer committed tail.
+    // Read the raw commit before the scan, without raising it to the base.
+    var saved: [12]u8
+    if loadState(b"raft_commit.dat",saved)? && wire.WireGetU64LE(saved,0) > old { fail WalErr.Damaged }
+    if RaftInstalled(old,target,term,disk.base,disk.baseTerm) {
+        fs.truncate(writer,0)?
+        syncFile(writer)?
+    } else if !RaftKeepLog(old,target,disk.base) { fail WalErr.Damaged }
+    publishFile(dir,b"raft_install.dat",b"",b"")?
+}
+
 func RaftSaveMeta(term: u64, vote: u64) -> void ! (WalErr | Errno) uses /fs:rw {
+    if !disk.metaLoaded {
+        var saved: u64
+        let _term = RaftLoadMeta(&mut saved)?
+    }
+    if !RaftVoteStep(disk.currentTerm,disk.votedFor,term,vote) { fail WalErr.WrongPosition }
     var h: [32]u8
     wire.WirePutU32LE(h,0,0x4d544652)
     wire.WirePutU32LE(h,4,1)
@@ -530,6 +595,8 @@ func RaftSaveMeta(term: u64, vote: u64) -> void ! (WalErr | Errno) uses /fs:rw {
     wire.WirePutU32LE(h,24,0)
     wire.WirePutU32LE(h,28,wire.WireCrc(h[0..28]))
     saveState(b"raft_meta.tmp",b"raft_meta.dat",h)?
+    disk.currentTerm = term
+    disk.votedFor = vote
 }
 
 func RaftLoadMeta(mut vote: &mut u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
@@ -537,27 +604,39 @@ func RaftLoadMeta(mut vote: &mut u64) -> u64 ! (WalErr | Errno) uses /fs:rw {
     let v = vote as *mut u64
     v[0] = 0
     let found = loadState(b"raft_meta.dat",h)?
-    if !found { return 0; }
+    if !found {
+        disk.currentTerm = 0
+        disk.votedFor = 0
+        disk.metaLoaded = true
+        return 0
+    }
     if wire.WireGetU32LE(h,0) != 0x4d544652 || wire.WireGetU32LE(h,4) != 1 || wire.WireGetU32LE(h,24) != 0 { fail WalErr.Damaged; }
     v[0] = wire.WireGetU64LE(h,16)
-    return wire.WireGetU64LE(h,8)
+    disk.currentTerm = wire.WireGetU64LE(h,8)
+    disk.votedFor = v[0]
+    disk.metaLoaded = true
+    return disk.currentTerm
 }
 
 // Durable entries can outlive a failed quorum round. Only replay the
 // published prefix after restart, even before the first heartbeat.
 func RaftSaveCommit(index: u64) -> void ! (WalErr | Errno) uses /fs:rw {
+    if index < disk.committed || index > disk.durable { fail WalErr.WrongPosition }
     var h: [12]u8
     wire.WirePutU64LE(h,0,index)
     wire.WirePutU32LE(h,8,wire.WireCrc(h[0..8]))
     saveState(b"raft_commit.tmp",b"raft_commit.dat",h)?
+    disk.committed = index
 }
 
 func RaftLoadCommit() -> u64 ! (WalErr | Errno) uses /fs:rw {
     var h: [12]u8
     let found = loadState(b"raft_commit.dat",h)?
-    if !found { return disk.base; }
-    let index = wire.WireGetU64LE(h,0)
-    if index > disk.durable { fail WalErr.NoEntry; }
-    if index < disk.base { return disk.base; }
+    var saved: u64
+    if found { saved = wire.WireGetU64LE(h,0) }
+    var index = saved
+    if index < disk.base { index = disk.base }
+    if !RaftRecovered(disk.base,saved,disk.durable,index) || index < disk.committed { fail WalErr.NoEntry }
+    disk.committed = index
     return index
 }

@@ -1,0 +1,110 @@
+pkg main
+
+import deltadb.raft
+import deltadb.storage
+
+// Generate every ordered pair of voter sets, including empty and tied
+// sets. Derive cardinality separately from the live vote collector.
+func quorum(members: usize, mask: usize) -> bool {
+    var seen: [5]u64
+    var count: usize
+    var expected: usize
+    for i in 0..members {
+        if (mask & (1 << i)) == 0 { continue }
+        let id = (i as u64)+1
+        count = raft.ReplCountVote(seen,count,id)
+        expected += 1
+        assert(raft.ReplCountVote(seen,count,id) == count)
+        assert(raft.ReplCountVote(seen,count,0) == count)
+    }
+    assert(count == expected)
+    let majority = storage.RaftMajority(count,members-count)
+    assert(majority == (expected >= members/2+1))
+    return majority
+}
+
+func elections() {
+    var pairs: usize
+    var both: usize
+    for members in 1..6 {
+        let end: usize = 1 << members
+        for a in 0..end {
+            let won = quorum(members,a)
+            for b in 0..end {
+                pairs += 1
+                if won && quorum(members,b) {
+                    assert((a & b) != 0)
+                    both += 1
+                }
+            }
+        }
+    }
+    assert(pairs == 1364 && both == 299)
+}
+
+func boundaries() {
+    let top = 0xffffffffffffffffu64
+    var values: [5]u64 = [0,1,2,top-1,top]
+    for a in 0..5 {
+        for b in 0..5 {
+            for c in 0..5 {
+                for d in 0..5 {
+                    let t = values[a]
+                    let v = values[b]
+                    let u = values[c]
+                    let w = values[d]
+                    let step = storage.RaftVoteStep(t,v,u,w)
+                    if u < t { assert(!step) }
+                    else if u > t { assert(step) }
+                    else if v == 0 { assert(step) }
+                    else { assert(step == (v == w)) }
+                    let fresh = storage.RaftFresh(t,v,u,w)
+                    if u == t { assert(fresh == (w >= v)) }
+                    else { assert(fresh == (u > t)) }
+                    let visible = max(t,v)
+                    assert(storage.RaftRecovered(t,v,u,w) == (visible <= u && w == visible))
+                    if storage.RaftReplay(t,w,visible) { assert(w <= v && w > t) }
+                    if storage.RaftMayReplace(visible,w) { assert(w > t && w > v) }
+                }
+            }
+        }
+    }
+}
+
+func main() -> void ! (storage.WalErr | Errno) uses /env:ro, /fs:rw, /io/stdout:wo {
+    elections()
+    boundaries()
+    assert(os.argc() == 2)
+    let path = os.argv(1)
+    assert(!fs.exists(path))
+    let opened = storage.WalOpenMode(path,true)?
+    defer storage.WalClose()
+    storage.RaftSaveMeta(2,7)?
+    assert(storage.WalAppendDurable(5,1,b"first")? == 1)
+    storage.RaftSaveCommit(1)?
+    assert(storage.WalAppendDurable(5,2,b"pending")? == 2)
+    let reopened = storage.WalOpenMode(path,true)?
+    // No explicit load before these calls. Storage must fence a writer
+    // even if the caller forgot to restore its own in-memory state.
+    assert(storage.RaftSaveMeta(2,9).err != 0)
+    assert(storage.RaftSaveMeta(2,0).err != 0)
+    assert(storage.RaftSaveMeta(1,7).err != 0)
+    assert(storage.RaftSaveCommit(0).err != 0)
+    assert(storage.RaftSaveCommit(3).err != 0)
+    assert(storage.WalTruncateFrom(1).err != 0)
+    assert(storage.WalReplaceSnapshot(path,1,3,0,b"bad").err != 0)
+    assert(storage.WalReplaceSnapshot(path,2,2,1,b"match").err != 0)
+    assert(storage.WalDurableLSN() == 2 && storage.WalCommittedLSN() == 1)
+    var vote: u64
+    assert(storage.RaftLoadMeta(&mut vote)? == 2 && vote == 7)
+    storage.RaftSaveMeta(3,0)?
+    storage.RaftSaveMeta(3,9)?
+    storage.WalTruncateFrom(2)?
+    assert(storage.WalAppendDurable(5,3,b"new")? == 2)
+    storage.RaftSaveCommit(2)?
+    let again = storage.WalOpenMode(path,true)?
+    assert(storage.RaftLoadMeta(&mut vote)? == 3 && vote == 9)
+    assert(storage.WalTermAt(1)? == 1 && storage.WalTermAt(2)? == 3)
+    assert(storage.WalCommittedLSN() == 2)
+    println("1364 voter-set pairs, 625 boundary tuples and durable vote and commit fences passed")
+}

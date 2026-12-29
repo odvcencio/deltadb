@@ -377,7 +377,7 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
     if peerCount > 0 && storage.WalCorruptSkipped() > 0 { storage.WalClose(); fail StartErr.DamagedLog; }
     db.term = storage.RaftLoadMeta(&mut votedFor)?
     var committed = storage.WalDurableLSN()
-    if peerCount > 0 { committed = storage.RaftLoadCommit()?; }
+    if peerCount > 0 { committed = storage.WalCommittedLSN(); }
     let n = storage.WalLoadCheckpoint(dataDir, snapshot)?
     storage.TblReset()
     storage.TxReset()
@@ -400,12 +400,13 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
             let v = wire.WireGetU32LE(payload,4) as u64
             if k > 0 && k+v+8 == (payload.len as u64) { fail StartErr.OldRecords; }
         }
-        if seq > committed { break; }
+        if !storage.RaftReplay(storage.WalBaseLSN(),seq,committed) { break; }
         applyEntry(kind,payload)?
         off = next as u64
     }
     markCommitted(committed)
     refreshLog()?
+    if peerCount > 0 && db.last_log_term > db.term { fail StartErr.DamagedLog }
 }
 
 // Only the lock holder uses the SQL cursor. Empty literals differ from EOF.
@@ -1843,8 +1844,8 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
     let deadline = (clock.mono_ns() as u64)+electionTimeoutNs()+250000000
     let last = storage.WalDurableLSN()
     if k == 1 {
-        if votedFor != 0 && votedFor != from { return 0; }
-        if logTerm < db.last_log_term || (logTerm == db.last_log_term && index < last) { return 0; }
+        if !storage.RaftVoteStep(db.term,votedFor,term,from) { return 0; }
+        if !storage.RaftFresh(db.last_log_term,last,logTerm,index) { return 0; }
         storage.RaftSaveMeta(term,from)?
         votedFor = from
         electionDeadline = deadline
@@ -1857,19 +1858,24 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
     electionDeadline = deadline
     if k == 3 {
         if index > commit || index < db.commit_lsn { return 0; }
-        if index == db.commit_lsn {
+        if index <= last {
             let local = storage.WalTermAt(index)?
-            if local != logTerm { return 0; }
-            return 1
+            if local == logTerm {
+                // The matching prefix is already durable. Keep the suffix,
+                // including entries whose commit notice has not arrived.
+                publishThrough(index)?
+                return 1
+            }
+            if index == db.commit_lsn { return 0 }
         }
+        if logTerm < storage.WalTermAt(db.commit_lsn)? { return 0 }
         let undo = encode()?
         let decoded = decode(payload)
         if decoded.err != 0 {
             decode(snapshot[0..undo])?
             return 0
         }
-        if last > db.commit_lsn { storage.WalTruncateFrom(db.commit_lsn+1)?; }
-        storage.WalInstallSnapshot(dataDir,"state.snap",index,logTerm,payload)?
+        storage.WalReplaceSnapshot(dataDir,index,logTerm,db.commit_lsn,payload)?
         markCommitted(index)
         refreshLog()?
         return 1
@@ -1897,7 +1903,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
         if matched <= last {
             let existing = storage.WalTermAt(matched)?
             if existing != entryTerm {
-                if matched <= db.commit_lsn { return 0; }
+                if !storage.RaftMayReplace(db.commit_lsn,matched) { return 0; }
                 storage.WalTruncateFrom(matched)?
             }
         }
@@ -1971,7 +1977,7 @@ func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, s
         if remote > db.term { stepDown(remote)?; }
     }
     if db.term != term || (kind != 1 && db.follower) || (kind == 1 && db.leader != 0) { fail DbErr.NotLeader; }
-    if res.err != 0 || wire.WireGetU64LE(h,16) != term { return 0; }
+    if res.err != 0 || !storage.RaftRound(term,db.term,wire.WireGetU64LE(h,16)) { return 0; }
     let id = wire.WireGetU64LE(h,24)
     if id == 0 || id == node { return 0; }
     if res.val != 1 {
@@ -2064,7 +2070,8 @@ func replicate(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Err
 func finishRound(target: u64, acks: usize) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
     if db.follower { fail DbErr.NotLeader; }
     if target > db.commit_lsn {
-        if acks < (peerCount+1)/2+1 || db.last_log_term != db.term { fail DbErr.NoQuorum; }
+        if acks > peerCount+1 || !storage.RaftMajority(acks,peerCount+1-acks) { fail DbErr.NoQuorum }
+        if !storage.RaftCanCommit(db.term,db.last_log_term,db.commit_lsn,target,storage.WalDurableLSN()) { fail DbErr.NoQuorum }
         publishThrough(target)?
         heartbeatAt = 0
     }
@@ -2112,7 +2119,7 @@ func raftTick(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Errn
         let id = requestPeer(lock,p,1,last,db.last_log_term,0)?
         votes = raft.ReplCountVote(seen,votes,id)
     }
-    if votes < (peerCount+1)/2+1 { return; }
+    if votes > peerCount+1 || !storage.RaftMajority(votes,peerCount+1-votes) { return; }
     db.leader = node
     db.follower = false
     for p in 0..peerCount { peerPrev[p] = last; peerSingle[p] = false }
