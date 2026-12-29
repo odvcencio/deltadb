@@ -1,0 +1,193 @@
+// Progress after stabilization. Once a leader has a finite fixed target,
+// a peer can stutter on any number of losses. A completed turn must
+// either confirm that target or strictly decrease the probe rank.
+// Delayed successes can extend the common prefix before the next turn.
+pkg main
+
+import deltadb.storage
+import deltadb.raft
+
+const NoRedirect: u8 = 1
+const NoFallback: u8 = 2
+const NoRetreat: u8 = 3
+
+struct Progress {
+    prev: u64,
+    common: u64,
+    floor: u64,
+    last: u64,
+    base: u64,
+    limit: u32,
+    single: bool,
+    legacy: bool,
+}
+
+// floor is both the retained and committed boundary in the most
+// restrictive case. A less compacted log can also accept the append.
+// A conflicting suffix can return any shorter length down to common.
+func productive(p: Progress, hint: u64, fault: u8) -> bool {
+    var budget = p.limit
+    if p.single { budget = 1 }
+    let window = raft.ReplCatchupWindow(p.prev,p.last,p.base,budget)
+    let snapshot = window.status == raft.CatchupStatus.NeedSnapshot
+    let batch = !snapshot && window.through-p.prev > 1
+    var probe = p.prev
+    if snapshot { probe = p.base }
+    let unknown = p.prev > p.common
+    let unsupported = p.legacy && batch
+    if !unsupported && probe >= p.floor && (snapshot || !unknown) {
+        if storage.RaftTargetAck(1,window.through,p.last) { return true }
+        return window.through <= p.last && storage.RaftCloser(p.prev,!unknown,p.single,window.through,true,p.single)
+    }
+    var rejected = hint
+    if unsupported { rejected = p.prev }
+    else if probe < p.floor { rejected = p.floor }
+    let canAdvance = storage.RaftRedirect(probe,rejected,p.floor,p.base,p.last)
+    var next = storage.RaftRetry(p.prev,p.single,batch,rejected,!snapshot,canAdvance && fault != NoRedirect)
+    if storage.RaftTargetAck(0,next.index,p.last) { return false }
+    if fault == NoFallback { next.single = p.single }
+    if fault == NoRetreat && next.index < p.prev { next.index = p.prev }
+    return next.index <= p.last && storage.RaftCloser(p.prev,!unknown,p.single,next.index,next.index <= p.common,next.single)
+}
+
+func probes() uses /io/stdout:wo {
+    var turns: usize
+    var p: Progress
+    // Enumerate all relative positions, including snapshots above and
+    // below the remote floor, a stale prior ACK, and term conflicts.
+    for end in 0..9 {
+        p.last = end as u64
+        for base in 0..end+1 {
+            p.base = base as u64
+            for common in 0..end+1 {
+                p.common = common as u64
+                for floor in 0..common+1 {
+                    p.floor = floor as u64
+                    for cursor in 0..end+1 {
+                        p.prev = cursor as u64
+                        for choice in 0..4 {
+                            p.single = (choice & 1) != 0
+                            p.legacy = (choice & 2) != 0
+                            for budget in 1..10 {
+                                p.limit = budget as u32
+                                for length in min(common,cursor)..cursor+1 {
+                                    assert(productive(p,length as u64,0))
+                                    turns += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    p = Progress.{prev:0,common:4,floor:4,last:12,limit:4}
+    assert(!productive(p,0,NoRedirect))
+    p.legacy = true
+    assert(!productive(p,0,NoFallback))
+    p = Progress.{prev:12,common:4,floor:4,last:12,limit:4}
+    assert(!productive(p,4,NoRetreat))
+    p = Progress.{prev:0,common:4,floor:4,last:0xffffffffffffffffu64,limit:64}
+    assert(productive(p,0,0))
+    p.prev = p.last-1
+    p.common = p.prev
+    assert(productive(p,p.prev,0))
+    assert(turns == 535788)
+    println("{} completed probe turns, three stalled variants detected",turns)
+}
+
+// A round counts replies anew. An available voter can first catch up
+// (the per-peer argument above) and then reply in a timely round.
+// A missed reply is a stutter, never a vote carried into another round.
+func reachable(old: u64, next: u64, available: u64) -> bool {
+    var won: [32]bool
+    for i in 0..32 {
+        let ready = (i as u64) & available
+        won[i] = storage.VoterQuorum(old,next,ready)
+    }
+    // Least fixed point of inevitable progress under fair catch-up:
+    // each missing available peer is eventually scheduled. Every
+    // possible next catch-up must stay in the winning region.
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..32 {
+            if won[i] { continue }
+            var enabled = false
+            var all = true
+            for bit in 0..5 {
+                let j = i | (1 << bit)
+                if i == j || ((j as u64) & available) == ((i as u64) & available) { continue }
+                enabled = true
+                if !won[j] { all = false }
+            }
+            if enabled && all { won[i] = true; changed = true }
+        }
+    }
+    return won[0]
+}
+
+func majority(group: u64, available: u64) -> bool {
+    var balance: i32
+    for bit in 0..5 {
+        let voter = 1u64 << bit
+        if (group & voter) != 0 {
+            if (available & voter) != 0 { balance += 1 }
+            else { balance -= 1 }
+        }
+    }
+    return balance > 0
+}
+
+func elections() uses /io/stdout:wo {
+    var live: usize
+    var blocked: usize
+    var changes: usize
+    // No number of messages from the shorter-log candidate changes
+    // when an eligible voter can stand. Once a fresh candidate has a
+    // quiet election interval, every available voter can grant it.
+    assert(!storage.RaftGrant(4,0,1,1,1,0,0))
+    assert(!storage.RaftTimerStep(5,7,true,false))
+    assert(storage.RaftDue(5,5,storage.CanCampaign(true,4,0xffffffffffffffffu64)))
+    assert(storage.RaftGrant(5,0,2,0,0,1,1))
+    assert(storage.RaftGrant(5,0,2,1,1,1,1))
+    for i in 1..32 {
+        for j in 0..32 {
+            if i == j { continue }
+            let old = i as u64
+            let next = j as u64
+            for k in 0..32 {
+                let available = k as u64
+                let possible = majority(old,available) && (j == 0 || majority(next,available))
+                assert(reachable(old,next,available) == possible)
+                assert(handoff(old,next,available,true,false) == possible)
+                if !possible { blocked += 1; continue }
+                live += 1
+                assert(storage.RaftCanCommit(5,5,1,2,2))
+                if j != 0 {
+                    assert(storage.StartChange(1,1,false,1,1,old,next))
+                    assert(storage.FinishChange(2,2,2,next))
+                    assert(storage.VoterQuorum(next,0,available))
+                    assert((next & available) != 0)
+                    changes += 1
+                }
+            }
+        }
+    }
+    assert(!handoff(7,24,31,true,true))
+    assert(!handoff(7,6,31,true,true))
+    assert(!handoff(7,6,31,false,false))
+    assert(handoff(7,15,31,true,true))
+    assert(live == 7266 && changes == 6880 && blocked == 23486)
+    // Losing the necessary temporal assumptions really does block
+    // progress. Alternating minorities do not make a single quorum.
+    assert(!storage.VoterQuorum(31,0,3) && !storage.VoterQuorum(31,0,5))
+    assert(storage.VoterQuorum(31,0,7))
+    assert(!storage.CanCampaign(true,9,9))
+    println("{} live quorum cases including {} voter changes, {} blocked",live,changes,blocked)
+}
+
+func main() uses /io/stdout:wo {
+    probes()
+    elections()
+}

@@ -1,0 +1,108 @@
+// Progress conditions shared by the daemon and native transition tests.
+// Time is monotone, terms have headroom and each RPC has one deadline.
+pkg storage
+
+func RaftTimerStep(old: u64, next: u64, ballot: bool, granted: bool) -> bool {
+    return !ballot || granted || next == old
+}
+
+func RaftDue(now: u64, deadline: u64, eligible: bool) -> bool {
+    return eligible && now >= deadline
+}
+
+// In the first term there is no previous leader. In every later term,
+// a peer may still carry entries this leader has never seen.
+func RaftNeedsBarrier(term: u64, committed: u64, last: u64) -> bool {
+    return term > 1 || last > committed
+}
+
+// A follower can compact an entire acknowledged batch before its reply
+// arrives. A rejection may redirect a probe to a retained committed
+// position, but only after the sender checks the term at that position.
+func RaftRedirect(probe: u64, hint: u64, committed: u64, base: u64, tail: u64) -> bool {
+    return hint > probe && hint == committed && base <= hint && hint <= tail
+}
+
+struct Probe {
+    index: u64,
+    single: bool,
+}
+
+func RaftRetry(prev: u64, single: bool, batch: bool, hint: u64, echo: bool, redirect: bool) -> Probe {
+    if redirect && hint > prev { return Probe.{index:hint,single:single} }
+    if echo && hint <= prev {
+        if batch && hint == prev { return Probe.{index:prev,single:true} }
+        if prev > 0 { return Probe.{index:min(hint,prev-1),single:single} }
+    }
+    return Probe.{index:prev,single:single}
+}
+
+// A rejection never supplies a vote, even if its hint names the target.
+func RaftTargetAck(id: u64, cursor: u64, target: u64) -> bool {
+    return id != 0 && cursor == target
+}
+
+// For a fixed leader and finite target the search first descends to a
+// matching prefix. Once located, the distance to the target decreases.
+// At a fixed position the batch-to-single fallback can happen only once.
+func RaftCloser(a: u64, foundA: bool, singleA: bool, b: u64, foundB: bool, singleB: bool) -> bool {
+    return (!foundA && foundB) || (foundA == foundB &&
+        ((!foundA && b < a) || (foundA && b > a) || (b == a && !singleA && singleB)))
+}
+
+verify "refused_vote_does_not_starve"(clock: u64, later: u64, due: u64, next: u64, final: u64) {
+    let refused = RaftTimerStep(due,next,true,false) && RaftTimerStep(next,final,true,false)
+    verify.invariant(!refused || !RaftDue(clock,due,true) || later < clock || RaftDue(later,final,true), "once due, any number of refused ballots preserves eligibility")
+    verify.invariant(!refused || later < due || RaftDue(later,final,true), "an advancing clock reaches the original deadline")
+    verify.invariant(!RaftDue(clock,next,false), "a learner never becomes due")
+    verify.invariant(clock >= due || !RaftDue(clock,due,true), "a valid contact can postpone a campaign")
+}
+
+verify "compacted_probe"(prev: u64, index: u64, commit: u64, base: u64, last: u64, goal: u64) {
+    let advance = RaftRedirect(prev,index,commit,base,last)
+    verify.invariant(!advance || (prev < index && index <= last && index >= base && index == commit), "the redirected position is ahead and readable")
+    verify.invariant(prev >= commit || base > commit || last < commit || RaftRedirect(prev,commit,commit,base,last), "a compacted matching prefix can be rediscovered")
+    verify.invariant(!advance || !RaftTargetAck(0,index,goal), "moving to the target still needs a positive reply")
+    verify.invariant(!RaftTargetAck(index,prev,goal) || prev == goal, "partial catch-up cannot supply a certificate")
+}
+
+verify "ordered_probe_phases"(a: u64, b: u64, x: bool, y: bool, z: bool) {
+    verify.invariant(!RaftCloser(a,x,y,a,x,y), "no retry is closer to itself")
+    verify.invariant(!RaftCloser(a,x,y,b,z,true) || !RaftCloser(b,z,true,a,x,y), "no pair of successful turns can cycle")
+    verify.invariant(!RaftCloser(a,true,y,b,false,x), "a found prefix remains found")
+    verify.invariant(!RaftCloser(a,true,y,b,z,false) || (z && b > a), "a located peer cannot return to search")
+}
+
+verify "productive_turns"(prev: u64, next: u64, common: u64, single: bool, target: u64, base: u64) {
+    verify.invariant(prev <= common || next >= prev || RaftCloser(prev,false,single,next,next <= common,single), "a backtrack reduces the search even if it passes the common prefix")
+    verify.invariant(RaftCloser(prev,single,false,prev,single,true), "fallback consumes the batch option")
+    verify.invariant(prev >= next || next > target || RaftCloser(prev,true,single,next,true,single), "a successful nonempty append consumes part of the suffix")
+    verify.invariant(prev >= base || base > target || RaftCloser(prev,prev <= common,single,base,true,single), "a snapshot installs a located prefix")
+    verify.invariant(!RaftRedirect(prev,next,next,base,target) || RaftCloser(prev,prev <= common,single,next,true,single), "a term-matched compaction hint locates a later prefix")
+}
+
+// A probe can cross from search to a located prefix once. Split on
+// its phase to cover all positions and all three fallback flags.
+verify "compose_search"(a: u64, b: u64, c: u64, i: bool, j: bool, k: bool) {
+    verify.invariant(!RaftCloser(a,false,i,b,false,j) || !RaftCloser(b,false,j,c,false,k) ||
+        RaftCloser(a,false,i,c,false,k), "strict progress composes during search")
+}
+verify "compose_locate"(a: u64, b: u64, c: u64, i: bool, j: bool, k: bool) {
+    verify.invariant(!RaftCloser(a,false,i,b,false,j) || !RaftCloser(b,false,j,c,true,k) ||
+        RaftCloser(a,false,i,c,true,k), "strict progress composes during locate")
+}
+verify "compose_advance"(a: u64, b: u64, c: u64, i: bool, j: bool, k: bool) {
+    verify.invariant(!RaftCloser(a,false,i,b,true,j) || !RaftCloser(b,true,j,c,true,k) ||
+        RaftCloser(a,false,i,c,true,k), "strict progress composes during advance")
+}
+verify "compose_located"(a: u64, b: u64, c: u64, i: bool, j: bool, k: bool) {
+    verify.invariant(!RaftCloser(a,true,i,b,true,j) || !RaftCloser(b,true,j,c,true,k) ||
+        RaftCloser(a,true,i,c,true,k), "strict progress composes during located")
+}
+
+verify "settle_hidden_suffix"(prior: u64, elected: u64, committed: u64, last: u64, hidden: u64) {
+    let barrier = RaftNeedsBarrier(elected,committed,last)
+    verify.invariant(prior == 0 || prior >= elected || hidden <= last || barrier, "a prior leader may have left a longer unpublished suffix")
+    verify.invariant(last <= committed || barrier, "the winner fences its own pending records")
+    verify.invariant(!RaftNeedsBarrier(1,last,last), "the initial committed prefix stays unchanged")
+}

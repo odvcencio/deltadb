@@ -45,6 +45,10 @@ func WalBaseLSN() -> u64 { return disk.base; }
 func WalBytes() -> u64 { return disk.bytes; }
 func WalFsyncCount() -> u64 { return disk.syncs; }
 
+func RaftMetadataMatches(term: u64, vote: u64) -> bool {
+    return RaftDiskCut(term,vote,disk.currentTerm,disk.votedFor,disk.metaLoaded,disk.blocked)
+}
+
 func WalClose() uses /fs:rw {
     if writer >= 0 { fs.close(writer); }
     if reader >= 0 { fs.close(reader); }

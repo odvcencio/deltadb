@@ -60,3 +60,55 @@ test "voter frames preserve their wire identity through repeated decode" {
     assert(RaftEncodeHeader(header,1,2,300,0,0,0,b""))
     assert(RaftDecodeFrame(header,b"").err == 0 && RaftNetFrom() == 300)
 }
+
+test "transfer allowance stays bounded for every payload" {
+    assert(RaftTransferNs(0) == RpcBudgetNs)
+    assert(RaftTransferNs(65536) == RpcBudgetNs)
+    assert(RaftTransferNs(65537) > RpcBudgetNs)
+    assert(RaftTransferNs(8325844) > 1000000000)
+    assert(RaftTransferNs(16777216) < 2000000000)
+    assert(RaftTransferNs(33554432) == RaftTransferNs(16777216))
+}
+
+test "every lagging peer gets a checkpoint turn despite earlier failures" {
+    var cursors: [4]u64
+    var probing: [4]bool
+    assert(ReplSnapshotSlot(0,0,1,cursors,probing) == 0)
+    for size in 1..5 {
+        let end: usize = 1 << size
+        for behind in 0..end {
+            for check in 0..end {
+                var due: usize
+                for i in 0..size {
+                    let bit: usize = 1 << i
+                    cursors[i] = 1
+                    if (behind & bit) != 0 { cursors[i] = 0 }
+                    probing[i] = (check & bit) != 0
+                    if cursors[i] == 0 && !probing[i] { due |= bit }
+                }
+                for start in 0..size {
+                    var seen: usize
+                    var turn = start
+                    for n in 0..size {
+                        let slot = ReplSnapshotSlot(turn,size,1,cursors,probing)
+                        if slot == size { assert(due == 0); break }
+                        let bit: usize = 1 << slot
+                        assert((due & bit) != 0)
+                        if seen != due { assert((seen & bit) == 0) }
+                        seen |= bit
+                        let next = (slot+1)%size
+                        // This distance drops for every still-waiting
+                        // peer even when all other flags change between
+                        // rounds. A continuously due peer cannot starve.
+                        for peer in 0..size {
+                            if peer == slot || (due & (1 << peer)) == 0 { continue }
+                            assert((peer+size-next)%size < (peer+size-turn)%size)
+                        }
+                        turn = next
+                    }
+                    assert(seen == due)
+                }
+            }
+        }
+    }
+}

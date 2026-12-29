@@ -80,6 +80,9 @@ var (
     // Previous index to probe. Only a matching reply establishes a vote.
     peerPrev: [4]u64
     peerSingle: [4]bool
+    // A snapshot may have become durable before its reply was lost.
+    probeSnapshot: [4]bool
+    snapshotTurn: usize
     raftBatchLimit: u32 = 16
     raftBatchPeak: u32
     raftBatchYields: u64
@@ -234,7 +237,9 @@ func applyEntry(kind: u8, data: []u8) -> void ! (StmtErr | DbErr) {
     else if kind != 10 || data.len != 0 { applyRecord(kind,data)?; }
 }
 
-func publishThrough(index: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+func publishThrough(known: u64, matched: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+    let index = min(known,matched)
+    if !storage.RaftLearn(known,matched,index) { fail DbErr.LostEntry }
     if index <= db.commit_lsn { return; }
     if index > storage.WalDurableLSN() { fail DbErr.LostEntry; }
     storage.RaftSaveCommit(index)?
@@ -244,8 +249,7 @@ func publishThrough(index: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Er
         seq = seq+1
         let n = storage.WalReadSeq(seq,&mut kind,replay)?
         if n < 0 { fail DbErr.LostEntry; }
-        if kind == 12 { applied = configStep(applied,seq,replay[0..n as usize])? }
-        else { applyEntry(kind,replay[0..n as usize])? }
+        applyCertified(seq,kind,replay[0..n as usize])?
     }
     markCommitted(index)
 }
@@ -391,6 +395,7 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
     for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
     for j in 0..64 { db.vecSize[j] = 0; }
     if n > 0 { decode(snapshot[0..n as usize],storage.WalBaseLSN())?; }
+    replayed = storage.WalBaseLSN()
     var off: u64 = 0
     var kind: u8 = 0
     var seq: u64 = 0
@@ -407,10 +412,10 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
             if k > 0 && k+v+8 == (payload.len as u64) { fail StartErr.OldRecords; }
         }
         if !storage.RaftReplay(storage.WalBaseLSN(),seq,committed) { break; }
-        if kind == 12 { applied = configStep(applied,seq,payload)? }
-        else { applyEntry(kind,payload)? }
+        applyCertified(seq,kind,payload)?
         off = next as u64
     }
+    if peerCount > 0 && replayed != committed { fail StartErr.DamagedLog }
     markCommitted(committed)
     restoreVoters()?
     refreshLog()?
@@ -1703,7 +1708,10 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
             let done = confirmWrite(lock)
             if done.err != 0 { size = queryError(id,done,out); }
         }
-        if peerCount > 0 { gate <- permit; }
+        if peerCount > 0 {
+            if !observeReplica() { size = pgError(out,b"58030",b"storage failure") }
+            gate <- permit
+        }
         size = pgFinish(id,buf[0],size,out)
         lock <- token
         if size > 0 { send(fd,out[0..size])?; }
@@ -1815,7 +1823,10 @@ func respSession(fd: i32, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut
                 let done = confirmWrite(lock)
                 if done.err != 0 { len = respUnconfirmed(done,dst); }
             }
-            if peerCount > 0 { gate <- permit; }
+            if peerCount > 0 {
+                if !observeReplica() { len = wire.RespError(dst,b"storage failure") }
+                gate <- permit
+            }
             lock <- token
             used = used+len
             p = p+cmd.Consumed
@@ -1844,14 +1855,14 @@ func peerAddr(p: usize) -> str {
     return peerAddrData[p*64..p*64+peerAddrLen[p]].as_str()
 }
 
-// Term and vote transitions become visible only after directory sync.
-func stepDown(term: u64) -> void ! (storage.WalErr | Errno) uses /fs:rw, /clock:ro {
+// Persist the new term, but leave the timer alone. A stale candidate
+// can keep increasing the term without ever winning a vote.
+func stepDown(term: u64) -> void ! (storage.WalErr | Errno) uses /fs:rw {
     storage.RaftSaveMeta(term,0)?
     db.term = term
     votedFor = 0
     db.leader = 0
     db.follower = true
-    electionDeadline = (clock.mono_ns() as u64)+electionTimeoutNs()
 }
 
 func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, commit: u64, payload: []u8) -> u8 ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
@@ -1863,7 +1874,8 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
         if k == 1 && !storage.AcceptBallot(applied.index,commit,effective.index,member(from)) { return 0 }
     }
     if term > db.term { stepDown(term)?; }
-    let deadline = (clock.mono_ns() as u64)+electionTimeoutNs()+250000000
+    // Allow for the other sequential RPCs in a five-node round.
+    let deadline = (clock.mono_ns() as u64)+electionTimeoutNs()+250000000+(peerCount as u64)*raft.RpcBudgetNs
     let last = storage.WalDurableLSN()
     if k == 1 {
         if !storage.RaftGrant(db.term,votedFor,from,db.last_log_term,last,logTerm,index) { return 0; }
@@ -1884,7 +1896,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
             if local == logTerm {
                 // The matching prefix is already durable. Keep the suffix,
                 // including entries whose commit notice has not arrived.
-                publishThrough(index)?
+                publishThrough(commit,index)?
                 return 1
             }
             if index == db.commit_lsn { return 0 }
@@ -1897,6 +1909,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
             return 0
         }
         storage.WalReplaceSnapshot(dataDir,index,logTerm,db.commit_lsn,payload)?
+        replayed = index
         markCommitted(index)
         effective = applied
         refreshLog()?
@@ -1906,7 +1919,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
     if k == raft.AppendWalEntry {
         if !storage.WalAcceptGroup(index,logTerm,term,db.commit_lsn,payload,initialVoters != 0)? { return 0 }
         refreshLog()?
-        publishThrough(min(commit,index+(payload[0] as u64)))?
+        publishThrough(commit,index+(payload[0] as u64))?
         return 1
     }
 
@@ -1934,8 +1947,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
             refreshLog()?
         }
     }
-    if commit < matched { matched = commit; }
-    publishThrough(matched)?
+    publishThrough(commit,matched)?
     return 1
 }
 
@@ -1947,12 +1959,18 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
     let logTerm = wire.WireGetU64LE(h,40)
     let token = <-lock
     if halted { lock <- token; fail DbErr.Halted; }
+    let oldDeadline = electionDeadline
     let res = applyRaftRequest(h[5],wire.WireGetU64LE(h,16),raft.RaftSender(h),index,logTerm,wire.WireGetU64LE(h,48),rpc[0..n as usize])
     if res.err != 0 {
         halted = true
         lock <- token
     }
     let vote = res?
+    if !storage.RaftTimerStep(oldDeadline,electionDeadline,h[5] == 1,vote == 1) {
+        halted = true
+        lock <- token
+        fail DbErr.Halted
+    }
     if vote == 1 && h[5] != 1 && initialVoters != 0 {
         let restored = restoreVoters()
         if restored.err != 0 { halted = true; lock <- token }
@@ -1968,23 +1986,35 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
     } else if vote == 1 && h[5] == raft.AppendWalEntry {
         matched = index+(rpc[0] as u64)
         matchedTerm = wire.WireGetU64LE(rpc,1)
+    } else if vote == 0 && h[5] != 1 && index < db.commit_lsn {
+        // A lost reply followed by SAVE can put even the leader's
+        // snapshot behind our checkpoint. Send a hint, never a vote.
+        matched = db.commit_lsn
+        let saved = storage.WalTermAt(matched)
+        if saved.err != 0 { halted = true; lock <- token }
+        matchedTerm = saved?
     } else if vote == 0 && (h[5] == 2 || h[5] == raft.AppendWalEntry) {
-        // Hints can only back the probe up. They never confirm a match.
         matched = min(index,storage.WalDurableLSN())
     }
     let current = db.term
     let committed = db.commit_lsn
+    if !observeStep(true,vote == 1 && h[5] != 1,wire.WireGetU64LE(h,48),matched) {
+        lock <- token
+        fail DbErr.Halted
+    }
     lock <- token
     raft.RaftNetSendFrame(fd,4,current,node,matched,matchedTerm,committed,reply)?
 }
 
 func exchange(p: usize, kind: u8, term: u64, index: u64, logTerm: u64, commit: u64, data: []u8, mut h: []mut u8) -> u8 ! (raft.RpcErr | Errno) uses /net/tcp:rw, /clock:ro {
     if h.len != 56 { fail raft.RpcErr.BadHeader; }
-    let fd = raft.RaftNetDial(peerAddr(p))?
+    let start = clock.mono_ns() as u64
+    let deadline = start+raft.RaftTransferNs(data.len)
+    let fd = raft.RaftDialUntil(peerAddr(p),start+raft.RpcBudgetNs)?
     defer net.close(fd)
-    raft.RaftNetSendFrame(fd,kind,term,node,index,logTerm,commit,data)?
+    raft.RaftSendUntil(fd,deadline,kind,term,node,index,logTerm,commit,data)?
     var reply: [1]u8
-    let n = raft.RaftReceive(fd,200,h,reply)?
+    let n = raft.RaftReceiveUntil(fd,deadline,h,reply)?
     if h[5] != 4 || n != 1 { fail raft.RpcErr.BadHeader; }
     return reply[0]
 }
@@ -1998,10 +2028,11 @@ func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, s
     // carries the candidate's latest durable configuration index.
     if kind == 1 && initialVoters != 0 { commit = effective.index }
     var h: [56]u8
+    if !observeReplica() { fail DbErr.Halted }
     lock <- 1
     let res = exchange(p,kind,term,index,logTerm,commit,outBuf[0..size],h)
     let _token = <-lock
-    if halted { fail DbErr.Halted; }
+    if !observeReplica() { fail DbErr.Halted }
     if res.err == 0 {
         let remote = wire.WireGetU64LE(h,16)
         if remote > db.term { stepDown(remote)?; }
@@ -2016,17 +2047,20 @@ func requestPeer(lock: chan<u8>, p: usize, kind: u8, index: u64, logTerm: u64, s
         if id != peer { return 0 }
     }
     if res.val != 1 {
+        if res.val != 0 || kind == 1 { return 0 }
         let hint = wire.WireGetU64LE(h,32)
-        if res.val == 0 && hint <= index && wire.WireGetU64LE(h,40) == logTerm {
-            if kind == raft.AppendWalEntry && hint == index {
-                // Older followers reject the batch opcode. Retry this
-                // prefix using single entries for the rest of this term.
-                peerSingle[p] = true
-            } else if (kind == 2 || kind == raft.AppendWalEntry) && index > 0 {
-                peerPrev[p] = min(hint,index-1)
-                raftBacktracks += 1
-            }
+        let hintTerm = wire.WireGetU64LE(h,40)
+        var redirect = false
+        if storage.RaftRedirect(index,hint,wire.WireGetU64LE(h,48),storage.WalBaseLSN(),storage.WalDurableLSN()) {
+            redirect = storage.WalTermAt(hint)? == hintTerm
         }
+        // Retry an unsupported batch once as a single entry. A snapshot
+        // rejection can only redirect to a later confirmed prefix.
+        let prev = peerPrev[p]
+        let next = storage.RaftRetry(prev,peerSingle[p],kind == raft.AppendWalEntry,hint,kind != 3 && index == prev && hintTerm == logTerm,redirect)
+        if next.index < prev { raftBacktracks += 1 }
+        peerPrev[p] = next.index
+        peerSingle[p] = next.single
         return 0
     }
     var matched = index
@@ -2053,11 +2087,20 @@ func replicatePeer(lock: chan<u8>, p: usize, target: u64) -> u64 ! (DbErr | stor
     if peerSingle[p] { limit = 1 }
     let window = raft.ReplCatchupWindow(prevIndex,target,base,limit)
     if window.status == raft.CatchupStatus.NeedSnapshot {
-        let n = storage.WalLoadCheckpoint(dataDir,outBuf)?
-        if n <= 0 { fail DbErr.LostEntry; }
         let term = storage.WalTermAt(base)?
-        let id = requestPeer(lock,p,3,base,term,n as usize)?
-        if id != 0 { raftSnapshotAcks += 1 }
+        var id: u64
+        if probeSnapshot[p] {
+            // Check the checkpoint itself before resending its bytes.
+            // Only a positive, exact reply can confirm installation.
+            probeSnapshot[p] = false
+            id = requestPeer(lock,p,2,base,term,0)?
+        } else {
+            let n = storage.WalLoadCheckpoint(dataDir,outBuf)?
+            if n <= 0 { fail DbErr.LostEntry }
+            id = requestPeer(lock,p,3,base,term,n as usize)?
+            probeSnapshot[p] = id == 0 && peerPrev[p] < base
+            if id != 0 { raftSnapshotAcks += 1 }
+        }
         if peerPrev[p] == target { return id }
         return 0
     }
@@ -2091,9 +2134,22 @@ func replicate(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Err
     var seen: [5]u64
     seen[0] = node
     var acks: usize = 1
+    // Contact the retained-log peers first. Limit a round to one full
+    // checkpoint transfer and rotate the slot so a slow peer cannot
+    // monopolize catch-up. A probe fits in the ordinary heartbeat turn.
+    let base = storage.WalBaseLSN()
+    let bulk = raft.ReplSnapshotSlot(snapshotTurn,peerCount,base,peerPrev,probeSnapshot)
     for p in 0..peerCount {
+        if peerPrev[p] < base && !probeSnapshot[p] { continue }
         let id = replicatePeer(lock,p,target)?
-        if id != 0 && peerPrev[p] == target {
+        if storage.RaftTargetAck(id,peerPrev[p],target) {
+            acks = raft.ReplCountVote(seen,acks,id)
+        }
+    }
+    if bulk < peerCount {
+        snapshotTurn = (bulk+1)%peerCount
+        let id = replicatePeer(lock,bulk,target)?
+        if storage.RaftTargetAck(id,peerPrev[bulk],target) {
             acks = raft.ReplCountVote(seen,acks,id)
         }
     }
@@ -2106,7 +2162,9 @@ func finishRound(target: u64, seen: []u64, acks: usize) -> void ! (StmtErr | DbE
     if target > db.commit_lsn {
         if !quorum(seen,acks) { fail DbErr.NoQuorum }
         if !storage.RaftCanCommit(db.term,db.last_log_term,db.commit_lsn,target,storage.WalDurableLSN()) { fail DbErr.NoQuorum }
-        publishThrough(target)?
+        certifiedTerm = db.term
+        certifiedIndex = target
+        publishThrough(target,target)?
         if !member(node) { db.follower = true; db.leader = 0 }
         heartbeatAt = 0
     }
@@ -2123,9 +2181,15 @@ func fatal(r: void ! (StmtErr | DbErr | storage.WalErr | Errno)) -> bool {
 }
 
 func confirmWrite(lock: chan<u8>) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    let sent = db.term
+    let target = storage.WalDurableLSN()
     let result = replicate(lock)
     if fatal(result) { halted = true; }
     result?
+    if !storage.RaftReplyCut(sent,db.term,target,storage.WalCommittedLSN(),db.published_lsn,!db.follower,halted) {
+        halted = true
+        fail DbErr.Halted
+    }
     return 0
 }
 
@@ -2144,7 +2208,7 @@ func raftTick(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Errn
         if due { replicate(lock)?; }
         return
     }
-    if now < electionDeadline || !storage.CanCampaign(member(node),db.term,0xffffffffffffffffu64) { return; }
+    if !storage.RaftDue(now,electionDeadline,storage.CanCampaign(member(node),db.term,0xffffffffffffffffu64)) { return; }
     let term = db.term+1
     storage.RaftSaveMeta(term,node)?
     db.term = term
@@ -2160,11 +2224,14 @@ func raftTick(lock: chan<u8>) -> void ! (StmtErr | DbErr | storage.WalErr | Errn
         votes = raft.ReplCountVote(seen,votes,id)
     }
     if !quorum(seen,votes) { return; }
+    electedTerm = term
     db.leader = node
     db.follower = false
-    for p in 0..peerCount { peerPrev[p] = last; peerSingle[p] = false }
-    // A majority can commit inherited entries only through a current-term entry.
-    if last > db.commit_lsn {
+    for p in 0..peerCount { peerPrev[p] = last; peerSingle[p] = false; probeSnapshot[p] = false }
+    // A current-term entry both commits an inherited prefix and replaces
+    // an unpublished suffix on a returning peer. Heartbeats alone cannot
+    // distinguish that suffix from a delayed append and must not trim it.
+    if storage.RaftNeedsBarrier(term,db.commit_lsn,last) {
         let _seq = storage.WalAppendDurable(10,term,b"")?
         refreshLog()?
     }
@@ -2183,6 +2250,7 @@ func ticker(lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw 
         if !halted {
             let tick = raftTick(lock)
             if fatal(tick) { halted = true; }
+            let _valid = observeReplica()
         }
         lock <- token
         gate <- permit
@@ -2205,6 +2273,7 @@ func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/
                 let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
                 let token = <-lock
                 rollback(id)
+                let _valid = observeReplica()
                 lock <- token
             }
             net.close(fd)
@@ -2990,6 +3059,7 @@ func run() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | r
     } else if peerCount > 0 {
         db.leader = 0
         db.follower = true
+        if !observeReplica() { fail StartErr.DamagedLog }
         electionDeadline = (clock.mono_ns() as u64) + electionTimeoutNs()
         raft.ReplReset(node,db.term)
         serve(pg,redis,peer)?

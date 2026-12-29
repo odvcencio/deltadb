@@ -1,0 +1,149 @@
+pkg main
+
+import (
+    deltadb.raft
+    deltadb.storage
+    deltadb.wire
+)
+
+// Compare the server's reply collection with an independent vote count.
+// Deliver each reply twice, in reverse seat order.
+func testMajority(group: usize, replies: usize) -> bool {
+    var balance: i32
+    for i in 0..5 {
+        let bit: usize = 1 << i
+        if (group & bit) == 0 { continue }
+        if (replies & bit) == 0 { balance -= 1 }
+        else { balance += 1 }
+    }
+    return balance > 0
+}
+
+test "live quorum agrees with both majorities over all five-seat views" {
+    initialVoters = 31
+    peerCount = 4
+    var cases: usize
+    for replies in 0..32 {
+        var seen: [5]u64
+        var count: usize
+        for i in 0..5 {
+            let seat = 5-i
+            if (replies & (1 << (seat-1))) == 0 { continue }
+            count = raft.ReplCountVote(seen,count,seat as u64)
+            assert(raft.ReplCountVote(seen,count,seat as u64) == count)
+        }
+        for old in 1..32 {
+            for next in 0..32 {
+                if old == next { continue }
+                effective = Voters.{old:old as u64,next:next as u64}
+                let expected = testMajority(old,replies) && (next == 0 || testMajority(next,replies))
+                assert(quorum(seen,count) == expected)
+                cases += 1
+            }
+        }
+    }
+    assert(cases == 30752)
+}
+
+// Each test process owns a fresh disk. Never open an existing database.
+func testReplica() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /env:ro, /fs:rw, /clock:ro {
+    let parent = os.env("TMPDIR") ?? ".kuda/cache"
+    assert(parent.bytes().len > 0 && parent.bytes().len < 3960)
+    var n = copyAt(scratchPath,0,parent.bytes())
+    n = copyAt(scratchPath,n,b"/deltadb-replica-")
+    n = digits(scratchPath,n,os.pid() as u64)
+    n = copyAt(scratchPath,n,b"-")
+    n = digits(scratchPath,n,clock.mono_ns() as u64)
+    dataDir = scratchPath[0..n].as_str()
+    assert(!fs.exists(dataDir))
+    peerCount = 2
+    initRoster("1,2,3",true)?
+    recover()?
+    db.follower = true
+    assert(observeReplica())
+}
+
+func closeTestReplica() uses /fs:rw {
+    storage.WalClose()
+    let names: [5]str = ["/checkpoint.ref","/active.wal","/raft_roster.dat","/raft_meta.dat","/raft_commit.dat"]
+    for i in 0..names.len {
+        let n = copyAt(scratchPath,dataDir.bytes().len,names[i].bytes())
+        fs.unlink(scratchPath[0..n].as_str())
+    }
+}
+
+test "a locally published client write needs this election and this round" {
+    testReplica()?
+    defer closeTestReplica()
+    storage.RaftSaveMeta(1,node)?
+    db.term = 1
+    votedFor = node
+    db.leader = node
+    electedTerm = 1
+    db.follower = false
+    assert(observeReplica())
+    clients[1].tx = -1
+    assert(expectPG(1,b"CREATE TABLE items (id INT PRIMARY KEY)",67))
+    var seen: [3]u64 = [1,2,3]
+    assert(noQuorum(finishRound(1,seen,1)))
+    assert(observeReplica() && replayed == 0 && certifiedIndex == 0)
+    assert(expectPG(1,b"SELECT * FROM items",69))
+    finishRound(1,seen,2)?
+    assert(observeReplica() && replayed == 1 && certifiedTerm == 1)
+    assert(expectPG(1,b"SELECT * FROM items",84))
+    assert(expectResp(b"SET k v\r\n",b"+OK\r\n"))
+    assert(expectResp(b"GET k\r\n",b"$-1\r\n"))
+    assert(observeReplica())
+    finishRound(2,seen,2)?
+    assert(expectResp(b"GET k\r\n",b"$1\r\nv\r\n"))
+    // A previous certificate must not release the new client result.
+    assert(certifiedIndex == 2)
+    certifiedIndex = 1
+    assert(!observeReplica() && halted)
+    certifiedIndex = 2
+    assert(!observeReplica())
+}
+
+test "a follower applies only the matched prefix across a restart" {
+    testReplica()?
+    defer closeTestReplica()
+    var entry: [12]u8
+    wire.WirePutU64LE(entry,0,1)
+    entry[8] = 10
+    assert(applyRaftRequest(2,1,2,0,0,0,entry[0..9])? == 1)
+    assert(observeStep(true,true,0,1))
+    entry[8] = 5
+    entry[9] = 1
+    entry[10] = 107
+    entry[11] = 118
+    assert(applyRaftRequest(2,1,2,1,1,0,entry)? == 1)
+    assert(observeStep(true,true,0,2))
+    assert(applyRaftRequest(2,1,2,1,1,2,b"")? == 1)
+    assert(observeStep(true,true,2,1))
+    assert(replayed == 1 && storage.WalDurableLSN() == 2)
+    storage.WalClose()
+    recover()?
+    assert(observeReplica() && replayed == 1)
+    assert(expectResp(b"GET k\r\n",b"$-1\r\n"))
+    assert(applyRaftRequest(2,1,2,2,1,2,b"")? == 1)
+    assert(observeStep(true,true,2,2))
+    assert(replayed == 2 && expectResp(b"GET k\r\n",b"$1\r\nv\r\n"))
+    replayed = 1
+    assert(!observeReplica() && halted)
+}
+
+test "a local certificate cannot cover an inbound reply with a short match" {
+    testReplica()?
+    defer closeTestReplica()
+    var entry: [9]u8
+    wire.WirePutU64LE(entry,0,1)
+    entry[8] = 10
+    assert(applyRaftRequest(2,1,2,0,0,1,entry)? == 1)
+    assert(replayed == 1)
+    // Even valid-looking local evidence cannot make a receipt for
+    // position zero justify an incoming advance to position one.
+    electedTerm = 1
+    certifiedTerm = 1
+    certifiedIndex = 1
+    assert(!observeStep(true,true,1,0) && halted)
+}

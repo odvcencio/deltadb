@@ -34,8 +34,54 @@ func deliver(log: u64, incoming: u64, chosen: u64) -> u64 {
     return incoming
 }
 
+// Stop client traffic after every four-term history. Give each eligible
+// candidate a quiet term and deliver the winning log in full. The winner
+// can know the entire chosen prefix. In that case its own log alone need
+// not reveal an extra entry on another replica.
+var recoveries: u64
+var hidden: u64
+
+func settle(term: u64, first: u64, second: u64, third: u64, chosen: u64) {
+    var logs: [3]u64 = [first,second,third]
+    let known = length(chosen)
+    var elected = false
+    for id in 0..3 {
+        let old = logs[id]
+        let last = length(old)
+        var votes: usize
+        for i in 0..3 {
+            let log = logs[i]
+            if storage.RaftGrant(term,0,(id as u64)+1,log & 255,length(log),old & 255,last) { votes += 1 }
+        }
+        if !storage.RaftMajority(votes,3-votes) { continue }
+        elected = true
+        assert(containsLog(old,chosen))
+        var winner = old
+        if storage.RaftNeedsBarrier(term,known,last) { winner = (old << 8) | term }
+        let target = length(winner)
+        var extra = false
+        for i in 0..3 {
+            // Matching heartbeats must preserve a longer suffix. Only a
+            // real conflicting entry can supersede it.
+            if old == chosen && logs[i] != old && containsLog(logs[i],old) { extra = true }
+            var restored = logs[i]
+            if !containsLog(restored,winner) { restored = winner }
+            assert(restored == winner && containsLog(restored,chosen))
+            assert(storage.RaftRelease(known,target,true,true,target,length(restored),false))
+        }
+        if extra { hidden += 1 }
+        assert(storage.RaftCanCommit(term,winner & 255,known,target,target))
+        let cert = storage.RaftCertified(term,term,term,target,target)
+        assert(storage.RaftRelease(known,target,false,false,0,0,cert))
+        for seq in known..target { assert(storage.RaftApplyStep(seq,seq,seq+1,target)) }
+        assert(storage.RaftLogCut(0,target,target,target,target,target,target,target))
+        recoveries += 1
+    }
+    assert(elected)
+}
+
 func advance(term: u64, first: u64, second: u64, third: u64, chosen: u64) {
-    if term == 5 { histories += 1; return }
+    if term == 5 { settle(term,first,second,third,chosen); histories += 1; return }
     var before: [3]u64 = [first,second,third]
     for leader in 0..3 {
         let old = before[leader]
@@ -73,6 +119,8 @@ func advance(term: u64, first: u64, second: u64, third: u64, chosen: u64) {
 
 func main() uses /io/stdout:wo {
     advance(1,0,0,0,0)
+    assert(recoveries == 793074 && hidden == 192450)
+    println("{} quiet elections including {} hidden suffixes",recoveries,hidden)
     assert(histories == 353148 && electionsChecked == 18303 && conflicting == 23340)
     println("{} histories, {} eligible leaders, {} conflicting deliveries",histories,electionsChecked,conflicting)
 }

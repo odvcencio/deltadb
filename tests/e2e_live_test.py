@@ -25,13 +25,15 @@ def free_port():
 
 def wait_port(port, timeout=5.0):
     deadline = time.monotonic() + timeout
+    last = None
     while time.monotonic() < deadline:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return
-        except OSError:
+        except OSError as exc:
+            last = exc
             time.sleep(0.02)
-    raise RuntimeError(f"port {port} did not open within {timeout}s")
+    raise RuntimeError(f"port {port} did not open within {timeout}s") from last
 
 
 class RespClient:
@@ -260,10 +262,14 @@ class NodeProc:
             args += ["--peers", ",".join(f"127.0.0.1:{p}" for p in peers)]
         self.log_file = open(log_path, "w") if log_path else subprocess.DEVNULL
         self.proc = subprocess.Popen(args + list(extra), env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
-        wait_port(resp_port)
-        wait_port(pg_port)
-        if raft_port is not None:
-            wait_port(raft_port)
+        try:
+            wait_port(resp_port)
+            wait_port(pg_port)
+            if raft_port is not None:
+                wait_port(raft_port)
+        except BaseException:
+            self.kill()
+            raise
 
     def kill(self):
         if self.proc.poll() is None:
@@ -1175,7 +1181,12 @@ def test_auth(binary, work_dir):
                 pg.close()
             before = rc.info()
             meta = data / "raft_meta.dat"
-            original = meta.read_bytes()
+            # A fresh node creates its vote file on the first durable
+            # term change. Invalid input must not even create the file.
+            def metadata():
+                return meta.read_bytes() if meta.exists() else None
+
+            original = metadata()
             args = (1, before["term"] + 10, 2, 0, 0, 0, b"")
             frame = raft_frame(*args, version=2)
             tag = hmac.digest(secret, frame, "sha256")
@@ -1192,7 +1203,7 @@ def test_auth(binary, work_dir):
                         assert sock.recv(1) == b""
                     except ConnectionResetError:
                         pass
-                assert rc.info() == before and meta.read_bytes() == original
+                assert rc.info() == before and metadata() == original
             with socket.create_connection(("127.0.0.1", srv.raft_port), timeout=3) as sock:
                 sock.sendall(frame + tag)
                 reply = bytearray()
@@ -1205,6 +1216,9 @@ def test_auth(binary, work_dir):
                 assert len(reply) == 89 and reply[4:6] == b"\x02\x04" and reply[56] == 1
                 assert hmac.compare_digest(reply[57:], hmac.digest(secret, reply[:57], "sha256"))
             assert rc.info()["term"] == args[1]
+            persisted = meta.read_bytes()
+            assert len(persisted) == 32 and struct.unpack_from("<QQ", persisted, 8) == args[1:3]
+            assert struct.unpack_from("<I", persisted, 28)[0] == crc32c(persisted[:28])
             rc.close()
         finally:
             srv.kill()
