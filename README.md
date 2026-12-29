@@ -205,6 +205,7 @@ kuda run tests/native_histories
 kuda run tests/native_schedules
 kuda run tests/native_liveness
 kuda test ./raft
+kuda test ./cmd/deltadbd
 kuda build -o deltadbd ./cmd/deltadbd
 python3 tests/replication_safety_test.py ./deltadbd
 python3 tests/joint_consensus_test.py ./deltadbd
@@ -228,6 +229,13 @@ commit position and the prefix it matched. Recovery and live delivery
 share an application cursor. A mismatch stops successful responses.
 Both PostgreSQL and RESP check the proposal position before reporting
 a confirmed write.
+
+The [server package tests](cmd/deltadbd/refinement_test.kd) compare
+the live quorum calculation with independent vote counts across all
+30,752 voter and reply combinations. They also run SQL and RESP on
+fresh disks, reopen a follower with a pending write and check that
+a stale certificate, a short match or a wrong replay position stops
+the server from confirming a result.
 
 A candidate must report a last log term strictly below the election
 term. A follower rejects an impossible ballot before it changes its
