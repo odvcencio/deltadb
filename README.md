@@ -281,6 +281,16 @@ exchange from connect through reply. A partial transfer checks its
 remaining time before retrying. Zero transferred bytes fail the
 operation. The model assumes the operating system honors timed I/O.
 
+A standalone read group admits up to 16 readers. In the
+[reader model](tests/deltadb_verify.kd), the remaining number of
+membership changes is bounded by 32 plus the active count minus twice
+the total admissions. Both joining and leaving decrease that value.
+After the first admission at most 31 changes remain. An executable
+test checks the packed counter operations in all 152 group states.
+Progress still requires admitted readers to run and release their
+slots. The bound applies to one group and gives no time limit for
+a client waiting for its first admission.
+
 The [value predicates](storage/values.kd) check SQL equality, null
 tests, outer joins, constraints, record kinds and frame lengths.
 The protocol checks selected expressions in the server, including
