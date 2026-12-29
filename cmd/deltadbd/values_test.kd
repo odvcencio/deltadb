@@ -1,0 +1,89 @@
+pkg main
+
+import deltadb.storage
+
+test "old and current SQL records keep their original null semantics" {
+    storage.TblReset()
+    applyRecord(7, b"CREATE TABLE old (id INT PRIMARY KEY,v TEXT NOT NULL)")?
+    applyRecord(7, b"INSERT INTO old VALUES (1,NULL)")?
+    applyRecord(7, b"INSERT INTO old (id) VALUES (2)")?
+    applyRecord(7, b"INSERT INTO old VALUES (3,'null')")?
+    // The old filter treats the unquoted operand as case-sensitive text.
+    applyRecord(7, b"DELETE FROM old WHERE v=NULL")?
+    assert(storage.TblRowCount(0) == 3)
+    applyRecord(7, b"DELETE FROM old WHERE v=null")?
+    assert(storage.TblRowCount(0) == 2)
+    assert(!storage.TblIsNull(0, 1) && !storage.TblIsNull(1, 1))
+    applyRecord(13, b"CREATE TABLE t (id INT,v TEXT,w TEXT NOT NULL, PRIMARY KEY(id))")?
+    applyRecord(13, b"CREATE INDEX idx ON t(v)")?
+    applyRecord(13, b"INSERT INTO t VALUES (1,NULL,'x')")?
+    applyRecord(13, b"INSERT INTO t (id,w) VALUES (2,'y')")?
+    applyRecord(13, b"INSERT INTO t VALUES (3,'','z')")?
+    applyRecord(13, b"INSERT INTO t VALUES (4,'null','w')")?
+    let bad = applyRecord(13, b"INSERT INTO t (id) VALUES (5)")
+    assert(bad.err != 0)
+    let badKey = applyRecord(13, b"INSERT INTO t VALUES (NULL,NULL,'x')")
+    assert(badKey.err != 0)
+    applyRecord(13, b"UPDATE t SET w=NULL WHERE id=99")?
+    assert(affected == 0)
+    applyRecord(13, b"DELETE FROM t WHERE v=NULL")?
+    assert(affected == 0 && storage.TblRowCount(1) == 4)
+    assert(storage.TblSelectNull(1, 1, false, queryRows) == 2)
+    let a = queryRows[0] as i32
+    assert(storage.TblSelectEq(1, 1, b"", queryRows) == 1 && storage.TblLastUsedIndex())
+    let b = queryRows[0] as i32
+    assert(storage.TblCompareText(a, b, 1) > 0)
+    assert(storage.TblSelectEq(1, 1, b"null", queryRows) == 1)
+    let c = queryRows[0] as i32
+    var out: [128]u8
+    assert(cellField(out, 0, a, 1)? == 4)
+    assert(cellField(out, 4, b, 1)? == 8)
+    assert(cellField(out, 8, c, 1)? == 16)
+    assert(storage.TblEqual(out[0..16], b"\xff\xff\xff\xff\0\0\0\0\0\0\0\x04null"))
+    let before = storage.TblSnapshotEncode(snapshot)
+    storage.TblSavepoint()
+    applyRecord(13, b"UPDATE t SET v='' WHERE v IS NULL")?
+    assert(affected == 2 && storage.TblSelectEq(1, 1, b"", queryRows) == 3)
+    applyRecord(13, b"UPDATE t SET v=NULL WHERE v IS NOT NULL")?
+    assert(affected == 4 && storage.TblSelectEq(1, 1, b"", queryRows) == 0)
+    applyRecord(13, b"DELETE FROM t WHERE v IS NULL")?
+    assert(affected == 4 && storage.TblRowCount(1) == 0)
+    storage.TblUndo()
+    assert(storage.TblSnapshotEncode(rpc) == before && storage.TblEqual(snapshot[0..before], rpc[0..before]))
+    assert(storage.TblSnapshotDecode(snapshot[0..before]) == 0 && storage.TblRequired(1, 2))
+    assert(storage.TblSelectEq(1, 1, b"", queryRows) == 1 && storage.TblLastUsedIndex())
+}
+
+test "bind preserves empty text, SQL null and quoted null" {
+    parsePrepared(2, b"\0INSERT INTO t VALUES ($1,$2,$3,$1)\0\0\0")?
+    bindPrepared(2, b"\0\0\0\0\0\x03\xff\xff\xff\xff\0\0\0\0\0\0\0\x04null\0\0")?
+    let p = pgSlot(2, 4, b"", false)?
+    let size = pgStmts[2].slots[p].size
+    assert(storage.TblEqual(pgStmts[2].slots[p].sql[0..size], b"INSERT INTO t VALUES (NULL,'','null',NULL)"))
+    let invalid = bindPrepared(2, b"\0\0\0\0\0\x03\xff\xff\xff\xfe\0\0")
+    assert(invalid.err != 0)
+}
+
+test "import without a checkpoint preserves nulls and required columns" {
+    testReplica()?
+    defer closeTestReplica()
+    peerCount = 0
+    db.term = 1
+    restoreTable(b"CREATE TABLE restored (id INT PRIMARY KEY,v TEXT,w TEXT NOT NULL)")?
+    restoreTable(b"INSERT INTO restored VALUES (1,NULL,'x')")?
+    restoreTable(b"INSERT INTO restored VALUES (2,'','y')")?
+    let bad = restoreTable(b"INSERT INTO restored VALUES (3,NULL,NULL)")
+    assert(bad.err != 0 && storage.WalDurableLSN() == 3)
+    let size = storage.TblSnapshotEncode(snapshot)
+    assert(size > 0)
+    storage.TblReset()
+    var kind: u8
+    for i in 1..4 {
+        let n = storage.WalReadSeq(i as u64, &mut kind, replay)?
+        assert(kind == SQL_VALUES && n > 0)
+        applyRecord(kind, replay[0..n as usize])?
+    }
+    assert(storage.TblSnapshotEncode(rpc) == size)
+    assert(storage.TblEqual(snapshot[0..size], rpc[0..size]))
+    assert(storage.TblRequired(0, 2) && storage.TblIsNull(0, 1) && !storage.TblIsNull(1, 1))
+}

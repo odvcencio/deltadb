@@ -333,10 +333,10 @@ func frameSize(h: []u8, remaining: u64) -> usize {
     if h.len < 80 || remaining < 80 { return 0; }
     if wire.WireGetU16LE(h, 0) != WalMagic || h[2] != 1 || wire.WireGetU16LE(h, 6) != 80 { return 0; }
     if wire.WireGetU32LE(h, 76) != wire.WireCrc(h[0..76]) { return 0; }
-    let size = wire.WireGetU32LE(h, 8) as usize
-    if size < 80 || size > disk.frame.len || (size as u64) > remaining { return 0; }
-    if wire.WireGetU32LE(h, 12) != (size - 80) as u32 { return 0; }
-    return size
+    let size = wire.WireGetU32LE(h, 8)
+    let payload = wire.WireGetU32LE(h, 12)
+    if !WalFrameFits(size,payload,remaining,disk.frame.len) { return 0 }
+    return size as usize
 }
 
 func readPayload(offset: u64, mut f: []mut u8, size: usize) -> usize ! (WalErr | Errno) uses /fs:rw {

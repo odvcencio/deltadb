@@ -1,0 +1,208 @@
+pkg storage
+
+import deltadb.wire
+
+var image: [131072]u8
+
+var rebuilt: [131072]u8
+
+var payloadBytes: [32768]u8
+
+var cellBytes: [32768]u8
+
+func assertRejected(n: usize) {
+    wire.WirePutU32LE(image, n - 4, wire.WireCrc(image[0..n - 4]))
+    assert(TblSnapshotDecode(image[0..n]) == -TBL_ERR_CORRUPT)
+    assert(TblIsNull(0, 0) && TblRequired(0, 1))
+    var rows: [2]u32
+    assert(TblSelectEq(0, 0, b"", rows) == 1 && rows[0] == 1 && TblLastUsedIndex())
+}
+
+test "a null cell, empty text and a required cell have distinct durable encodings" {
+    TblReset()
+    assert(TblCreate(b"t", false) == 0)
+    assert(TblAddCol(0, b"a", 2, false) == 0)
+    assert(TblAddCol(0, b"b", 2, false) == 1)
+    assert(TblRequire(0, 1, false))
+    assert(TblCreateIndex(b"x", 0, 0, false) == 0)
+    assert(TblInsert(0, 7) == 0 && TblInsert(0, 8) == 1)
+    assert(TblSetNull(0, 0) == 0 && TblSetNull(0, 1) == -TBL_ERR_COL)
+    assert(TblSetCell(0, 1, b"\x00\xff") == 0)
+    let n = TblSnapshotEncode(image)
+    // 10-byte header, four 4-byte schema records and 11-byte row headers.
+    assert(n == 70 && image[4] == 3 && image[5] == 0)
+    assert(image[15] == 0 && image[19] == 1)
+    assert(TblEqual(image[37..47], b"\xff\xff\xff\xff\x02\x00\x00\x00\x00\xff"))
+    assert(TblEqual(image[58..66], b"\0\0\0\0\0\0\0\0"))
+    assert(TblSnapshotEncode(rebuilt[0..n - 1]) == 0)
+    assert(TblSnapshotDecode(image[0..n]) == 0)
+    assert(TblSnapshotEncode(rebuilt) == n && TblEqual(image[0..n], rebuilt[0..n]))
+    for i in 0..n {
+        assert(TblSnapshotDecode(image[0..i]) == -TBL_ERR_CORRUPT)
+        for bit in 0..8 {
+            let mask = (1 << bit) as u8
+            image[i] ^= mask
+            assert(TblSnapshotDecode(image[0..n]) == -TBL_ERR_CORRUPT)
+            image[i] ^= mask
+        }
+    }
+    // Recompute each checksum to exercise structural validation itself.
+    image[15] = 1
+    assertRejected(n)
+    image[15] = 2
+    assertRejected(n)
+    image[15] = 0
+    image[11] = 0
+    assertRejected(n)
+    image[11] = 255
+    image[4] = 2
+    assertRejected(n)
+    image[19] = 0
+    assertRejected(n)
+    image[4] = 3
+    image[19] = 1
+    image[37] = 254
+    assertRejected(n)
+    image[37] = 255
+    image[41] = 32
+    assertRejected(n)
+    assert(TblSnapshotEncode(image) == n && TblEqual(image[0..n], rebuilt[0..n]))
+}
+
+test "all byte pairs round trip inline and pooled values survive slot reuse" {
+    TblReset()
+    assert(TblCreate(b"bytes", false) == 0)
+    for c in 0..32 {
+        let name: [1]u8 = [(c + 65) as u8]
+        assert(TblAddCol(0, name, 2, false) == c as i32)
+    }
+    assert(TblInsert(0, 1) == 0)
+    assert(TblSetNull(0, 31) == 0)
+    for v in 0..65536 {
+        let pair: [2]u8 = [(v >> 8) as u8, v as u8]
+        assert(TblSetCell(0, 0, pair) == 0)
+        assert(TblGetCell(0, 0, cellBytes) == 2 && cellBytes[0] == pair[0] && cellBytes[1] == pair[1])
+        wire.WirePutU16LE(image, 1, v as u16)
+        assert(image[1] == pair[1] && image[2] == pair[0] && wire.WireGetU16LE(image, 1) == v as u16)
+    }
+    for i in 0..payloadBytes.len {
+        payloadBytes[i] = ((i * 137) + 253) as u8
+    }
+    let lengths: [9]usize = [0, 1, 31, 32, 33, 255, 256, 32767, 32768]
+    for size in lengths {
+        assert(TblSetCell(0, 1, payloadBytes[0..size]) == 0)
+        let n = TblSnapshotEncode(image)
+        assert(n > 0 && TblSnapshotDecode(image[0..n]) == 0)
+        assert(TblGetCell(0, 1, cellBytes) == size && TblEqual(payloadBytes[0..size], cellBytes[0..size]))
+        assert(!TblIsNull(0, 1) && TblIsNull(0, 31))
+        assert(TblSnapshotEncode(rebuilt) == n && TblEqual(rebuilt[0..n], image[0..n]))
+        TblSavepoint()
+        assert(TblSetNull(0, 1) == 0 && TblSetCell(0, 31, b"replaced") == 0)
+        TblDeleteRow(0)
+        assert(TblInsert(0, 9) == 0 && !TblIsNull(0, 31))
+        TblUndo()
+        assert(TblSnapshotEncode(rebuilt) == n && TblEqual(rebuilt[0..n], image[0..n]))
+    }
+}
+
+test "WAL header rejects truncation and inconsistent sizes even with a valid checksum" {
+    let n = wire.WireEncodeWal(image, 13, 1, 1, 0, 0, 0, 0, b"\xff\0")
+    assert(n == 82 && frameSize(image, n as u64) == n)
+    for i in 0..n {
+        assert(frameSize(image, i as u64) == 0)
+    }
+    for i in 0..80 {
+        assert(frameSize(image[0..i], 82) == 0)
+        image[i] ^= 1
+        assert(frameSize(image, 82) == 0)
+        image[i] ^= 1
+    }
+    let cases: [6]u32 = [0, 79, 80, 81, 65537, 0xffffffff]
+    for size in cases {
+        wire.WirePutU32LE(image, 8, size)
+        wire.WirePutU32LE(image, 76, wire.WireCrc(image[0..76]))
+        assert(frameSize(image, 0xffffffff) == 0)
+    }
+    wire.WirePutU32LE(image, 8, 80)
+    wire.WirePutU32LE(image, 12, 0xffffffff)
+    wire.WirePutU32LE(image, 76, wire.WireCrc(image[0..76]))
+    assert(frameSize(image, 80) == 0)
+}
+
+func sampleCell(code: usize) -> []u8 {
+    if code == 2 {
+        return b"null"
+    }
+    if code == 3 {
+        return b"\x00"
+    }
+    return b""
+}
+
+// The oracle compares codes only. 0 is NULL, 1 is present but empty,
+// 2 is quoted text and 3 is a single zero byte. Duplicate keys count.
+func joinsAgree(keys: []usize, outer: bool) {
+    var left: [7]u32
+    var right: [7]i32
+    var expected: u32
+    var count: u32
+    for a in 0..3 {
+        var found = false
+        for b in 3..5 {
+            if keys[a] != 0 && keys[a] == keys[b] {
+                expected |= 1u32 << (a * 3 + b - 3)
+                count += 1
+                found = true
+            }
+        }
+        if outer && !found {
+            expected |= 1u32 << (a * 3 + 2)
+            count += 1
+        }
+    }
+    let n = TblSelectJoin(0, 0, 1, 0, outer, left, right)
+    assert(n == count)
+    var actual: u32
+    for i in 0..n {
+        assert(left[i] < 3 && (right[i] == -1 || right[i] == 3 || right[i] == 4))
+        var b: u32 = 2
+        if right[i] >= 0 {
+            b = (right[i] - 3) as u32
+        }
+        actual |= 1u32 << (left[i] * 3 + b)
+    }
+    assert(actual == expected)
+}
+
+test "both join algorithms preserve every matching pair and extend only absent rows" {
+    TblReset()
+    assert(TblCreate(b"l", false) == 0 && TblAddCol(0, b"k", 2, false) == 0)
+    assert(TblCreate(b"r", false) == 1 && TblAddCol(1, b"k", 2, false) == 0)
+    for i in 0..5 {
+        var t: i32
+        if i >= 3 {
+            t = 1
+        }
+        assert(TblInsert(t, i as i64) == i as i32)
+    }
+    for indexed in 0..2 {
+        if indexed == 1 {
+            assert(TblCreateIndex(b"probe", 1, 0, false) == 0)
+        }
+        for layout in 0..1024 {
+            var keys: [5]usize
+            for i in 0..5 {
+                let code = (layout >> (i * 2)) & 3
+                keys[i] = code
+                if code == 0 {
+                    assert(TblSetNull(i as i32, 0) == 0)
+                } else {
+                    assert(TblSetCell(i as i32, 0, sampleCell(code)) == 0)
+                }
+            }
+            joinsAgree(keys, false)
+            joinsAgree(keys, true)
+            assert(TblLastUsedIndex() == (indexed == 1))
+        }
+    }
+}

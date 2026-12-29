@@ -11,6 +11,10 @@ import (
 )
 
 const (
+    // Kind 7 is immutable history. Replay those SQL statements with
+    // the original empty-cell and constraint rules, including in batches.
+    SQL_LEGACY: u8 = 7
+    SQL_VALUES: u8 = 13
     KV_CAP: usize = 8192
     KV_FRAME: usize = 264 // $256, CRLF, 256 bytes and a final CRLF
     PASSWORD_CAP: usize = 16384
@@ -107,6 +111,7 @@ enum StmtErr {
     NoColumn,
     RepeatedColumn,
     MissingKey,
+    NotNull,
     BadType,
     BadValue,
     TooLong,
@@ -494,19 +499,30 @@ func skipParens(s: []u8) -> bool {
     return true
 }
 
-func defineTable(s: []u8) -> void ! StmtErr {
+func defineTable(s: []u8, legacy: bool) -> void ! StmtErr {
     var ifne = false
     if take(s, b"if") {
         if !take(s, b"not") || !take(s, b"exists") { fail StmtErr.Syntax; }
         ifne = true
     }
     let name = nextToken(s)
+    if !legacy && ifne && storage.TblFind(name) >= 0 {
+        if !skipParens(s) || !done(s) { fail StmtErr.Syntax }
+        return
+    }
     if !take(s, b"(") { fail StmtErr.Syntax; }
     let tid = storage.TblCreate(name, ifne)
     if tid < 0 { fail StmtErr.Refused; }
     while true {
         if take(s, b"primary") {
-            if !take(s, b"key") || !skipParens(s) { fail StmtErr.Syntax; }
+            if !take(s,b"key") { fail StmtErr.Syntax }
+            if legacy {
+                if !skipParens(s) { fail StmtErr.Syntax }
+            } else {
+                if !take(s,b"(") { fail StmtErr.Syntax }
+                let cid = storage.TblFindCol(tid,nextToken(s))
+                if !take(s,b")") || !storage.TblRequire(tid,cid,true) { fail StmtErr.Refused }
+            }
             if !take(s, b",") { break; }
             continue
         }
@@ -523,6 +539,7 @@ func defineTable(s: []u8) -> void ! StmtErr {
         else if wire.PgwEq(typ,b"bool") || wire.PgwEq(typ,b"boolean") { code = 4; }
         else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"varchar") && !wire.PgwEq(typ,b"datetime") && !wire.PgwEq(typ,b"timestamp") && !wire.PgwEq(typ,b"json") && !wire.PgwEq(typ,b"blob") { fail StmtErr.BadType; }
         var pk = false
+        var required = false
         while true {
             if take(s, b"primary") {
                 if !take(s, b"key") { fail StmtErr.Syntax; }
@@ -530,6 +547,7 @@ func defineTable(s: []u8) -> void ! StmtErr {
                 take(s, b"autoincrement")
             } else if take(s, b"not") {
                 if !take(s, b"null") { fail StmtErr.Syntax; }
+                required = true
             } else if take(s, b"unique") {
             } else if take(s, b"default") {
                 if !skipParens(s) {
@@ -540,7 +558,9 @@ func defineTable(s: []u8) -> void ! StmtErr {
                 if !skipParens(s) { fail StmtErr.Syntax; }
             } else { break; }
         }
-        if storage.TblAddCol(tid,col,code,pk) < 0 { fail StmtErr.Refused; }
+        let added = storage.TblAddCol(tid,col,code,pk)
+        if added < 0 { fail StmtErr.Refused }
+        if !legacy && required && !storage.TblRequire(tid,added,false) { fail StmtErr.Refused }
         if !take(s,b",") { break; }
     }
     if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
@@ -555,7 +575,7 @@ func checkValue(tid: i32, cid: i32, v: []u8) -> i64 ! StmtErr {
     return integer
 }
 
-func insertRow(s: []u8) -> void ! (StmtErr | DbErr) {
+func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail StmtErr.NoTable; }
     var cols: [32]i32
@@ -580,6 +600,7 @@ func insertRow(s: []u8) -> void ! (StmtErr | DbErr) {
     if !take(s,b"values") || !take(s,b"(") { fail StmtErr.Syntax; }
     let start = cursor
     let primary = storage.TblPrimaryColumn(tid)
+    var supplied: [32]bool
     var pk: i64 = storage.TblRowCount(tid) as i64
     var found: bool = false
     for i in 0..count {
@@ -589,11 +610,18 @@ func insertRow(s: []u8) -> void ! (StmtErr | DbErr) {
         if v.len > storage.TBL_VAL_CAP { fail StmtErr.TooLong; }
         let isNull = !quoted && wire.PgwEq(v, b"null")
         var integer: i64 = 0
+        supplied[cols[i]] = true
+        if !legacy && !storage.SqlCellAllowed(storage.TblRequired(tid,cols[i]),true,isNull) { fail StmtErr.NotNull }
         if !isNull { integer = checkValue(tid,cols[i],v)?; }
         if cols[i] == primary {
             found = true
             if storage.TblColPgOid(tid,cols[i]) == 20 { pk = integer; }
             else { pk = storage.TxHashBytes(v) as i64; }
+        }
+    }
+    if !legacy {
+        for c in 0..32 {
+            if !storage.SqlCellAllowed(storage.TblRequired(tid,c as i32),supplied[c],false) { fail StmtErr.NotNull }
         }
     }
     if primary >= 0 && !found { fail StmtErr.MissingKey; }
@@ -604,26 +632,49 @@ func insertRow(s: []u8) -> void ! (StmtErr | DbErr) {
     if row == -storage.TBL_ERR_DUP_PK { fail DbErr.Duplicate; }
     if row == -storage.TBL_ERR_FULL { fail DbErr.Full; }
     if row < 0 { fail StmtErr.Refused; }
+    if !legacy {
+        for c in 0..32 {
+            if storage.TblColPgOid(tid,c as i32) == 0 { break }
+            if !supplied[c] && storage.TblSetNull(row,c as i32) != 0 { fail StmtErr.Refused }
+        }
+    }
     cursor = start
     for i in 0..count {
         if i > 0 { take(s,b","); }
         let v = nextToken(s)
         if !quoted && wire.PgwEq(v, b"null") {
-            if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused; }
+            if legacy {
+                if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused }
+            } else if storage.TblSetNull(row,cols[i]) != 0 { fail StmtErr.Refused }
         } else {
             if storage.TblSetCell(row,cols[i],v) != 0 { fail StmtErr.Refused; }
         }
     }
 }
 
+// SELECT, UPDATE and DELETE share one filter and one treatment of UNKNOWN.
+func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
+    if !legacy && take(s,b"is") {
+        let negated = take(s,b"not")
+        if !take(s,b"null") { fail StmtErr.Syntax }
+        return storage.TblSelectNull(tid,cid,negated,queryRows) as usize
+    }
+    if !take(s,b"=") { fail StmtErr.Syntax }
+    let val = nextToken(s)
+    if eof || (!quoted && punctuation(val[0])) { fail StmtErr.Syntax }
+    if !legacy && !quoted && wire.PgwEq(val,b"null") { return 0 }
+    return storage.TblSelectEq(tid,cid,val,queryRows) as usize
+}
+
 // Resolve all assignments and collect matches before moving any index entry.
-func editRows(s: []u8, deleting: bool) -> void ! (StmtErr | DbErr) {
+func editRows(s: []u8, deleting: bool, legacy: bool) -> void ! (StmtErr | DbErr) {
     if deleting && !take(s,b"from") { fail StmtErr.Syntax; }
     let tid = storage.TblFind(nextToken(s))
     if tid < 0 { fail StmtErr.NoTable; }
     var cols: [32]i32
     var count: usize = 0
     var used: usize = 0
+    var missing: [32]bool
     var rekey = false
     var pk: i64 = 0
     if !deleting {
@@ -638,6 +689,7 @@ func editRows(s: []u8, deleting: bool) -> void ! (StmtErr | DbErr) {
             if v.len > storage.TBL_VAL_CAP { fail StmtErr.TooLong; }
             let isNull = !quoted && wire.PgwEq(v, b"null")
             var integer: i64 = 0
+            missing[count] = !legacy && isNull
             if !isNull { integer = checkValue(tid,cid,v)?; }
             if cid == storage.TblPrimaryColumn(tid) {
                 rekey = true
@@ -658,12 +710,14 @@ func editRows(s: []u8, deleting: bool) -> void ! (StmtErr | DbErr) {
     if take(s,b"where") {
         let filter = storage.TblFindCol(tid,nextToken(s))
         if filter < 0 { fail StmtErr.NoColumn; }
-        if !take(s,b"=") { fail StmtErr.Syntax; }
-        let val = nextToken(s)
-        if eof || (!quoted && punctuation(val[0])) { fail StmtErr.Syntax; }
-        affected = storage.TblSelectEq(tid,filter,val,queryRows) as usize
+        affected = filterRows(s,tid,filter,legacy)?
     } else { affected = storage.TblScan(tid,queryRows); }
     if !done(s) { fail StmtErr.Syntax; }
+    if affected > 0 && !legacy {
+        for k in 0..count {
+            if !storage.SqlCellAllowed(storage.TblRequired(tid,cols[k]),true,missing[k]) { fail StmtErr.NotNull }
+        }
+    }
     if rekey && affected > 1 { fail DbErr.Duplicate; }
     for j in 0..affected {
         let row = queryRows[j] as usize
@@ -671,6 +725,10 @@ func editRows(s: []u8, deleting: bool) -> void ! (StmtErr | DbErr) {
         else {
             if rekey && storage.TblRekey(row,pk) != 0 { fail DbErr.Duplicate; }
             for k in 0..count {
+                if missing[k] {
+                    if storage.TblSetNull(row as i32,cols[k]) != 0 { fail StmtErr.Refused }
+                    continue
+                }
                 let start = editOff[k]
                 if storage.TblSetCell(row as i32,cols[k],editBuf[start..start+editLen[k]]) != 0 { fail StmtErr.Refused; }
             }
@@ -678,10 +736,10 @@ func editRows(s: []u8, deleting: bool) -> void ! (StmtErr | DbErr) {
     }
 }
 
-func mutateTable(s: []u8) -> void ! (StmtErr | DbErr) {
+func mutateTable(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     cursor = 0
     if take(s,b"create") {
-        if take(s,b"table") { defineTable(s)?; }
+        if take(s,b"table") { defineTable(s,legacy)?; }
         else if take(s,b"index") {
             let name = nextToken(s)
             if !take(s,b"on") { fail StmtErr.Syntax; }
@@ -691,9 +749,9 @@ func mutateTable(s: []u8) -> void ! (StmtErr | DbErr) {
             if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
             if storage.TblCreateIndex(name,t,c,false) < 0 { fail StmtErr.Refused; }
         } else { fail StmtErr.Syntax; }
-    } else if take(s,b"update") { editRows(s,false)?; }
-    else if take(s,b"delete") { editRows(s,true)?; }
-    else if take(s,b"insert") && take(s,b"into") { insertRow(s)?; }
+    } else if take(s,b"update") { editRows(s,false,legacy)?; }
+    else if take(s,b"delete") { editRows(s,true,legacy)?; }
+    else if take(s,b"insert") && take(s,b"into") { insertRow(s,legacy)?; }
     else { fail StmtErr.Syntax; }
 }
 
@@ -756,7 +814,7 @@ func validKV(s: []u8) -> bool {
 }
 
 func applyRecord(kind: u8, s: []u8) -> void ! (StmtErr | DbErr) {
-    if kind == 7 { mutateTable(s)?; }
+    if kind == SQL_LEGACY || kind == SQL_VALUES { mutateTable(s,kind == SQL_LEGACY)? }
     else if kind == 8 { upsert(s,false)?; }
     else {
         var start: usize = 0
@@ -1133,8 +1191,14 @@ struct RowOrder {
 
 func compareCell(order: &RowOrder, a: i32, b: i32) -> i32 {
     if a == b { return 0; }
-    if a < 0 { return 1; }
-    if b < 0 { return -1; }
+    if a < 0 {
+        if storage.TblIsNull(b,order.col) { return 0 }
+        return 1
+    }
+    if b < 0 {
+        if storage.TblIsNull(a,order.col) { return 0 }
+        return -1
+    }
     if order.numeric { return storage.TblCompareInt(a,b,order.col); }
     return storage.TblCompareText(a,b,order.col)
 }
@@ -1195,6 +1259,17 @@ func orderRows(s: []u8, left: i32, right: i32, n: usize) -> usize ! (StmtErr | D
     return count
 }
 
+func cellField(mut out: []mut u8, p: usize, row: i32, col: i32) -> usize ! DbErr {
+    if p+4+64 > out.len { fail DbErr.ReplyTooLarge }
+    if row < 0 || storage.TblIsNull(row,col) {
+        be(out,p,0xffffffff)
+        return p+4
+    }
+    let size = storage.TblGetCell(row,col,sqlCell)
+    if p+4+size+64 > out.len { fail DbErr.ReplyTooLarge }
+    return field(out,p,sqlCell[0..size])
+}
+
 func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
     let rightName = nextToken(s)
     let rightTid = storage.TblFind(rightName)
@@ -1235,19 +1310,10 @@ func selectJoin(s: []u8, leftTid: i32, outer: bool, explain: bool, mut out: []mu
         let base = p
         p = beginRow(out,p,68,lcols+rcols)
         for i in 0..lcols {
-            let size = storage.TblGetCell(joinLeft[r] as i32,i as i32,sqlCell)
-            if p + 4 + size + 64 > out.len { fail DbErr.ReplyTooLarge; }
-            p = field(out,p,sqlCell[0..size])
+            p = cellField(out,p,joinLeft[r] as i32,i as i32)?
         }
         for j in 0..rcols {
-            if joinRight[r] < 0 {
-                if p + 4 + 64 > out.len { fail DbErr.ReplyTooLarge; }
-                be(out,p,0xffffffff); p = p+4;
-            } else {
-                let size = storage.TblGetCell(joinRight[r],j as i32,sqlCell)
-                if p + 4 + size + 64 > out.len { fail DbErr.ReplyTooLarge; }
-                p = field(out,p,sqlCell[0..size])
-            }
+            p = cellField(out,p,joinRight[r],j as i32)?
         }
         be(out,base+1,p-base-1)
     }
@@ -1309,10 +1375,11 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     if take(s,b"where") {
         filter = storage.TblFindCol(tid,nextToken(s))
         if filter < 0 { fail StmtErr.NoColumn; }
-        if !take(s,b"=") { fail StmtErr.Syntax; }
-        let val = nextToken(s)
-        if eof { fail StmtErr.Syntax; }
-        n = storage.TblSelectEq(tid,filter,val,queryRows) as usize
+        let before = cursor
+        let nullScan = take(s,b"is")
+        cursor = before
+        n = filterRows(s,tid,filter,false)?
+        if nullScan { filter = -1 }
     } else { n = storage.TblScan(tid,queryRows); }
     n = orderRows(s,tid,-1,n)?
     if explain {
@@ -1333,9 +1400,7 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
         let base = p
         p = beginRow(out,p,68,count)
         for j in 0..count {
-            let size = storage.TblGetCell(queryRows[r] as i32,cols[j],sqlCell)
-            if p + 4 + size + 64 > out.len { fail DbErr.ReplyTooLarge; }
-            p = field(out,p,sqlCell[0..size])
+            p = cellField(out,p,queryRows[r] as i32,cols[j])?
         }
         be(out,base+1,p-base-1)
     }
@@ -1482,7 +1547,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     let update = take(s,b"update")
     if update || take(s,b"delete") {
-        change(id,7,s,2,0)?
+        change(id,SQL_VALUES,s,2,0)?
         var tag: [32]u8
         if update { copyAt(tag,0,b"UPDATE "); }
         else { copyAt(tag,0,b"DELETE "); }
@@ -1492,7 +1557,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     let create = take(s,b"create")
     if create || take(s,b"insert") {
         let index = create && take(s,b"index")
-        change(id,7,s,2,0)?
+        change(id,SQL_VALUES,s,2,0)?
         if index { return complete(out,0,b"CREATE INDEX"); }
         if create { return complete(out,0,b"CREATE TABLE"); }
         return complete(out,0,b"INSERT 0 1")
@@ -1592,6 +1657,7 @@ func queryError(id: usize, r: usize ! (StmtErr | DbErr | storage.WalErr | Errno)
     clients[id].failed = clients[id].tx >= 0
     return match r {
         Result.Ok(size) => size,
+        StmtErr.NotNull => pgError(out,b"23502",b"null in required column"),
         DbErr.Duplicate => pgError(out,b"23505",b"duplicate primary key"),
         DbErr.Conflict => pgError(out,b"40001",b"serialization failure"),
         DbErr.NoQuorum => pgError(out,b"58030",b"no quorum"),
@@ -1935,7 +2001,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
         if payload.len < 9 || payload.len > 65465 || index == 0xffffffffffffffffu64 { return 0; }
         let entryTerm = wire.WireGetU64LE(payload,0)
         let kind = payload[8]
-        if entryTerm > term || entryTerm < prev || kind < 5 || (kind > 11 && (initialVoters == 0 || kind != 12 || payload.len != 19)) { return 0; }
+        if entryTerm > term || entryTerm < prev || !storage.WalKindFits(kind,initialVoters != 0,payload.len-9) { return 0; }
         matched = index+1
         if matched <= last {
             let existing = storage.WalTermAt(matched)?
@@ -2899,6 +2965,13 @@ func tableAllowed(name: []u8) -> bool {
     return false
 }
 
+// A failed import can leave a durable prefix with no checkpoint. Apply
+// each statement with the exact same SQL version used by WAL recovery.
+func restoreTable(norm: []u8) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+    applyRecord(SQL_VALUES,norm)?
+    appendRecord(SQL_VALUES,norm)?
+}
+
 func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro, /io/stdout:wo {
     let fd = fs.open_ro(path)?
     defer fs.close(fd)
@@ -2973,8 +3046,7 @@ func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.W
                 restoreSkipped = restoreSkipped + 1
                 continue
             }
-            mutateTable(norm)?
-            appendRecord(7, norm)?
+            restoreTable(norm)?
             restoreTables = restoreTables + 1
             continue
         }
@@ -2988,8 +3060,7 @@ func restoreSqlDump(path: str) -> void ! (StartErr | StmtErr | DbErr | storage.W
                 restoreSkipped = restoreSkipped + 1
                 continue
             }
-            mutateTable(norm)?
-            appendRecord(7, norm)?
+            restoreTable(norm)?
             restoreRows = restoreRows + 1
             continue
         }

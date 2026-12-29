@@ -1,0 +1,138 @@
+// SQL selection keeps only TRUE. The executor never equates a null
+// operand with an empty byte string, even when the payloads compare equal.
+pkg storage
+
+func SqlEqualHit(leftNull: bool, rightNull: bool, same: bool) -> bool {
+    return same && !leftNull && !rightNull
+}
+
+func SqlNullHit(missing: bool, negated: bool) -> bool {
+    return (missing && !negated) || (!missing && negated)
+}
+
+func SqlNullFill(outer: bool, hits: u32) -> bool {
+    return outer && hits == 0
+}
+
+func SqlCellAllowed(required: bool, present: bool, missing: bool) -> bool {
+    return !required || (present && !missing)
+}
+
+// Snapshot lengths include a reserved sentinel only in format 3.
+// remaining is measured after the length and excludes the checksum.
+func TableCellFrame(version: u16, required: bool, size: usize, limit: usize, remaining: usize) -> bool {
+    return (size == 4294967295 && version == 3 && !required) || (size != 4294967295 && size <= limit && size <= remaining)
+}
+
+verify "sql_equality"(a: bool, b: bool, same: bool) {
+    let hit = SqlEqualHit(a, b, same)
+    verify.invariant(!hit || (!a && !b), "a null operand never matches")
+    verify.invariant(!hit || same, "matching non-null keys have equal canonical bytes")
+    verify.invariant(!same || a || b || hit, "equal non-null keys match")
+    verify.invariant(!hit || SqlEqualHit(b, a, same), "reversing the join operands preserves hits")
+    verify.invariant(!hit || (SqlEqualHit(a, false, true) && SqlEqualHit(false, b, same)), "a scan hit can enter and probe the index")
+    verify.invariant(!SqlEqualHit(a, false, true) || !SqlEqualHit(false, b, same) || hit, "the index cannot introduce extra matches")
+}
+
+verify "null_tests"(missing: bool, required: bool, supplied: bool) {
+    let yes = SqlNullHit(missing, false)
+    let no = SqlNullHit(missing, true)
+    verify.invariant(yes || no, "null predicates cover every row")
+    verify.invariant(!yes || !no, "null predicates are disjoint")
+    verify.invariant(!missing || yes, "every missing cell passes IS NULL")
+    verify.invariant(!yes || missing, "an empty present value passes IS NOT NULL")
+    let allowed = SqlCellAllowed(required, supplied, missing)
+    verify.invariant(!allowed || !required || (supplied && !yes), "required cells survive projection as values")
+    verify.invariant(required || allowed, "nullable cells accept omission")
+    verify.invariant(!supplied || missing || allowed, "constraints admit supplied values")
+}
+
+verify "join_extension"(outer: bool, matches: u32) {
+    let fill = SqlNullFill(outer, matches)
+    verify.invariant(!fill || outer, "an inner join never adds an absent right row")
+    verify.invariant(!fill || matches == 0, "a hit and a synthetic row are disjoint")
+    verify.invariant(!outer || matches > 0 || fill, "a left join retains unmatched keys")
+}
+
+verify "frame_bounds"(version: u16, required: bool, size: usize, remaining: usize) {
+    let ok = TableCellFrame(version, required, size, 32768, remaining)
+    verify.invariant(!ok || size == 4294967295 || (size <= remaining && size <= 32768), "ordinary reads stop before the checksum and fit the cell")
+    verify.invariant(!ok || size != 4294967295 || (version == 3 && !required), "legacy and required cells cannot decode as null")
+    verify.invariant(size > 32768 || size > remaining || ok, "every complete in-range payload fits")
+    let legacy = TableCellFrame(1u16, required, size, 64, remaining)
+    verify.invariant(!legacy || (size <= 64 && size <= remaining), "version one uses a smaller payload limit")
+    verify.invariant(size > 64 || size > remaining || legacy, "complete version one cells can replay")
+    verify.invariant(TableCellFrame(version, required, 0, 32768, remaining), "empty consumes no payload bytes")
+    verify.invariant(TableCellFrame(3u16, false, 4294967295, 32768, remaining), "null consumes no payload bytes")
+}
+
+// Widen both on-disk lengths before addition. A wrapped 32-bit sum
+// cannot masquerade as a shorter frame in the recovery scan.
+func WalFrameFits(size: u32, payload: u32, remaining: u64, capacity: usize) -> bool {
+    return (payload as u64) + 80 == (size as u64) && (size as u64) <= remaining && (size as usize) <= capacity
+}
+
+verify "wal_frame_bounds"(size: u32, payload: u32, remaining: u64, capacity: usize) {
+    let fits = WalFrameFits(size, payload, remaining, capacity)
+    verify.invariant(!fits || (size as u64) >= 80, "header subtraction is safe")
+    verify.invariant(!fits || (size as u64) <= remaining, "no read crosses the end of the segment")
+    verify.invariant(!fits || (size as usize) <= capacity, "the frame fits the decode buffer")
+    verify.invariant(!fits || (payload as u64) + 80 == (size as u64), "the header and payload account for every frame byte")
+    verify.invariant((payload as u64) + 80 != (size as u64) || (size as u64) > remaining || (size as usize) > capacity || fits, "every complete frame of the declared size fits")
+}
+
+// Single-entry and batched Raft messages must admit the same payloads.
+// The caller removes the transport header before measuring the payload.
+func WalKindFits(kind: u8, voters: bool, size: usize) -> bool {
+    return (kind >= 5 && kind <= 11) || kind == 13 || (kind == 12 && voters && size == 10)
+}
+
+verify "record_kinds"(kind: u8, voters: bool, size: usize) {
+    let ok = WalKindFits(kind, voters, size)
+    verify.invariant(!ok || (kind >= 5 && kind <= 13), "only supported records")
+    verify.invariant(!ok || kind != 12 || (voters && size == 10), "a membership change needs both the roster and the fixed size")
+    verify.invariant(kind < 5 || kind > 11 || ok, "all historical record kinds can replay")
+    verify.invariant(kind != 12 || !voters || size != 10 || ok, "valid voter changes can replay")
+    verify.invariant(kind != 13 || ok, "new SQL can replay regardless of the roster")
+}
+
+// Both versions contain two cells and occupy ten bytes. A torn rename
+// could pass the frame checks while pairing the old key with new data.
+// Follow the surviving marker into the same predicates used by SQL.
+verify "recovered_row"(oldA: u8, oldB: u8, newA: u8, newB: u8) {
+    rfork(1) {
+        let media = memfs.faulty()
+        mount(media, "/fs/log")
+        let prior = plan9.open("/fs/log/table", 4)?
+        plan9.write_all(prior, b"\xff\xff\xff\xff")?
+        plan9.write_all(prior, [2, 0, 0, 0, oldA, oldB])?
+        plan9.ctl(prior, 0)
+        plan9.clunk(prior)
+        let dir = plan9.open("/fs/log/ctl", 5)?
+        plan9.ctl(dir, 1)
+        let next = plan9.open("/fs/log/next", 4)?
+        plan9.write_all(next, b"\0\0\0\0")?
+        plan9.write_all(next, [2, 0, 0, 0, newA, newB])?
+        plan9.ctl(next, 0)
+        plan9.clunk(next)
+        plan9.rename("/fs/log/next", "/fs/log/table")?
+        plan9.clunk(dir)
+        media.simulate_power_cut()
+        let data = plan9.read_file("/fs/log/table")?
+        verify.invariant(data.len == 10, "both cell lengths and the full payload survived")
+        let keyWindow = data.len - 4
+        let valueWindow = data.len - 8
+        let key = (data[0] as usize) + (data[1] as usize) * 256 + (data[2] as usize) * 65536 + (data[3] as usize) * 16777216
+        let size = (data[4] as usize) + (data[5] as usize) * 256 + (data[6] as usize) * 65536 + (data[7] as usize) * 16777216
+        verify.invariant(key == 4294967295 || key == 0, "a whole null or empty key")
+        verify.invariant(TableCellFrame(3u16, false, key, 32768, keyWindow), "the key frame can be decoded")
+        verify.invariant(size == 2 && TableCellFrame(3u16, true, size, 32768, valueWindow), "a full non-null value follows")
+        let missing = key == 4294967295
+        let isNull = SqlNullHit(missing, false)
+        let isEmpty = SqlEqualHit(missing, false, key == 0)
+        verify.invariant(isNull || isEmpty, "one filter retrieves the recovered row")
+        verify.invariant(!isNull || !isEmpty, "the filters never overlap")
+        verify.invariant(!isNull || (data[8] == oldA && data[9] == oldB), "IS NULL retrieves the original value")
+        verify.invariant(!isEmpty || (data[8] == newA && data[9] == newB), "empty text retrieves the replacement value")
+    }
+}
