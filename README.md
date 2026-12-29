@@ -377,6 +377,14 @@ client missed a reply, all replicas must agree on the recovered outcome.
 The test uses a private 64 MiB image with no host filesystem mounted in
 the guest.
 
+Set `DELTADB_TEST_TEAR=first`, `last` or `odd` before running the
+same command to persist part of the last volatile write on each device
+cut. The Kuda disk counts 512-byte sectors from zero within the write.
+A one-sector write always disappears. The log reports how many bytes
+were lost and persisted. The environment variable leaves cuts after
+client acknowledgement unchanged. These tests simulate selected write
+failures. Physical power-loss durability remains unverified.
+
 ## Recovery after a crash
 
 A follower that already has the snapshot's index and term commits that
