@@ -81,6 +81,21 @@ verify "wal_frame_bounds"(size: u32, payload: u32, remaining: u64, capacity: usi
     verify.invariant((payload as u64) + 80 != (size as u64) || (size as u64) > remaining || (size as usize) > capacity || fits, "every complete frame of the declared size fits")
 }
 
+// Salvage is decided by the initial standalone scan. A clean scan
+// requires the same frame boundary and predecessor on every replay.
+func WalReplayFrame(salvage: bool, offset: u64, start: u64, last: u64, prior: u64, seq: u64, durable: u64) -> bool {
+    return start >= offset && prior >= last && prior < seq && seq <= durable && (salvage || (start == offset && prior == last))
+}
+
+verify "verified_replay"(salvage: bool, offset: u64, start: u64, last: u64, prior: u64, seq: u64, durable: u64) {
+    let ok = WalReplayFrame(salvage,offset,start,last,prior,seq,durable)
+    verify.invariant(!ok || (seq > last && seq <= durable),"replay advances inside the durable prefix")
+    verify.invariant(!ok || salvage || start == offset,"clean replay cannot jump past changed bytes")
+    verify.invariant(!ok || salvage || prior == last,"a clean log has no missing predecessor")
+    verify.invariant(!ok || (start >= offset && prior >= last),"even salvaged replay cannot move backward")
+    verify.invariant(prior != last || start != offset || seq <= last || seq > durable || ok,"admit a valid next durable frame")
+}
+
 // Single-entry and batched Raft messages must admit the same payloads.
 // The caller removes the transport header before measuring the payload.
 func WalKindFits(kind: u8, voters: bool, size: usize) -> bool {

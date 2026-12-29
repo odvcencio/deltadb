@@ -92,5 +92,34 @@ func main() -> void ! (storage.WalErr | Errno) uses /env:ro, /fs:rw, /io/stdout:
     let after = storage.WalOpenMode(path,true)?
     assert(storage.WalDurableLSN() == 69 && storage.WalCorruptSkipped() == 0)
     assert(storage.WalTermAt(69)? == 4)
+    // Damage a payload after scanWal established the durable range.
+    // Neither replay nor a later append may destroy the evidence.
+    var filename: [4096]u8
+    let dir = path.bytes()
+    let suffix = b"/active.wal"
+    assert(dir.len+suffix.len <= filename.len)
+    for i in 0..dir.len { filename[i] = dir[i] }
+    for j in 0..suffix.len { filename[dir.len+j] = suffix[j] }
+    let file = fs.open_rw(filename[0..dir.len+suffix.len].as_str())?
+    defer fs.close(file)
+    let length = fs.fsize(file)?
+    var kind: u8
+    var seq: u64
+    var term: u64
+    let first = storage.WalReadNext(0,&mut kind,&mut seq,&mut term,copied)?
+    assert(first > 0 && seq == 1)
+    assert(fs.pwrite(file,80,b"X")? == 1)
+    fs.fsync(file)?
+    let gap = storage.WalReadNext(0,&mut kind,&mut seq,&mut term,copied)
+    assert(gap.err != 0 && storage.WalDurableLSN() == 69 && fs.fsize(file)? == length)
+    let blocked = storage.WalAppendDurable(5,4,b"bad")
+    assert(blocked.err != 0)
+    assert(fs.pwrite(file,80,b"\x01")? == 1)
+    fs.fsync(file)?
+    let clean = storage.WalOpenMode(path,true)?
+    assert(storage.WalCorruptSkipped() == 0 && storage.WalDurableLSN() == 69)
+    fs.truncate(file,length-1)?
+    let short = storage.WalReadNext(0,&mut kind,&mut seq,&mut term,copied)
+    assert(short.err != 0 && storage.WalDurableLSN() == 69 && fs.fsize(file)? == length-1)
     println("WAL batch recovery passed, {} truncated inputs refused",end)
 }

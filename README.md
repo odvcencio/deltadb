@@ -247,7 +247,7 @@ The original 0.18.0 binary predates this option.
 kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 52 functions against
+The [protocol file](tests/server.protocol) checks 53 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -386,6 +386,12 @@ client acknowledgement unchanged. These tests simulate selected write
 failures. Physical power-loss durability remains unverified.
 
 ## Recovery after a crash
+
+Only the initial standalone scan may salvage a damaged region. If the
+file length changes after the scan, the replay reader blocks the log.
+On a clean scan it also rejects a displaced frame or a gap in the
+sequence. Replay never trims the file. A successful end of replay must
+reach the durable sequence number.
 
 A follower that already has the snapshot's index and term commits that
 prefix from its own log and keeps the suffix. For a conflicting log,

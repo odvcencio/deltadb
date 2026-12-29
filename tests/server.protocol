@@ -363,6 +363,27 @@ args storage.WalKindFits kind,initialVoters!=0,payload.len-9
 0 return 0
 
 # Recovery of snapshots, saved commit and live replay.
+# Replay must use the original durable boundary and a checked predecessor.
+check storage.WalReadNext
+args storage.findFrame from,replayLSN
+args storage.WalReplayFrame disk.wal_corrupt_skipped!=0,from,start,replayLSN,prior,seq,disk.durable
+0 ok.system.fs_fsize 1
+1 yes.observed!=disk.bytes 6
+1 not.observed!=disk.bytes 2
+2 set.replayLSN=disk.base 2
+2 yes.from==disk.bytes 9
+2 not.from==disk.bytes 10
+9 yes.replayLSN==disk.durable 11
+9 not.replayLSN==disk.durable 6
+10 ok.storage.findFrame 3
+3 let.seq=wire.WireGetU64LE(disk.frame,16) 4
+4 let.prior=wire.WireGetU64LE(disk.frame,24) 5
+5 guard.storage.WalReplayFrame 7
+7 set.l[0]=seq 12
+12 set.replayLSN=seq 8
+8 return 8
+11 return 11
+
 check storage.WalOpenMode
 0 unchecked.system.fs_open_ro 8
 8 yes.legacy.err!=2 9
