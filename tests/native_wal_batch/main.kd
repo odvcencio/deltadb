@@ -4,12 +4,38 @@ import deltadb.storage
 import deltadb.wire
 
 var batch: [1024]u8
-var copied: [262153]u8
+var copied: [4194313]u8
+var wide: [4194313]u8
+var large: [65456]u8
 
 func record(at: usize, seq: u64, term: u64) -> usize {
     let n = wire.WireEncodeWal(batch[at..],5,seq,term,0,0,0,0,b"\x01kv")
     assert(n == 83)
     return at+n
+}
+
+// Round-trip the full transport bound, including the final byte of
+// the last payload. A single group must require one durability sync.
+func fullGroup() -> void ! (storage.WalErr | Errno) uses /fs:rw {
+    wide[0] = 64
+    wire.WirePutU64LE(wide,1,4)
+    var pos: usize = 9
+    for i in 0..64 {
+        large[65455] = i as u8
+        let size = wire.WireEncodeWal(wide[pos..],8,6+(i as u64),4,0,0,0,0,large)
+        assert(size == 65536)
+        pos += size
+    }
+    assert(pos == wide.len)
+    let before = storage.WalFsyncCount()
+    wide[0] = 65
+    assert(!storage.WalAcceptBatch(5,3,4,5,wide)?)
+    assert(storage.WalFsyncCount() == before)
+    wide[0] = 64
+    assert(storage.WalAcceptBatch(5,3,4,5,wide)?)
+    assert(storage.WalDurableLSN() == 69 && storage.WalFsyncCount() == before+1)
+    assert(storage.WalCopyBatch(5,69,copied)? == pos)
+    for i in 0..pos { assert(copied[i] == wide[i]) }
 }
 
 func main() -> void ! (storage.WalErr | Errno) uses /env:ro, /fs:rw, /io/stdout:wo {
@@ -62,5 +88,9 @@ func main() -> void ! (storage.WalErr | Errno) uses /env:ro, /fs:rw, /io/stdout:
     let reopened = storage.WalOpenMode(path,true)?
     assert(storage.WalDurableLSN() == 5 && storage.WalCorruptSkipped() == 0)
     assert(storage.WalTermAt(5)? == 3)
+    fullGroup()?
+    let after = storage.WalOpenMode(path,true)?
+    assert(storage.WalDurableLSN() == 69 && storage.WalCorruptSkipped() == 0)
+    assert(storage.WalTermAt(69)? == 4)
     println("WAL batch recovery passed, {} truncated inputs refused",end)
 }
