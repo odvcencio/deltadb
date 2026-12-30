@@ -1,4 +1,4 @@
-// Reclaimable 64 MiB size-classed blob slab for values > TBL_INLINE_CAP (96 B).
+// Reclaimable 32 MiB size-classed blob slab for values > TBL_INLINE_CAP (96 B).
 // Uses deferred frees while a savepoint is active so rollback never reads
 // overwritten bytes, and returns newly allocated blobs immediately on undo.
 pkg storage
