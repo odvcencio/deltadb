@@ -1,6 +1,6 @@
-# Deploy DeltaDB 0.3.0
+# Deploy DeltaDB 0.8.0
 
-Build from the repository root with the standalone Linux/amd64 Kuda preview.
+Build from the repository root with the Linux/amd64 Kuda 0.21.0 compiler.
 See the [build instructions](../README.md#build--run) and verify your release
 before deployment. Set
 `DELTADB_PASSWORD` through your secret manager before starting it.
@@ -103,7 +103,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: deltadb
-          image: ghcr.io/odvcencio/deltadb:v0.3.0
+          image: ghcr.io/odvcencio/deltadb:v0.8.0
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

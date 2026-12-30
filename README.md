@@ -8,7 +8,7 @@ The native Linux server uses five OS threads for its connection handlers and bac
 
 ## Highlights
 
-- **Concurrency & Protocol Surface**: `36` simultaneous client workers (`16` RESP3 + `20` PGWire v3) backed by `40` SSI transaction slots; SQL `UPDATE`/`DELETE` with targeted undo and primary-key rekeying (`23505`), `LEFT JOIN` with SQL `NULL`, numeric/text `ORDER BY [ASC|DESC]`, and `LIMIT`; PGWire v3 extended-query prepared statements (`Parse`, `Bind`, `Describe`, `Execute` with `PortalSuspended`, `Close`, `Sync`) with `$1`..`$16` parameter substitution and bounded per-connection slots; persistent Redis key expiry (`SET ... EX|PX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`) and `MGET` (up to `16` keys).
+- **Concurrency & Protocol Surface**: `116` simultaneous client workers (`16` RESP3 + `100` PGWire v3) backed by `160` SSI transaction slots; SQL `UPDATE`/`DELETE` with targeted undo and primary-key rekeying (`23505`), `LEFT JOIN` with SQL `NULL`, numeric/text `ORDER BY [ASC|DESC]`, and `LIMIT`; PGWire v3 extended-query prepared statements (`Parse`, `Bind`, `Describe`, `Execute` with `PortalSuspended`, `Close`, `Sync`) with `$1`..`$16` parameter substitution and bounded per-connection slots; persistent Redis key expiry (`SET ... EX|PX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`) and `MGET` (up to `16` keys).
 
 - **Consensus & Durability**: majority-quorum write confirmation (`>= N/2 + 1`), strict `(index, term)` conflict matching and uncommitted suffix truncation, atomic CRC-32C `raft_meta.dat` (`currentTerm`, `votedFor`), mid-log WAL corruption resync (`wal_corrupt_skipped` in standalone; fail-closed refusal in cluster mode), and fail-closed rejection of incompatible `v0.1.0` `checkpoint.snap` data directories.
 - **Capacity and durability**. DeltaDB holds up to 1,048,576 SQL rows across all tables, subject to the [page and text limits](#table-storage-limits), and 8,192 separate key-value entries. Concurrent writers can share one durable log entry.
@@ -21,12 +21,12 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `wire/` | `wire.kd`, `pgwire.kd`, `resp3.kd` | `@wire` framing (`PageHeader`, `WalHeader`, `RpcFrame`, `ManifestMeta`), CRC-32C Castagnoli via `std.crypto`, PGWire v3 `@fsm` framing & virtual `pg_catalog`, RESP3/RESP2 parser & encoder |
 | `storage/` | `cache.kd`, `mvcc.kd`, `tables.kd`, `pages.kd`, `wide_index.kd`, `tx.kd`, `diskwal.kd`, `checkpoint_pages.kd` | 4-shard CLOCK/S3-FIFO cache, MVCC + Cahill SSI (`40001`), 8 KiB row pages (adaptive hash indexes, inner/left joins, `EXPLAIN`, CRC-32C `TBS1` snapshots), and durable native `fs.*` WAL with mid-log resync, truncation, atomic checkpoint compaction, and snapshot installation |
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
-| `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
+| `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.sci as turboquant`, up to `131,072` vectors) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd`, `group.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
-| `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
-| `search/` | `deltadb.search` | Standalone scalable search engine (Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, hybrid RRF) |
-| `embed/` | `deltadb.embed` | Local embedded DeltaDB API with SQL, KV, vector, and search predicates |
+| `cmd/deltadbd/` | `main.kd`, `group.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`116` client workers: `16` RESP3 + `100` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--page-budget-mb`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
+| `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes; note `deltadb-k8s.yaml` still pins `v0.3.0`) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
+| `search/` | `index.kd`, `regex.kd`, `segment.kd`, `trigram.kd`, `unicode.kd` | Standalone scalable search engine (`deltadb.search`: Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, hybrid RRF) |
+| `embed/` | `embed.kd` | Local embedded DeltaDB API (`deltadb.embed`) with SQL, KV, vector, and search predicates |
 | `tests/` | `native_search`, `native_embed`, `native_wave2`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Pure-Kuda live TCP/search/embed/wave2 suites, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
 ### Errors
@@ -151,8 +151,8 @@ call sends data over the network or installs a snapshot. Run
 `kuda test ./raft` for damaged frames and `kuda run tests/native_replica`
 for deterministic checks against a five-node quorum model.
 
-Use a standalone Kuda build with symbolic byte verification for
-`kuda verify --json tests/deltadb_verify.kd`. Expect seven entries
+Use a Kuda build with symbolic byte verification for
+`kuda verify --json tests/deltadb_verify.kd`. Expect eight entries
 in `verify_blocks`. The batch model checks that a cursor no greater
 than the durable position advances by at most the remaining log and the
 budget. Both positions span the full unsigned 64-bit range. The budget
@@ -259,7 +259,7 @@ kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 67 functions against
+The [protocol file](tests/server.protocol) checks 70 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -442,15 +442,13 @@ In standalone mode, the server scans past damaged records in overlapping 4 KiB b
 
 ## Build & Run
 
-Use the [standalone Linux/amd64 Kuda compiler](https://github.com/odvcencio/kuda/tree/main/kudac/standalone)
-with native sockets, fibers, durable files, optional numeric parse results
-and typed error results.
-Put its `bin` directory first on your path. The compiler embeds its library
-and creates a new executable at the requested path. Choose a new output
-name for each build. The standalone compiler is a preview. Keep the full
-compiler's separate language and verification checks in your release process.
-The Python client is optional and runs the live tests. Set
-`DELTADB_PASSWORD` in the environment to require authentication.
+Use the native Linux/amd64 Kuda `0.21.0` compiler with native sockets,
+fibers, durable files, optional numeric parse results and typed error
+results. Put its `bin` directory first on your path. The compiler
+embeds its library and creates a new executable at the requested path.
+Choose a new output name for each build. The Python client is optional
+and runs the live tests. Set `DELTADB_PASSWORD` in the environment to
+require authentication.
 
 ```sh
 kuda build -o deltadbd ./cmd/deltadbd
@@ -630,7 +628,7 @@ means null. A length of zero means a present empty value.
 Simple PostgreSQL INSERT, UPDATE, DELETE and SET commands in autocommit
 mode, pending COMMITs and RESP SET, DEL, INCR, EXPIRE and PEXPIRE can
 share a sync. The first worker holding the writer and database permits
-takes a bounded pass over the 36 worker slots. It never sleeps to fill
+takes a bounded pass over the 116 worker slots. It never sleeps to fill
 a group. A single request keeps its original log encoding. Extended
 queries and schema changes keep their existing commit path.
 
@@ -656,13 +654,14 @@ INSERT INTO readings VALUES (1,10),(2,20),(3,30);
 
 The process holds up to 1,048,576 live row IDs, 16 tables and 16 secondary
 indexes. Each row uses a slot of 8 to 2,048 bytes in an 8 KiB page.
-The total live slot budget is 64 MiB. Rows with no stored bytes can omit
-the slot. Deleting a row can move one slot and recycle an empty page.
-The engine keeps the active tables in memory and restores them from a
-checkpoint and the WAL. There is no eviction of cold rows to disk.
-The 64 MiB limit excludes the row directory, indexes, undo records,
-long text, query buffers and snapshot buffers. Each of the three
-snapshot and replication buffers reserves 224 MiB of virtual memory.
+The total live slot budget defaults to 192 MiB (configurable with
+`--page-budget-mb`). Rows with no stored bytes can omit the slot.
+Deleting a row can move one slot and recycle an empty page. The engine
+keeps the active tables in memory and restores them from a checkpoint
+and the WAL. There is no eviction of cold rows to disk. The page budget
+excludes the row directory, indexes, undo records, long text, query
+buffers and snapshot buffers. Each of the three snapshot and replication
+buffers reserves 160 MiB of virtual memory.
 
 When the row ID range exceeds 8,192, secondary indexes switch to linked
 hash buckets. TBS1 version 4 stores a 32-bit count and two 16-bit words
@@ -674,16 +673,16 @@ checksums and the full image. They still read SNP1 and SNP2. Upgrade
 all replicas together before using the new formats. Keep a backup of
 the earlier data directory for rollback.
 
-The table API stores up to 32,768 bytes per cell. Values up to 32 bytes
-fit inline. Longer values append to a shared 8 MiB pool. Overwriting or
-deleting a cell does not reclaim its previous allocation. Restoring a
-snapshot rebuilds the pool from the live values.
+The table API stores up to 32,768 bytes per cell. Values up to 96 bytes
+fit inline. Longer values use a reclaimable 32 MiB size-classed blob
+slab (`storage/blob.kd`). Restoring a snapshot rebuilds the slab from
+the live values.
 
 `TblUpdateWhere` returns `-53100` if an update cannot fit. It rolls back
 its own changes. If the caller owns a savepoint, the caller must undo it. `TblSnapshotDecode` rejects oversized snapshots
 with `-58030` and keeps the current tables and indexes. These limits
-apply to the storage API. The transaction staging buffer still accepts
-at most 64 bytes per value.
+apply to the storage API. Each transaction staging buffer reserves
+16 KiB for staged values.
 
 ## Try the engine in pure Kuda
 
