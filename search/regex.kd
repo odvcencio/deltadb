@@ -1,0 +1,589 @@
+// Pure-Kuda zero-allocation Thompson NFA regex engine + Zoekt/Cox literal trigram planner.
+pkg search
+
+const (
+    RX_MAX_STATES: usize = 256
+    RX_MAX_CLASSES: usize = 32
+    RX_MAX_BRANCHES: usize = 8
+    RX_MAX_LIT_LEN: usize = 32
+
+    RX_OP_LIT: u8 = 1
+    RX_OP_ANY: u8 = 2
+    RX_OP_CLASS: u8 = 3
+    RX_OP_SPLIT: u8 = 4
+    RX_OP_BOL: u8 = 5
+    RX_OP_EOL: u8 = 6
+    RX_OP_MATCH: u8 = 7
+)
+
+struct RegexState {
+    op: u8,
+    ch: u8,
+    cls: u8,
+    out1: i16,
+    out2: i16,
+}
+
+struct RegexProg {
+    states: [256]RegexState,
+    stateCount: usize,
+    classes: [1024]u8, // 32 classes x 32 bytes (256-bit byte bitmap)
+    classCount: usize,
+    start: i16,
+    valid: bool,
+    caseInsensitive: bool,
+    anchoredStart: bool,
+}
+
+struct RegexMatch {
+    found: bool,
+    start: usize,
+    end: usize,
+}
+
+struct RegexLitPlan {
+    nBranches: usize,
+    litLen: [8]usize,
+    lits: [256]u8, // 8 x 32 bytes
+    canPrune: bool,
+}
+
+struct RxFrag {
+    ok: bool,
+    start: i16,
+    end: i16, // tail state whose out1 is patched to next fragment
+    end2: i16, // optional second tail (unused -> -1)
+    isSplit2: bool, // patch out2 of end instead of out1
+}
+
+struct RxParser {
+    pat: [256]u8,
+    len: usize,
+    pos: usize,
+    ci: bool,
+    depth: usize,
+}
+
+func rxNewState(prog: &mut RegexProg, op: u8, ch: u8, cls: u8, out1: i16, out2: i16) -> i16 {
+    if prog.stateCount >= RX_MAX_STATES { return -1 }
+    let id = prog.stateCount
+    prog.stateCount += 1
+    prog.states[id] = RegexState.{ op: op, ch: ch, cls: cls, out1: out1, out2: out2 }
+    return id as i16
+}
+
+func rxNewClass(prog: &mut RegexProg) -> i32 {
+    if prog.classCount >= RX_MAX_CLASSES { return -1 }
+    let id = prog.classCount
+    prog.classCount += 1
+    let base = id * 32
+    for i in 0..32 { prog.classes[base + i] = 0 }
+    return id as i32
+}
+
+func rxClassSet(prog: &mut RegexProg, cls: usize, b: u8) {
+    let base = cls * 32
+    prog.classes[base + ((b >> 3) as usize)] |= (1u8 << ((b & 7) as u32))
+}
+
+func rxClassHas(prog: &RegexProg, cls: usize, b: u8) -> bool {
+    let base = cls * 32
+    return (prog.classes[base + ((b >> 3) as usize)] & (1u8 << ((b & 7) as u32))) != 0
+}
+
+func rxClassInvert(prog: &mut RegexProg, cls: usize) {
+    let base = cls * 32
+    for i in 0..32 { prog.classes[base + i] = prog.classes[base + i] ^ 0xffu8 }
+}
+
+func rxAddPreset(prog: &mut RegexProg, cls: usize, kind: u8) {
+    if kind == 100 || kind == 68 { // \d \D
+        for b in 48..58 { rxClassSet(prog, cls, b as u8) }
+        if kind == 68 { rxClassInvert(prog, cls) }
+    } else if kind == 119 || kind == 87 { // \w \W
+        for b in 48..58 { rxClassSet(prog, cls, b as u8) }
+        for b in 65..91 { rxClassSet(prog, cls, b as u8) }
+        for b in 97..123 { rxClassSet(prog, cls, b as u8) }
+        rxClassSet(prog, cls, 95)
+        if kind == 87 { rxClassInvert(prog, cls) }
+    } else if kind == 115 || kind == 83 { // \s \S
+        rxClassSet(prog, cls, 32)
+        rxClassSet(prog, cls, 9)
+        rxClassSet(prog, cls, 10)
+        rxClassSet(prog, cls, 13)
+        rxClassSet(prog, cls, 11)
+        rxClassSet(prog, cls, 12)
+        if kind == 83 { rxClassInvert(prog, cls) }
+    }
+}
+
+func rxClassSetCI(prog: &mut RegexProg, cls: usize, b: u8) {
+    rxClassSet(prog, cls, b)
+    if prog.caseInsensitive {
+        if b >= 65 && b <= 90 { rxClassSet(prog, cls, b + 32) }
+        else if b >= 97 && b <= 122 { rxClassSet(prog, cls, b - 32) }
+    }
+}
+
+func rxPatch(prog: &mut RegexProg, s: i16, target: i16, patchOut2: bool) {
+    if s < 0 || (s as usize) >= prog.stateCount { return }
+    let idx = s as usize
+    if patchOut2 { prog.states[idx].out2 = target }
+    else { prog.states[idx].out1 = target }
+}
+
+func rxParseClass(p: &mut RxParser, prog: &mut RegexProg) -> i16 {
+    let cid = rxNewClass(prog)
+    if cid < 0 { return -1 }
+    let cls = cid as usize
+    var neg = false
+    if p.pos < p.len && p.pat[p.pos] == 94 {
+        neg = true
+        p.pos += 1
+    }
+    var first = true
+    while p.pos < p.len && (first || p.pat[p.pos] != 93) {
+        first = false
+        var ch = p.pat[p.pos]
+        p.pos += 1
+        if ch == 92 && p.pos < p.len {
+            let esc = p.pat[p.pos]
+            p.pos += 1
+            if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+                rxAddPreset(prog, cls, esc)
+                continue
+            }
+            if esc == 110 { ch = 10 }
+            else if esc == 116 { ch = 9 }
+            else if esc == 114 { ch = 13 }
+            else { ch = esc }
+        }
+        if p.pos + 1 < p.len && p.pat[p.pos] == 45 && p.pat[p.pos + 1] != 93 {
+            p.pos += 1
+            var endCh = p.pat[p.pos]
+            p.pos += 1
+            if endCh == 92 && p.pos < p.len { endCh = p.pat[p.pos]; p.pos += 1 }
+            if endCh < ch { return -1 }
+            var b: u32 = ch as u32
+            while b <= (endCh as u32) {
+                rxClassSetCI(prog, cls, b as u8)
+                b += 1
+            }
+        } else {
+            rxClassSetCI(prog, cls, ch)
+        }
+    }
+    if p.pos >= p.len || p.pat[p.pos] != 93 { return -1 }
+    p.pos += 1
+    if neg { rxClassInvert(prog, cls) }
+    return rxNewState(prog, RX_OP_CLASS, 0, cls as u8, -1, -1)
+}
+
+func rxJoinEnd(prog: &mut RegexProg, a: RxFrag, next: i16) {
+    rxPatch(prog, a.end, next, a.isSplit2)
+    if a.end2 >= 0 { rxPatch(prog, a.end2, next, true) }
+}
+
+func rxParseAtom(p: &mut RxParser, prog: &mut RegexProg) -> RxFrag {
+    var bad: RxFrag
+    bad.end = -1
+    bad.end2 = -1
+    if p.pos >= p.len || p.depth > 16 { return bad }
+    let c = p.pat[p.pos]
+    if c == 40 { // '('
+        p.pos += 1
+        p.depth += 1
+        let inner = rxParseAlt(p, prog)
+        p.depth -= 1
+        if !inner.ok || p.pos >= p.len || p.pat[p.pos] != 41 { return bad }
+        p.pos += 1
+        return inner
+    }
+    if c == 91 { // '['
+        p.pos += 1
+        let st = rxParseClass(p, prog)
+        if st < 0 { return bad }
+        return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+    }
+    if c == 46 { // '.'
+        p.pos += 1
+        let st = rxNewState(prog, RX_OP_ANY, 0, 0, -1, -1)
+        if st < 0 { return bad }
+        return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+    }
+    if c == 94 { // '^'
+        p.pos += 1
+        let st = rxNewState(prog, RX_OP_BOL, 0, 0, -1, -1)
+        if st < 0 { return bad }
+        return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+    }
+    if c == 36 { // '$'
+        p.pos += 1
+        let st = rxNewState(prog, RX_OP_EOL, 0, 0, -1, -1)
+        if st < 0 { return bad }
+        return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+    }
+    if c == 92 && p.pos + 1 < p.len { // '\'
+        p.pos += 1
+        let esc = p.pat[p.pos]
+        p.pos += 1
+        if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+            let cid = rxNewClass(prog)
+            if cid < 0 { return bad }
+            rxAddPreset(prog, cid as usize, esc)
+            let st = rxNewState(prog, RX_OP_CLASS, 0, cid as u8, -1, -1)
+            if st < 0 { return bad }
+            return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+        }
+        var lit = esc
+        if esc == 110 { lit = 10 }
+        else if esc == 116 { lit = 9 }
+        else if esc == 114 { lit = 13 }
+        if p.ci { lit = lowerAsciiByte(lit) }
+        let st = rxNewState(prog, RX_OP_LIT, lit, 0, -1, -1)
+        if st < 0 { return bad }
+        return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+    }
+    if c == 41 || c == 124 || c == 42 || c == 43 || c == 63 { return bad }
+    p.pos += 1
+    var lit = c
+    if p.ci { lit = lowerAsciiByte(lit) }
+    let st = rxNewState(prog, RX_OP_LIT, lit, 0, -1, -1)
+    if st < 0 { return bad }
+    return RxFrag.{ ok: true, start: st, end: st, end2: -1, isSplit2: false }
+}
+
+func rxParseQuant(p: &mut RxParser, prog: &mut RegexProg) -> RxFrag {
+    let atom = rxParseAtom(p, prog)
+    if !atom.ok || p.pos >= p.len { return atom }
+    let q = p.pat[p.pos]
+    var bad: RxFrag
+    bad.end = -1
+    bad.end2 = -1
+    if q == 42 { // '*'
+        p.pos += 1
+        let sp = rxNewState(prog, RX_OP_SPLIT, 0, 0, atom.start, -1)
+        if sp < 0 { return bad }
+        rxJoinEnd(prog, atom, sp)
+        return RxFrag.{ ok: true, start: sp, end: sp, end2: -1, isSplit2: true }
+    }
+    if q == 43 { // '+'
+        p.pos += 1
+        let sp = rxNewState(prog, RX_OP_SPLIT, 0, 0, atom.start, -1)
+        if sp < 0 { return bad }
+        rxJoinEnd(prog, atom, sp)
+        return RxFrag.{ ok: true, start: atom.start, end: sp, end2: -1, isSplit2: true }
+    }
+    if q == 63 { // '?'
+        p.pos += 1
+        let sp = rxNewState(prog, RX_OP_SPLIT, 0, 0, atom.start, -1)
+        if sp < 0 { return bad }
+        if atom.end2 >= 0 {
+            let join = rxNewState(prog, RX_OP_SPLIT, 0, 0, -1, -1)
+            if join < 0 { return bad }
+            rxJoinEnd(prog, atom, join)
+            rxPatch(prog, sp, join, true)
+            return RxFrag.{ ok: true, start: sp, end: join, end2: -1, isSplit2: false }
+        }
+        return RxFrag.{ ok: true, start: sp, end: atom.end, end2: sp, isSplit2: atom.isSplit2 }
+    }
+    return atom
+}
+
+func rxJoinInto(prog: &mut RegexProg, a: RxFrag) -> i16 {
+    if a.end2 < 0 && !a.isSplit2 { return a.end }
+    let n = rxNewState(prog, RX_OP_SPLIT, 0, 0, -1, -1)
+    if n < 0 { return -1 }
+    rxPatch(prog, a.end, n, a.isSplit2)
+    if a.end2 >= 0 { rxPatch(prog, a.end2, n, true) }
+    return n
+}
+
+func rxParseConcat(p: &mut RxParser, prog: &mut RegexProg) -> RxFrag {
+    var has = false
+    var acc: RxFrag
+    acc.end = -1
+    acc.end2 = -1
+    while p.pos < p.len && p.pat[p.pos] != 124 && p.pat[p.pos] != 41 {
+        let f = rxParseQuant(p, prog)
+        if !f.ok {
+            var bad: RxFrag
+            bad.end = -1
+            bad.end2 = -1
+            return bad
+        }
+        if !has {
+            acc = f
+            has = true
+        } else {
+            let tail = rxJoinInto(prog, acc)
+            if tail < 0 {
+                var bad: RxFrag
+                bad.end = -1
+                bad.end2 = -1
+                return bad
+            }
+            rxPatch(prog, tail, f.start, false)
+            acc = RxFrag.{ ok: true, start: acc.start, end: f.end, end2: f.end2, isSplit2: f.isSplit2 }
+        }
+    }
+    if !has {
+        let eps = rxNewState(prog, RX_OP_SPLIT, 0, 0, -1, -1)
+        return RxFrag.{ ok: eps >= 0, start: eps, end: eps, end2: -1, isSplit2: false }
+    }
+    return acc
+}
+
+func rxParseAlt(p: &mut RxParser, prog: &mut RegexProg) -> RxFrag {
+    var acc = rxParseConcat(p, prog)
+    if !acc.ok { return acc }
+    while p.pos < p.len && p.pat[p.pos] == 124 {
+        p.pos += 1
+        let rhs = rxParseConcat(p, prog)
+        if !rhs.ok {
+            var bad: RxFrag
+            bad.end = -1
+            bad.end2 = -1
+            return bad
+        }
+        let sp = rxNewState(prog, RX_OP_SPLIT, 0, 0, acc.start, rhs.start)
+        let join = rxNewState(prog, RX_OP_SPLIT, 0, 0, -1, -1)
+        if sp < 0 || join < 0 {
+            var bad: RxFrag
+            bad.end = -1
+            bad.end2 = -1
+            return bad
+        }
+        rxPatch(prog, acc.end, join, acc.isSplit2)
+        if acc.end2 >= 0 { rxPatch(prog, acc.end2, join, true) }
+        rxPatch(prog, rhs.end, join, rhs.isSplit2)
+        if rhs.end2 >= 0 { rxPatch(prog, rhs.end2, join, true) }
+        acc = RxFrag.{ ok: true, start: sp, end: join, end2: -1, isSplit2: false }
+    }
+    return acc
+}
+
+func RegexCompile(pattern: []u8, caseInsensitive: bool, mut prog: &mut RegexProg) -> bool {
+    prog.stateCount = 0
+    prog.classCount = 0
+    prog.start = -1
+    prog.valid = false
+    prog.caseInsensitive = caseInsensitive
+    prog.anchoredStart = pattern.len > 0 && pattern[0] == 94
+    if pattern.len == 0 || pattern.len > 256 { return false }
+    var parser: RxParser
+    parser.len = srchCopy(parser.pat[..], 0, pattern)
+    parser.ci = caseInsensitive
+    let body = rxParseAlt(&mut parser, prog)
+    if !body.ok || parser.pos != parser.len { return false }
+    let done = rxNewState(prog, RX_OP_MATCH, 0, 0, -1, -1)
+    if done < 0 { return false }
+    rxPatch(prog, body.end, done, body.isSplit2)
+    if body.end2 >= 0 { rxPatch(prog, body.end2, done, true) }
+    prog.start = body.start
+    prog.valid = true
+    return true
+}
+
+func rxAddState(prog: &RegexProg, s: i16, txt: []u8, pos: usize, mut list: []mut i16, mut count: &mut usize, mut seen: []mut u32, gen: u32) {
+    if s < 0 || (s as usize) >= prog.stateCount { return }
+    let idx = s as usize
+    if seen[idx] == gen { return }
+    seen[idx] = gen
+    let st = prog.states[idx]
+    if st.op == RX_OP_SPLIT {
+        rxAddState(prog, st.out1, txt, pos, list, count, seen, gen)
+        if st.out2 >= 0 { rxAddState(prog, st.out2, txt, pos, list, count, seen, gen) }
+        return
+    }
+    if st.op == RX_OP_BOL {
+        if pos == 0 || txt[pos - 1] == 10 {
+            rxAddState(prog, st.out1, txt, pos, list, count, seen, gen)
+        }
+        return
+    }
+    if st.op == RX_OP_EOL {
+        if pos == txt.len || txt[pos] == 10 {
+            rxAddState(prog, st.out1, txt, pos, list, count, seen, gen)
+        }
+        return
+    }
+    if count[0] < list.len {
+        list[count[0]] = s
+        count[0] += 1
+    }
+}
+
+func rxMatchFrom(prog: &RegexProg, txt: []u8, start: usize, mut seen: []mut u32, genBase: &mut u32) -> i64 {
+    var cur: [256]i16
+    var nxt: [256]i16
+    var curN: usize = 0
+    var nxtN: usize = 0
+    genBase[0] += 1
+    rxAddState(prog, prog.start, txt, start, cur[..], &mut curN, seen, genBase[0])
+    var best: i64 = -1
+    for i in 0..curN {
+        if prog.states[cur[i] as usize].op == RX_OP_MATCH { best = start as i64; break }
+    }
+    var p = start
+    while p < txt.len && curN > 0 {
+        let raw = txt[p]
+        var b = raw
+        if prog.caseInsensitive { b = lowerAsciiByte(raw) }
+        p += 1
+        nxtN = 0
+        genBase[0] += 1
+        let gen = genBase[0]
+        for i in 0..curN {
+            let st = prog.states[cur[i] as usize]
+            var hit = false
+            if st.op == RX_OP_LIT { hit = b == st.ch }
+            else if st.op == RX_OP_ANY { hit = raw != 10 }
+            else if st.op == RX_OP_CLASS { hit = rxClassHas(prog, st.cls as usize, raw) }
+            if hit {
+                rxAddState(prog, st.out1, txt, p, nxt[..], &mut nxtN, seen, gen)
+            }
+        }
+        curN = nxtN
+        for i in 0..curN {
+            cur[i] = nxt[i]
+            if prog.states[cur[i] as usize].op == RX_OP_MATCH { best = p as i64 }
+        }
+    }
+    return best
+}
+
+func RegexFindSpan(prog: &RegexProg, txt: []u8, from: usize) -> RegexMatch {
+    var res: RegexMatch
+    if !prog.valid || from > txt.len { return res }
+    var seen: [256]u32
+    var gen: u32 = 0
+    var start = from
+    while start <= txt.len {
+        if !prog.anchoredStart || start == 0 || (start > 0 && txt[start - 1] == 10) {
+            let end = rxMatchFrom(prog, txt, start, seen[..], &mut gen)
+            if end >= 0 {
+                res.found = true
+                res.start = start
+                res.end = end as usize
+                return res
+            }
+        }
+        if start == txt.len { break }
+        start += 1
+    }
+    return res
+}
+
+func rxExtractBranchLit(branch: []u8, caseInsensitive: bool, mut out: []mut u8) -> usize {
+    var best: [32]u8
+    var bestLen: usize = 0
+    var cur: [32]u8
+    var curLen: usize = 0
+    var i: usize = 0
+    while i < branch.len {
+        let c = branch[i]
+        if c == 40 { // skip (...) group conservatively
+            if curLen > bestLen { bestLen = srchCopy(best[..], 0, cur[0..curLen]) }
+            curLen = 0
+            var depth: usize = 1
+            i += 1
+            while i < branch.len && depth > 0 {
+                if branch[i] == 92 && i + 1 < branch.len { i += 2; continue }
+                if branch[i] == 40 { depth += 1 }
+                else if branch[i] == 41 { depth -= 1 }
+                i += 1
+            }
+            continue
+        }
+        if c == 91 { // skip [...] class
+            if curLen > bestLen { bestLen = srchCopy(best[..], 0, cur[0..curLen]) }
+            curLen = 0
+            i += 1
+            while i < branch.len && branch[i] != 93 {
+                if branch[i] == 92 && i + 1 < branch.len { i += 2; continue }
+                i += 1
+            }
+            if i < branch.len { i += 1 }
+            continue
+        }
+        if c == 46 || c == 94 || c == 36 || c == 42 || c == 43 || c == 63 {
+            if curLen > bestLen { bestLen = srchCopy(best[..], 0, cur[0..curLen]) }
+            curLen = 0
+            i += 1
+            continue
+        }
+        var ch = c
+        var step: usize = 1
+        if c == 92 && i + 1 < branch.len {
+            let esc = branch[i + 1]
+            if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+                if curLen > bestLen { bestLen = srchCopy(best[..], 0, cur[0..curLen]) }
+                curLen = 0
+                i += 2
+                continue
+            }
+            ch = esc
+            step = 2
+        }
+        // Check if followed by optional quantifier (* or ?)
+        let nextPos = i + step
+        if nextPos < branch.len && (branch[nextPos] == 42 || branch[nextPos] == 63) {
+            if curLen > bestLen { bestLen = srchCopy(best[..], 0, cur[0..curLen]) }
+            curLen = 0
+            i = nextPos + 1
+            continue
+        }
+        if curLen < RX_MAX_LIT_LEN {
+            cur[curLen] = lowerAsciiByte(ch)
+            curLen += 1
+        }
+        i = nextPos
+    }
+    if curLen > bestLen { bestLen = srchCopy(best[..], 0, cur[0..curLen]) }
+    if bestLen < 3 { return 0 }
+    return srchCopy(out, 0, best[0..bestLen])
+}
+
+// Extracts longest required literal (>=3 bytes) from each top-level alternation branch.
+// canPrune is true iff every branch has at least one required trigram.
+func RegexPlanTrigrams(pattern: []u8, caseInsensitive: bool, mut plan: &mut RegexLitPlan) {
+    plan.nBranches = 0
+    plan.canPrune = false
+    var bStart: usize = 0
+    var depth: usize = 0
+    var inClass = false
+    var i: usize = 0
+    var allGood = true
+    while i <= pattern.len {
+        var atSplit = i == pattern.len
+        if i < pattern.len {
+            let c = pattern[i]
+            if c == 92 && i + 1 < pattern.len { i += 2; continue }
+            if inClass {
+                if c == 93 { inClass = false }
+                i += 1
+                continue
+            }
+            if c == 91 { inClass = true; i += 1; continue }
+            if c == 40 { depth += 1; i += 1; continue }
+            if c == 41 {
+                if depth > 0 { depth -= 1 }
+                i += 1
+                continue
+            }
+            if c == 124 && depth == 0 { atSplit = true }
+        }
+        if atSplit {
+            if plan.nBranches >= RX_MAX_BRANCHES { allGood = false; break }
+            let idx = plan.nBranches
+            let llen = rxExtractBranchLit(pattern[bStart..i], caseInsensitive, plan.lits[idx * RX_MAX_LIT_LEN..(idx + 1) * RX_MAX_LIT_LEN])
+            plan.litLen[idx] = llen
+            if llen < 3 { allGood = false }
+            plan.nBranches += 1
+            bStart = i + 1
+        }
+        i += 1
+    }
+    plan.canPrune = allGood && plan.nBranches > 0
+}

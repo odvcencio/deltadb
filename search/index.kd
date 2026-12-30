@@ -1,0 +1,1006 @@
+// Independently importable pure-Kuda search engine (deltadb.search):
+// Unicode tokenization, positional phrase matching, trigram substring/regex,
+// exact BM25 (k1=1.2, b=0.75), snippet highlighting, LSM mmap_ro disk segments,
+// and hybrid BM25 + deltadb.vector Reciprocal Rank Fusion.
+pkg search
+
+import (
+    deltadb.wire
+    deltadb.vector
+    std.text
+)
+
+const (
+    SRC_MAX_DOCS: usize = 131072
+    SRC_EXT_HASH: usize = 262144
+    SRC_ACTIVE_DOCS: usize = 65536
+    SRC_ACTIVE_TEXT_CAP: usize = 4194304 // 4 MiB staging doc text
+    SRC_MAX_TERMS: usize = 65536
+    SRC_TERM_HASH: usize = 131072
+    SRC_TERM_POOL: usize = 2097152 // 2 MiB term strings
+    SRC_MAX_POSTS: usize = 524288
+    SRC_MAX_POS: usize = 1048576
+    SRC_MAX_TRIS: usize = 65536
+    SRC_TRI_HASH: usize = 131072
+    SRC_MAX_TRI_POSTS: usize = 1048576
+    SRC_MAX_SEGS: usize = 64
+)
+
+struct DiskSeg {
+    mapped: bool,
+    segId: u32,
+    docCount: u32,
+    termCount: u32,
+    triCount: u32,
+    postBase: u64,
+    termStrBase: u64,
+    textBase: u64,
+    docDirOff: u64,
+    termDirOff: u64,
+    triDirOff: u64,
+    data: []u8,
+}
+
+struct SearchStore {
+    // Global doc registry (active + disk segments)
+    doc_live: [131072]u8,
+    doc_len: [131072]u32,
+    doc_ext_id: [131072]u64,
+    ext_head: [262144]u32, // 1-based doc_id + 1
+    ext_next: [131072]u32, // 1-based doc_id + 1
+    doc_next_id: u32,
+    live_docs: u32,
+    total_tokens: u64,
+    code_mode: bool,
+
+    // Active mutable doc-text staging
+    act_doc_count: usize,
+    act_doc_id: [65536]u32,
+    act_text_off: [65536]u32,
+    act_text_len: [65536]u32,
+    act_text_pool: [4194304]u8,
+    act_text_used: usize,
+    doc_act_slot: [131072]u32, // 1-based slot in act_*, 0 if on disk only
+
+    // Active mutable term dictionary (1-based links)
+    term_head: [131072]u32,
+    term_next: [65536]u32,
+    term_off: [65536]u32,
+    term_len: [65536]u8,
+    term_df: [65536]u32,
+    term_post_head: [65536]u32,
+    term_post_tail: [65536]u32,
+    term_count: usize,
+    term_pool: [2097152]u8,
+    term_used: usize,
+
+    // Active positional postings (1-based indices)
+    post_doc: [524288]u32,
+    post_tf: [524288]u32,
+    post_next: [524288]u32,
+    post_pos_head: [524288]u32,
+    post_pos_tail: [524288]u32,
+    post_used: usize,
+
+    pos_val: [1048576]u32,
+    pos_next: [1048576]u32,
+    pos_used: usize,
+
+    // Active trigram inverted index (1-based indices)
+    tri_head: [131072]u32,
+    tri_next: [65536]u32,
+    tri_key: [65536]u32,
+    tri_df: [65536]u32,
+    tri_post_head: [65536]u32,
+    tri_post_tail: [65536]u32,
+    tri_count: usize,
+    tri_doc: [1048576]u32,
+    tri_post_next: [1048576]u32,
+    tri_post_used: usize,
+
+    // Per-doc trigram dedup set
+    tri_seen_mark: [65536]u32,
+    tri_seen_key: [65536]u32,
+    tri_seen_gen: u32,
+
+    // Disk segments
+    has_dir: bool,
+    dir_buf: [1024]u8,
+    dir_len: usize,
+    next_seg_id: u32,
+    seg_count: usize,
+    segs: [64]DiskSeg,
+    total_disk_terms: usize,
+
+    // Query & sort scratch
+    score_acc: [131072]f32,
+    score_mark: [131072]u32,
+    score_gen: u32,
+    cand_docs: [131072]u32,
+    cand_mark: [131072]u32,
+    cand_gen: u32,
+    excl_mark: [131072]u32,
+    excl_gen: u32,
+    sort_idx: [65536]u32,
+    branch_buf: [65536]u32,
+    flush_term_post: [65536]u32,
+    flush_term_str: [65536]u32,
+    flush_term_len: [65536]u16,
+    flush_term_df: [65536]u32,
+    flush_tri_post: [65536]u32,
+    flush_tri_key: [65536]u32,
+    flush_tri_df: [65536]u32,
+    last_candidates: usize,
+    norm_buf: [65536]u8,
+    doc_tmp: [65536]u8,
+}
+
+var g_srch: SearchStore
+
+func srchLn(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    var v = x
+    var exp: i64 = 0
+    while v > 1.5 { v = v * 0.5; exp += 1 }
+    while v < 0.75 { v = v * 2.0; exp -= 1 }
+    let t = (v - 1.0) / (v + 1.0)
+    let t2 = t * t
+    var term = t
+    var sum = t
+    var k: i64 = 3
+    while k <= 19 {
+        term = term * t2
+        sum = sum + term / (k as f64)
+        k += 2
+    }
+    return 2.0 * sum + (exp as f64) * 0.6931471805599453
+}
+
+func srchBm25(nDocs: f64, df: f64, tf: f64, dl: f64, avgdl: f64) -> f32 {
+    var inner = (nDocs - df + 0.5) / (df + 0.5)
+    if inner < 0.0 { inner = 0.0 }
+    let idf = srchLn(1.0 + inner)
+    let k1 = 1.2
+    let b = 0.75
+    var denom = tf + k1 * (1.0 - b + b * (dl / avgdl))
+    if denom < 0.0001 { denom = 0.0001 }
+    return (idf * ((tf * (k1 + 1.0)) / denom)) as f32
+}
+
+func srchHashBytes(b: []u8, mask: usize) -> usize {
+    var h: u64 = 14695981039346656037u64
+    for i in 0..b.len {
+        h = (h ^ (b[i] as u64)) * 1099511628211u64
+    }
+    return (h as usize) & mask
+}
+
+func srchHashU64(v: u64, mask: usize) -> usize {
+    let x = (v ^ (v >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let y = (x ^ (x >> 27u64)) * 0x94d049bb133111ebu64
+    return ((y ^ (y >> 31u64)) as usize) & mask
+}
+
+func srchResetActive() {
+    g_srch.act_doc_count = 0
+    g_srch.act_text_used = 0
+    g_srch.term_count = 0
+    g_srch.term_used = 0
+    g_srch.post_used = 0
+    g_srch.pos_used = 0
+    g_srch.tri_count = 0
+    g_srch.tri_post_used = 0
+    for i in 0..SRC_TERM_HASH { g_srch.term_head[i] = 0 }
+    for i in 0..SRC_TRI_HASH { g_srch.tri_head[i] = 0 }
+}
+
+func SearchReset() {
+    g_srch.doc_next_id = 0
+    g_srch.live_docs = 0
+    g_srch.total_tokens = 0
+    g_srch.has_dir = false
+    g_srch.dir_len = 0
+    g_srch.next_seg_id = 1
+    g_srch.seg_count = 0
+    g_srch.total_disk_terms = 0
+    g_srch.last_candidates = 0
+    g_srch.score_gen = 0
+    g_srch.cand_gen = 0
+    g_srch.excl_gen = 0
+    g_srch.tri_seen_gen = 0
+    for i in 0..SRC_MAX_DOCS {
+        g_srch.doc_live[i] = 0
+        g_srch.doc_len[i] = 0
+        g_srch.doc_act_slot[i] = 0
+        g_srch.ext_next[i] = 0
+    }
+    for i in 0..SRC_EXT_HASH { g_srch.ext_head[i] = 0 }
+    for i in 0..SRC_MAX_SEGS { g_srch.segs[i].mapped = false }
+    for i in 0..SRC_MAX_DOCS {
+        g_srch.score_mark[i] = 0
+        g_srch.cand_mark[i] = 0
+        g_srch.excl_mark[i] = 0
+    }
+    for i in 0..65536 { g_srch.tri_seen_mark[i] = 0 }
+    srchResetActive()
+}
+
+func SearchSetCodeMode(code: bool) {
+    g_srch.code_mode = code
+}
+
+func SearchLiveDocs() -> u32 { return g_srch.live_docs }
+func SearchActiveTerms() -> usize { return g_srch.term_count }
+func SearchSegmentCount() -> usize { return g_srch.seg_count }
+func SearchLastCandidates() -> usize { return g_srch.last_candidates }
+func SearchTotalTerms() -> usize { return g_srch.term_count + g_srch.total_disk_terms }
+
+func srchFindExtDoc(extId: u64) -> i32 {
+    let slot = srchHashU64(extId, SRC_EXT_HASH - 1)
+    var link = g_srch.ext_head[slot]
+    while link != 0 {
+        let d = (link - 1) as usize
+        if g_srch.doc_live[d] == 1 && g_srch.doc_ext_id[d] == extId {
+            return d as i32
+        }
+        link = g_srch.ext_next[d]
+    }
+    return -1
+}
+
+func srchRegisterDoc(extId: u64) -> i32 {
+    if (g_srch.doc_next_id as usize) >= SRC_MAX_DOCS { return -1 }
+    let id = g_srch.doc_next_id as usize
+    g_srch.doc_next_id += 1
+    g_srch.doc_live[id] = 1
+    g_srch.doc_len[id] = 0
+    g_srch.doc_ext_id[id] = extId
+    g_srch.doc_act_slot[id] = 0
+    let slot = srchHashU64(extId, SRC_EXT_HASH - 1)
+    g_srch.ext_next[id] = g_srch.ext_head[slot]
+    g_srch.ext_head[slot] = (id + 1) as u32
+    g_srch.live_docs += 1
+    return id as i32
+}
+
+func SearchDeleteDoc(extId: u64) -> bool {
+    let d = srchFindExtDoc(extId)
+    if d < 0 { return false }
+    let du = d as usize
+    g_srch.doc_live[du] = 2 // tombstone
+    if g_srch.live_docs > 0 { g_srch.live_docs -= 1 }
+    let dl = g_srch.doc_len[du] as u64
+    if g_srch.total_tokens >= dl { g_srch.total_tokens -= dl }
+    else { g_srch.total_tokens = 0 }
+    return true
+}
+
+func srchFindActiveTerm(tok: []u8, create: bool) -> i32 {
+    let slot = srchHashBytes(tok, SRC_TERM_HASH - 1)
+    var link = g_srch.term_head[slot]
+    while link != 0 {
+        let tidx = (link - 1) as usize
+        if (g_srch.term_len[tidx] as usize) == tok.len {
+            let off = g_srch.term_off[tidx] as usize
+            if srchBytesEq(g_srch.term_pool[off..off + tok.len], tok) {
+                return tidx as i32
+            }
+        }
+        link = g_srch.term_next[tidx]
+    }
+    if !create || g_srch.term_count >= SRC_MAX_TERMS || g_srch.term_used + tok.len > SRC_TERM_POOL || tok.len > 255 {
+        return -1
+    }
+    let id = g_srch.term_count
+    g_srch.term_count += 1
+    let off = g_srch.term_used
+    g_srch.term_used += srchCopy(g_srch.term_pool[..], off, tok)
+    g_srch.term_off[id] = off as u32
+    g_srch.term_len[id] = tok.len as u8
+    g_srch.term_df[id] = 0
+    g_srch.term_post_head[id] = 0
+    g_srch.term_post_tail[id] = 0
+    g_srch.term_next[id] = g_srch.term_head[slot]
+    g_srch.term_head[slot] = (id + 1) as u32
+    return id as i32
+}
+
+func srchAddActivePosting(tidx: usize, docId: u32, pos: u32) -> bool {
+    let tail = g_srch.term_post_tail[tidx]
+    var pNode: u32 = 0
+    if tail != 0 && g_srch.post_doc[(tail - 1) as usize] == docId {
+        pNode = tail
+        g_srch.post_tf[(pNode - 1) as usize] += 1
+    } else {
+        if g_srch.post_used + 1 >= SRC_MAX_POSTS { return false }
+        g_srch.post_used += 1
+        pNode = g_srch.post_used as u32
+        let idx = (pNode - 1) as usize
+        g_srch.post_doc[idx] = docId
+        g_srch.post_tf[idx] = 1
+        g_srch.post_next[idx] = 0
+        g_srch.post_pos_head[idx] = 0
+        g_srch.post_pos_tail[idx] = 0
+        if tail == 0 {
+            g_srch.term_post_head[tidx] = pNode
+        } else {
+            g_srch.post_next[(tail - 1) as usize] = pNode
+        }
+        g_srch.term_post_tail[tidx] = pNode
+        g_srch.term_df[tidx] += 1
+    }
+    if g_srch.pos_used + 1 < SRC_MAX_POS {
+        g_srch.pos_used += 1
+        let pn = g_srch.pos_used as u32
+        let pidx = (pn - 1) as usize
+        g_srch.pos_val[pidx] = pos
+        g_srch.pos_next[pidx] = 0
+        let pui = (pNode - 1) as usize
+        let pt = g_srch.post_pos_tail[pui]
+        if pt == 0 {
+            g_srch.post_pos_head[pui] = pn
+        } else {
+            g_srch.pos_next[(pt - 1) as usize] = pn
+        }
+        g_srch.post_pos_tail[pui] = pn
+    }
+    return true
+}
+
+func srchNeedFlush() -> bool {
+    return g_srch.act_doc_count >= (SRC_ACTIVE_DOCS * 85) / 100 ||
+        g_srch.act_text_used >= (SRC_ACTIVE_TEXT_CAP * 85) / 100 ||
+        g_srch.term_count >= (SRC_MAX_TERMS * 85) / 100 ||
+        g_srch.term_used >= (SRC_TERM_POOL * 85) / 100 ||
+        g_srch.post_used >= (SRC_MAX_POSTS * 85) / 100 ||
+        g_srch.pos_used >= (SRC_MAX_POS * 85) / 100 ||
+        g_srch.tri_count >= (SRC_MAX_TRIS * 85) / 100 ||
+        g_srch.tri_post_used >= (SRC_MAX_TRI_POSTS * 85) / 100
+}
+
+func srchIndexActive(docId: u32, docText: []u8) -> i32 {
+    if g_srch.act_doc_count >= SRC_ACTIVE_DOCS || g_srch.act_text_used + docText.len > SRC_ACTIVE_TEXT_CAP {
+        return -1
+    }
+    let slot = g_srch.act_doc_count
+    g_srch.act_doc_count += 1
+    let off = g_srch.act_text_used
+    g_srch.act_text_used += srchCopy(g_srch.act_text_pool[..], off, docText)
+    g_srch.act_doc_id[slot] = docId
+    g_srch.act_text_off[slot] = off as u32
+    g_srch.act_text_len[slot] = docText.len as u32
+    g_srch.doc_act_slot[docId as usize] = (slot + 1) as u32
+
+    // Tokenize into positional inverted index
+    var it = TokIterInit(g_srch.code_mode)
+    var sp: TokSpan
+    var tokens: u32 = 0
+    while TokNext(docText, &mut it, &mut sp) {
+        let tidx = srchFindActiveTerm(sp.buf[0..sp.len], true)
+        if tidx >= 0 {
+            let _ok = srchAddActivePosting(tidx as usize, docId, sp.pos)
+            tokens += 1
+        }
+    }
+    g_srch.doc_len[docId as usize] = tokens
+    g_srch.total_tokens += tokens as u64
+
+    // Index normalized UTF-8 trigrams for substring & regex acceleration
+    let nlen = NormalizeUtf8(docText, g_srch.norm_buf[..])
+    triIndexDoc(docId, g_srch.norm_buf[0..nlen])
+    return docId as i32
+}
+
+// Pure in-memory indexing (zero /fs capability required).
+func SearchIndexDocMem(extId: u64, docText: []u8) -> i32 {
+    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 { return -1 }
+    if srchFindExtDoc(extId) >= 0 {
+        SearchDeleteDoc(extId)
+    }
+    let id = srchRegisterDoc(extId)
+    if id < 0 { return -1 }
+    return srchIndexActive(id as u32, docText)
+}
+
+// Persistent indexing with automatic LSM segment flush & compaction.
+func SearchIndexDoc(extId: u64, docText: []u8) -> i32 uses /fs:rw {
+    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 { return -1 }
+    if g_srch.has_dir && (srchNeedFlush() || g_srch.act_text_used + docText.len > SRC_ACTIVE_TEXT_CAP) {
+        let fl = SearchFlush()
+        if fl.err != 0 { return -1 }
+        if g_srch.seg_count >= 8 {
+            let cp = SearchCompact()
+            if cp.err != 0 { return -1 }
+        }
+    }
+    if srchFindExtDoc(extId) >= 0 {
+        SearchDeleteDoc(extId)
+    }
+    let id = srchRegisterDoc(extId)
+    if id < 0 { return -1 }
+    return srchIndexActive(id as u32, docText)
+}
+
+func srchGetDocTextSlice(docId: u32, mut dst: []mut u8) -> usize {
+    let d = docId as usize
+    if d >= (g_srch.doc_next_id as usize) || g_srch.doc_live[d] != 1 { return 0 }
+    let aslot = g_srch.doc_act_slot[d]
+    if aslot != 0 {
+        let idx = (aslot - 1) as usize
+        let off = g_srch.act_text_off[idx] as usize
+        let len = g_srch.act_text_len[idx] as usize
+        if len > dst.len { return 0 }
+        return srchCopy(dst, 0, g_srch.act_text_pool[off..off + len])
+    }
+    var si = g_srch.seg_count
+    while si > 0 {
+        si -= 1
+        let got = segReadDocText(si, docId, dst)
+        if got > 0 { return got }
+    }
+    return 0
+}
+
+func SearchGetDocText(extId: u64, mut dst: []mut u8) -> usize {
+    let d = srchFindExtDoc(extId)
+    if d < 0 { return 0 }
+    return srchGetDocTextSlice(d as u32, dst)
+}
+
+func srchScoreBump(docId: u32, delta: f32) {
+    let d = docId as usize
+    if d >= SRC_MAX_DOCS || g_srch.doc_live[d] != 1 { return }
+    if g_srch.score_mark[d] != g_srch.score_gen {
+        g_srch.score_mark[d] = g_srch.score_gen
+        g_srch.score_acc[d] = delta
+        if g_srch.last_candidates < g_srch.sort_idx.len {
+            g_srch.sort_idx[g_srch.last_candidates] = docId
+            g_srch.last_candidates += 1
+        }
+    } else {
+        g_srch.score_acc[d] += delta
+    }
+}
+
+func srchTermTotalDf(tok: []u8) -> u32 {
+    var df: u32 = 0
+    let tidx = srchFindActiveTerm(tok, false)
+    if tidx >= 0 { df += g_srch.term_df[tidx as usize] }
+    for si in 0..g_srch.seg_count {
+        df += segTermDf(si, tok)
+    }
+    return df
+}
+
+func srchAccumTermBm25(tok: []u8, nDocs: f64, avgdl: f64) {
+    let totalDf = srchTermTotalDf(tok) as f64
+    if totalDf <= 0.0 { return }
+    let tidx = srchFindActiveTerm(tok, false)
+    if tidx >= 0 {
+        var cur = g_srch.term_post_head[tidx as usize]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            let d = g_srch.post_doc[idx]
+            if g_srch.doc_live[d as usize] == 1 {
+                let sc = srchBm25(nDocs, totalDf, g_srch.post_tf[idx] as f64, g_srch.doc_len[d as usize] as f64, avgdl)
+                srchScoreBump(d, sc)
+            }
+            cur = g_srch.post_next[idx]
+        }
+    }
+    for si in 0..g_srch.seg_count {
+        segAccumTermBm25(si, tok, nDocs, totalDf, avgdl)
+    }
+}
+
+func srchEmitTopK(count: usize, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    var limit = k
+    if outExtIds.len < limit { limit = outExtIds.len }
+    if outScores.len < limit { limit = outScores.len }
+    if count == 0 || limit == 0 { return 0 }
+    // Selection-top-K when limit is small (O(N * K) with zero full sort overhead).
+    var emitted: usize = 0
+    var active = count
+    while emitted < limit && active > 0 {
+        var bestPos: usize = 0
+        var bestDoc = g_srch.sort_idx[0]
+        var bestSc = g_srch.score_acc[bestDoc as usize]
+        for i in 1..active {
+            let d = g_srch.sort_idx[i]
+            let sc = g_srch.score_acc[d as usize]
+            if sc > bestSc || (sc == bestSc && g_srch.doc_ext_id[d as usize] < g_srch.doc_ext_id[bestDoc as usize]) {
+                bestPos = i
+                bestDoc = d
+                bestSc = sc
+            }
+        }
+        outExtIds[emitted] = g_srch.doc_ext_id[bestDoc as usize]
+        outScores[emitted] = bestSc
+        emitted += 1
+        active -= 1
+        g_srch.sort_idx[bestPos] = g_srch.sort_idx[active]
+    }
+    return emitted
+}
+
+func SearchBm25(query: []u8, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if g_srch.live_docs == 0 || query.len == 0 || k == 0 { return 0 }
+    g_srch.score_gen += 1
+    g_srch.last_candidates = 0
+    let nDocs = g_srch.live_docs as f64
+    var avgdl = (g_srch.total_tokens as f64) / nDocs
+    if avgdl < 1.0 { avgdl = 1.0 }
+    var it = TokIterInit(g_srch.code_mode)
+    var sp: TokSpan
+    while TokNext(query, &mut it, &mut sp) {
+        srchAccumTermBm25(sp.buf[0..sp.len], nDocs, avgdl)
+    }
+    return srchEmitTopK(g_srch.last_candidates, k, outExtIds, outScores)
+}
+
+func srchLoadDocPositions(docId: u32, tok: []u8, mut outPos: []mut u32) -> usize {
+    let aslot = g_srch.doc_act_slot[docId as usize]
+    if aslot != 0 {
+        let tidx = srchFindActiveTerm(tok, false)
+        if tidx < 0 { return 0 }
+        var cur = g_srch.term_post_head[tidx as usize]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            if g_srch.post_doc[idx] == docId {
+                var n: usize = 0
+                var pn = g_srch.post_pos_head[idx]
+                while pn != 0 && n < outPos.len {
+                    let pi = (pn - 1) as usize
+                    outPos[n] = g_srch.pos_val[pi]
+                    n += 1
+                    pn = g_srch.pos_next[pi]
+                }
+                return n
+            }
+            if g_srch.post_doc[idx] > docId { break }
+            cur = g_srch.post_next[idx]
+        }
+        return 0
+    }
+    var si = g_srch.seg_count
+    while si > 0 {
+        si -= 1
+        let got = segLoadDocPositions(si, docId, tok, outPos)
+        if got > 0 { return got }
+    }
+    return 0
+}
+
+func srchDocMatchesPhrase(docId: u32, terms: []u8, offs: []usize, lens: []usize, nTerms: usize, slop: u32) -> bool {
+    if nTerms == 0 { return false }
+    var pos0: [256]u32
+    let n0 = srchLoadDocPositions(docId, terms[offs[0]..offs[0] + lens[0]], pos0[..])
+    if n0 == 0 { return false }
+    if nTerms == 1 { return true }
+    var pos1: [256]u32
+    for i0 in 0..n0 {
+        var prevPos = pos0[i0]
+        var ok = true
+        for ti in 1..nTerms {
+            let nt = srchLoadDocPositions(docId, terms[offs[ti]..offs[ti] + lens[ti]], pos1[..])
+            var found = false
+            for j in 0..nt {
+                let p = pos1[j]
+                if p > prevPos && (p - prevPos) <= (1u32 + slop) {
+                    prevPos = p
+                    found = true
+                    break
+                }
+            }
+            if !found { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+func srchCollectTermDocs(tok: []u8, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let tidx = srchFindActiveTerm(tok, false)
+    if tidx >= 0 {
+        var cur = g_srch.term_post_head[tidx as usize]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            let d = g_srch.post_doc[idx]
+            if g_srch.doc_live[d as usize] == 1 && g_srch.cand_mark[d as usize] != gen {
+                g_srch.cand_mark[d as usize] = gen
+                if count[0] < outDocs.len { outDocs[count[0]] = d; count[0] += 1 }
+            }
+            cur = g_srch.post_next[idx]
+        }
+    }
+    for si in 0..g_srch.seg_count {
+        segCollectTermDocs(si, tok, outDocs, count, gen)
+    }
+}
+
+func SearchPhrase(phrase: []u8, slop: u32, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if g_srch.live_docs == 0 || phrase.len == 0 || k == 0 { return 0 }
+    var termsBuf: [512]u8
+    var offs: [16]usize
+    var lens: [16]usize
+    var used: usize = 0
+    var nTerms: usize = 0
+    var it = TokIterInit(g_srch.code_mode)
+    var sp: TokSpan
+    while TokNext(phrase, &mut it, &mut sp) && nTerms < 16 {
+        if used + sp.len > termsBuf.len { break }
+        offs[nTerms] = used
+        lens[nTerms] = sp.len
+        used += srchCopy(termsBuf[..], used, sp.buf[0..sp.len])
+        nTerms += 1
+    }
+    if nTerms == 0 { return 0 }
+    // Seed candidates from rarest term across active + segments.
+    var bestTi: usize = 0
+    var bestDf = srchTermTotalDf(termsBuf[offs[0]..offs[0] + lens[0]])
+    if bestDf == 0 { return 0 }
+    for ti in 1..nTerms {
+        let df = srchTermTotalDf(termsBuf[offs[ti]..offs[ti] + lens[ti]])
+        if df == 0 { return 0 }
+        if df < bestDf { bestDf = df; bestTi = ti }
+    }
+    g_srch.cand_gen += 1
+    let cgen = g_srch.cand_gen
+    var cCount: usize = 0
+    srchCollectTermDocs(termsBuf[offs[bestTi]..offs[bestTi] + lens[bestTi]], g_srch.cand_docs[..], &mut cCount, cgen)
+    g_srch.last_candidates = cCount
+
+    g_srch.score_gen += 1
+    var matched: usize = 0
+    let nDocs = g_srch.live_docs as f64
+    var avgdl = (g_srch.total_tokens as f64) / nDocs
+    if avgdl < 1.0 { avgdl = 1.0 }
+    for ci in 0..cCount {
+        let d = g_srch.cand_docs[ci]
+        if srchDocMatchesPhrase(d, termsBuf[0..used], offs[0..nTerms], lens[0..nTerms], nTerms, slop) {
+            let sc = srchBm25(nDocs, bestDf as f64, 1.0, g_srch.doc_len[d as usize] as f64, avgdl) + 1.0f32
+            g_srch.score_mark[d as usize] = g_srch.score_gen
+            g_srch.score_acc[d as usize] = sc
+            if matched < g_srch.sort_idx.len {
+                g_srch.sort_idx[matched] = d
+                matched += 1
+            }
+        }
+    }
+    return srchEmitTopK(matched, k, outExtIds, outScores)
+}
+
+// Unified query parser: supports bare terms, "quoted phrases", +required, -excluded, ~substr, /regex/, prefix*.
+func SearchQuery(query: []u8, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if g_srch.live_docs == 0 || query.len == 0 || k == 0 { return 0 }
+    var p: usize = 0
+    while p < query.len && query[p] <= 32 { p += 1 }
+    if p >= query.len { return 0 }
+    // Fast direct modes for pure ~substr or /regex/
+    if query[p] == 126 && query.len - p > 1 { // '~substr'
+        return SearchSubstring(query[p + 1..query.len], false, k, outExtIds, outScores)
+    }
+    if query[p] == 47 { // '/regex/'
+        var end = query.len
+        if end > p + 1 && query[end - 1] == 47 { end -= 1 }
+        return SearchRegex(query[p + 1..end], false, k, outExtIds, outScores)
+    }
+
+    g_srch.score_gen += 1
+    g_srch.excl_gen += 1
+    g_srch.last_candidates = 0
+    let egen = g_srch.excl_gen
+    let nDocs = g_srch.live_docs as f64
+    var avgdl = (g_srch.total_tokens as f64) / nDocs
+    if avgdl < 1.0 { avgdl = 1.0 }
+
+    var reqCount: usize = 0
+    var reqMarks: [8]u32
+    var hasBare = false
+    var phIds: [256]u64
+    var phScs: [256]f32
+    var phCount: usize = 0
+
+    while p < query.len {
+        while p < query.len && query[p] <= 32 { p += 1 }
+        if p >= query.len { break }
+        if query[p] == 34 { // "phrase"
+            p += 1
+            let st = p
+            while p < query.len && query[p] != 34 { p += 1 }
+            let ph = query[st..p]
+            if p < query.len { p += 1 }
+            // Save/restore outer query accumulator around SearchPhrase call.
+            let savedGen = g_srch.score_gen
+            let savedCands = g_srch.last_candidates
+            var pids: [64]u64
+            var pscs: [64]f32
+            let pn = SearchPhrase(ph, 0, 64, pids[..], pscs[..])
+            g_srch.score_gen = savedGen
+            g_srch.last_candidates = savedCands
+            for j in 0..pn {
+                if phCount < 256 {
+                    phIds[phCount] = pids[j]
+                    phScs[phCount] = pscs[j]
+                    phCount += 1
+                }
+            }
+            hasBare = true
+            continue
+        }
+        var mod: u8 = 0
+        if query[p] == 43 || query[p] == 45 {
+            mod = query[p]
+            p += 1
+        }
+        let st = p
+        while p < query.len && query[p] > 32 { p += 1 }
+        let rawTok = query[st..p]
+        if rawTok.len == 0 { continue }
+        var norm: [64]u8
+        let nl = NormalizeUtf8(rawTok, norm[..])
+        if mod == 45 { // -excluded
+            var tmpD: [4096]u32
+            var cnt: usize = 0
+            g_srch.cand_gen += 1
+            srchCollectTermDocs(norm[0..nl], tmpD[..], &mut cnt, g_srch.cand_gen)
+            for j in 0..cnt { g_srch.excl_mark[tmpD[j] as usize] = egen }
+        } else if mod == 43 { // +required
+            srchAccumTermBm25(norm[0..nl], nDocs, avgdl)
+            if reqCount < 8 {
+                reqMarks[reqCount] = 1
+                reqCount += 1
+            }
+            hasBare = true
+        } else if nl > 1 && norm[nl - 1] == 42 { // prefix*
+            let pref = norm[0..nl - 1]
+            srchAccumPrefixBm25(pref, nDocs, avgdl)
+            hasBare = true
+        } else {
+            srchAccumTermBm25(norm[0..nl], nDocs, avgdl)
+            hasBare = true
+        }
+    }
+    if !hasBare { return 0 }
+    // Merge phrase scores cleanly into outer accumulator (using a fresh mark gen only if needed).
+    for j in 0..phCount {
+        let d = srchFindExtDoc(phIds[j])
+        if d >= 0 {
+            let du = d as usize
+            if g_srch.score_mark[du] != g_srch.score_gen {
+                g_srch.score_mark[du] = g_srch.score_gen
+                g_srch.score_acc[du] = phScs[j]
+                if g_srch.last_candidates < g_srch.sort_idx.len {
+                    g_srch.sort_idx[g_srch.last_candidates] = d as u32
+                    g_srch.last_candidates += 1
+                }
+            } else {
+                g_srch.score_acc[du] += phScs[j]
+            }
+        }
+    }
+    // Drop excluded docs
+    var kept: usize = 0
+    for i in 0..g_srch.last_candidates {
+        let d = g_srch.sort_idx[i]
+        if g_srch.excl_mark[d as usize] != egen {
+            g_srch.sort_idx[kept] = d
+            kept += 1
+        }
+    }
+    return srchEmitTopK(kept, k, outExtIds, outScores)
+}
+
+func srchAccumPrefixBm25(pref: []u8, nDocs: f64, avgdl: f64) {
+    if pref.len == 0 { return }
+    for tidx in 0..g_srch.term_count {
+        let tl = g_srch.term_len[tidx] as usize
+        if tl < pref.len { continue }
+        let off = g_srch.term_off[tidx] as usize
+        if srchBytesEq(g_srch.term_pool[off..off + pref.len], pref) {
+            let df = g_srch.term_df[tidx] as f64
+            var cur = g_srch.term_post_head[tidx]
+            while cur != 0 {
+                let idx = (cur - 1) as usize
+                let d = g_srch.post_doc[idx]
+                if g_srch.doc_live[d as usize] == 1 {
+                    srchScoreBump(d, srchBm25(nDocs, df, g_srch.post_tf[idx] as f64, g_srch.doc_len[d as usize] as f64, avgdl))
+                }
+                cur = g_srch.post_next[idx]
+            }
+        }
+    }
+    for si in 0..g_srch.seg_count {
+        segAccumPrefixBm25(si, pref, nDocs, avgdl)
+    }
+}
+
+// Stateless Unicode phrase check over any UTF-8 document slice (used by SQL MATCH_PHRASE).
+func SearchPhraseText(docText: []u8, phrase: []u8, slop: u32) -> bool {
+    var pTerms: [256]u8
+    var pOff: [16]usize
+    var pLen: [16]usize
+    var pUsed: usize = 0
+    var nP: usize = 0
+    var pit = TokIterInit(g_srch.code_mode)
+    var psp: TokSpan
+    while TokNext(phrase, &mut pit, &mut psp) && nP < 16 {
+        if pUsed + psp.len > pTerms.len { break }
+        pOff[nP] = pUsed
+        pLen[nP] = psp.len
+        pUsed += srchCopy(pTerms[..], pUsed, psp.buf[0..psp.len])
+        nP += 1
+    }
+    if nP == 0 { return false }
+    var stage: usize = 0
+    var lastPos: u32 = 0
+    var dit = TokIterInit(g_srch.code_mode)
+    var dsp: TokSpan
+    while TokNext(docText, &mut dit, &mut dsp) {
+        if stage > 0 && dsp.pos > lastPos + 1u32 + slop {
+            stage = 0
+        }
+        if srchBytesEq(dsp.buf[0..dsp.len], pTerms[pOff[stage]..pOff[stage] + pLen[stage]]) {
+            lastPos = dsp.pos
+            stage += 1
+            if stage == nP { return true }
+        } else if stage > 0 && srchBytesEq(dsp.buf[0..dsp.len], pTerms[pOff[0]..pOff[0] + pLen[0]]) {
+            lastPos = dsp.pos
+            stage = 1
+        }
+    }
+    return false
+}
+
+// Stateless snippet extraction & highlighting over any UTF-8 document slice.
+func SearchHighlightText(docText: []u8, query: []u8, openTag: []u8, closeTag: []u8, maxLen: usize, mut out: []mut u8) -> usize {
+    if docText.len == 0 || out.len == 0 { return 0 }
+    var outCap = out.len
+    if maxLen > 0 && maxLen < outCap { outCap = maxLen }
+    var qTerms: [256]u8
+    var qOff: [16]usize
+    var qLen: [16]usize
+    var qUsed: usize = 0
+    var qCount: usize = 0
+    var qit = TokIterInit(g_srch.code_mode)
+    var qsp: TokSpan
+    while TokNext(query, &mut qit, &mut qsp) && qCount < 16 {
+        if qUsed + qsp.len > qTerms.len { break }
+        qOff[qCount] = qUsed
+        qLen[qCount] = qsp.len
+        qUsed += srchCopy(qTerms[..], qUsed, qsp.buf[0..qsp.len])
+        qCount += 1
+    }
+    // Find first match byte offset to center snippet window
+    var firstMatch: usize = 0
+    var foundAny = false
+    var dit = TokIterInit(g_srch.code_mode)
+    var dsp: TokSpan
+    while TokNext(docText, &mut dit, &mut dsp) {
+        for qi in 0..qCount {
+            if srchBytesEq(dsp.buf[0..dsp.len], qTerms[qOff[qi]..qOff[qi] + qLen[qi]]) {
+                firstMatch = dsp.byteStart
+                foundAny = true
+                break
+            }
+        }
+        if foundAny { break }
+    }
+    var winStart: usize = 0
+    if foundAny && firstMatch > 40 {
+        winStart = firstMatch - 40
+        while winStart < docText.len && (docText[winStart] & 0xc0) == 0x80 { winStart += 1 }
+    }
+    var winEnd = winStart + outCap
+    if winEnd > docText.len { winEnd = docText.len }
+    let win = docText[winStart..winEnd]
+
+    var p: usize = 0
+    var cursor: usize = 0
+    dit = TokIterInit(g_srch.code_mode)
+    while TokNext(win, &mut dit, &mut dsp) {
+        var hit = false
+        for qi in 0..qCount {
+            if srchBytesEq(dsp.buf[0..dsp.len], qTerms[qOff[qi]..qOff[qi] + qLen[qi]]) {
+                hit = true
+                break
+            }
+        }
+        if !hit { continue }
+        if dsp.byteStart > cursor {
+            let preLen = dsp.byteStart - cursor
+            if p + preLen > outCap { break }
+            p += srchCopy(out, p, win[cursor..dsp.byteStart])
+        }
+        let mLen = dsp.byteEnd - dsp.byteStart
+        if p + openTag.len + mLen + closeTag.len > outCap { break }
+        p += srchCopy(out, p, openTag)
+        p += srchCopy(out, p, win[dsp.byteStart..dsp.byteEnd])
+        p += srchCopy(out, p, closeTag)
+        cursor = dsp.byteEnd
+    }
+    if cursor < win.len && p < outCap {
+        var rem = win.len - cursor
+        if rem > outCap - p { rem = outCap - p }
+        p += srchCopy(out, p, win[cursor..cursor + rem])
+    }
+    return p
+}
+
+func SearchHighlight(extId: u64, query: []u8, openTag: []u8, closeTag: []u8, maxLen: usize, mut out: []mut u8) -> usize {
+    let n = SearchGetDocText(extId, g_srch.doc_tmp[..])
+    if n == 0 { return 0 }
+    return SearchHighlightText(g_srch.doc_tmp[0..n], query, openTag, closeTag, maxLen, out)
+}
+
+// Hybrid BM25 + deltadb.vector Reciprocal Rank Fusion (RRF).
+func SearchHybridRrf(textQuery: []u8, vecLut: []f32, vecMask: u64, k: usize, rrfK: f32, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    var limit = k
+    if outExtIds.len < limit { limit = outExtIds.len }
+    if outScores.len < limit { limit = outScores.len }
+    if limit == 0 { return 0 }
+    var rk = rrfK
+    if rk <= 0.0f32 { rk = 60.0f32 }
+    let fetchK: usize = 64
+    var tIds: [64]u64
+    var tScores: [64]f32
+    var tN: usize = 0
+    if textQuery.len > 0 {
+        tN = SearchQuery(textQuery, fetchK, tIds[..], tScores[..])
+    }
+    var vIds: [64]u32
+    var vScores: [64]f32
+    var vN: usize = 0
+    if vecLut.len >= 512 && vector.VecCount() > 0 {
+        vN = vector.VecScoreMipsFiltered(vecLut, vecMask, vIds[..], vScores[..]) as usize
+    }
+    var fusedIds: [128]u64
+    var fusedScores: [128]f32
+    var fN: usize = 0
+    for i in 0..tN {
+        let id = tIds[i]
+        let contrib = 1.0f32 / (rk + ((i + 1) as f32))
+        fusedIds[fN] = id
+        fusedScores[fN] = contrib
+        fN += 1
+    }
+    for i in 0..vN {
+        let id = vIds[i] as u64
+        let contrib = 1.0f32 / (rk + ((i + 1) as f32))
+        var found = false
+        for j in 0..fN {
+            if fusedIds[j] == id {
+                fusedScores[j] += contrib
+                found = true
+                break
+            }
+        }
+        if !found && fN < 128 {
+            fusedIds[fN] = id
+            fusedScores[fN] = contrib
+            fN += 1
+        }
+    }
+    // Sort descending by RRF score (tie-break by ascending id).
+    var i: usize = 1
+    while i < fN {
+        let cid = fusedIds[i]
+        let csc = fusedScores[i]
+        var j = i
+        while j > 0 && (csc > fusedScores[j - 1] || (csc == fusedScores[j - 1] && cid < fusedIds[j - 1])) {
+            fusedIds[j] = fusedIds[j - 1]
+            fusedScores[j] = fusedScores[j - 1]
+            j -= 1
+        }
+        fusedIds[j] = cid
+        fusedScores[j] = csc
+        i += 1
+    }
+    var emit = fN
+    if limit < emit { emit = limit }
+    for e in 0..emit {
+        outExtIds[e] = fusedIds[e]
+        outScores[e] = fusedScores[e]
+    }
+    return emit
+}

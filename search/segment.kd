@@ -1,0 +1,1134 @@
+// Immutable DSI1 LSM disk segments with varint delta-encoded postings/positions,
+// CRC-32C integrity, zero-copy fs.mmap_ro readers, atomic manifest.dsm, and
+// streaming K-way merge compaction.
+pkg search
+
+import (
+    deltadb.wire
+    std.text
+)
+
+const (
+    SEG_MAGIC: u32 = 0x31495344u32 // "DSI1"
+    MAN_MAGIC: u32 = 0x314d5344u32 // "DSM1"
+    SEG_HDR_LEN: usize = 64
+    SEG_BUF_CAP: usize = 65536
+)
+
+enum SearchErr {
+    Io,
+    Corrupt,
+    BadPath,
+}
+
+struct SegWriter {
+    fd: i32,
+    pos: u64,
+    crc: u32,
+    used: usize,
+    buf: [65536]u8,
+}
+
+func swPos(w: &SegWriter) -> u64 {
+    return w.pos + (w.used as u64)
+}
+
+func swFlush(w: &mut SegWriter) -> void ! (SearchErr | Errno) uses /fs:rw {
+    if w.used == 0 { return }
+    let data = w.buf[0..w.used]
+    w.crc = wire.WireCrcExtend(w.crc, data)
+    var off: usize = 0
+    while off < data.len {
+        let n = fs.pwrite(w.fd, w.pos + (off as u64), data[off..data.len])?
+        if n == 0 { fail SearchErr.Io }
+        off += n
+    }
+    w.pos += data.len as u64
+    w.used = 0
+}
+
+func swWrite(w: &mut SegWriter, src: []u8) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var i: usize = 0
+    while i < src.len {
+        var avail = SEG_BUF_CAP - w.used
+        if avail == 0 {
+            swFlush(w)?
+            avail = SEG_BUF_CAP
+        }
+        var chunk = src.len - i
+        if chunk > avail { chunk = avail }
+        w.used += srchCopy(w.buf[..], w.used, src[i..i + chunk])
+        i += chunk
+    }
+}
+
+func swPutU32(w: &mut SegWriter, v: u32) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var b: [4]u8
+    wire.WirePutU32LE(b[..], 0, v)
+    swWrite(w, b[..])?
+}
+
+func swPutU16(w: &mut SegWriter, v: u16) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var b: [2]u8
+    wire.WirePutU16LE(b[..], 0, v)
+    swWrite(w, b[..])?
+}
+
+func swPutU64(w: &mut SegWriter, v: u64) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var b: [8]u8
+    wire.WirePutU64LE(b[..], 0, v)
+    swWrite(w, b[..])?
+}
+
+func swPutVarint(w: &mut SegWriter, val: u64) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var tmp: [10]u8
+    var n: usize = 0
+    var v = val
+    while v >= 0x80u64 {
+        tmp[n] = ((v & 0x7fu64) | 0x80u64) as u8
+        n += 1
+        v = v >> 7u64
+    }
+    tmp[n] = v as u8
+    n += 1
+    swWrite(w, tmp[0..n])?
+}
+
+func getVarint(data: []u8, pos: usize, outVal: &mut u64) -> usize {
+    var v: u64 = 0
+    var shift: u64 = 0
+    var p = pos
+    while p < data.len && shift < 64u64 {
+        let b = data[p]
+        p += 1
+        v = v | (((b & 0x7fu8) as u64) << shift)
+        if (b & 0x80u8) == 0 {
+            outVal[0] = v
+            return p
+        }
+        shift += 7u64
+    }
+    return pos
+}
+
+func segPath(mut dst: []mut u8, name: []u8) -> usize {
+    var p = srchCopy(dst, 0, g_srch.dir_buf[0..g_srch.dir_len])
+    if p > 0 && p < dst.len { dst[p] = 47; p += 1 }
+    p += srchCopy(dst, p, name)
+    return p
+}
+
+func segFileName(segId: u32, mut dst: []mut u8) -> usize {
+    var p = srchCopy(dst, 0, b"seg_")
+    var dig: [16]u8
+    let d = text.FormatU64(segId as u64, dig[..]) ?? b"0"
+    p += srchCopy(dst, p, d)
+    p += srchCopy(dst, p, b".dsi")
+    return p
+}
+
+func segMapFile(path: str, segId: u32, mut out: &mut DiskSeg) -> void ! (SearchErr | Errno) uses /fs:rw {
+    let data = fs.mmap_ro(path)?
+    if data.len < SEG_HDR_LEN + 4 || wire.WireGetU32LE(data, 0) != SEG_MAGIC {
+        fs.munmap(data)
+        fail SearchErr.Corrupt
+    }
+    let crcOff = data.len - 4
+    if wire.WireCrc(data[0..crcOff]) != wire.WireGetU32LE(data, crcOff) {
+        fs.munmap(data)
+        fail SearchErr.Corrupt
+    }
+    out.mapped = true
+    out.segId = segId
+    out.docCount = wire.WireGetU32LE(data, 4)
+    out.termCount = wire.WireGetU32LE(data, 8)
+    out.triCount = wire.WireGetU32LE(data, 12)
+    out.docDirOff = wire.WireGetU64LE(data, 16)
+    out.termDirOff = wire.WireGetU64LE(data, 24)
+    out.triDirOff = wire.WireGetU64LE(data, 32)
+    out.termStrBase = wire.WireGetU64LE(data, 40)
+    out.textBase = wire.WireGetU64LE(data, 48)
+    out.postBase = wire.WireGetU64LE(data, 56)
+    out.data = data
+}
+
+func segUnmap(seg: &mut DiskSeg) uses /fs:rw {
+    if seg.mapped {
+        fs.munmap(seg.data)
+        seg.mapped = false
+    }
+}
+
+func segTermAt(si: usize, idx: usize) -> []u8 {
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].termDirOff as usize) + idx * 16
+    let srel = wire.WireGetU32LE(data, ent) as usize
+    let slen = wire.WireGetU16LE(data, ent + 4) as usize
+    let base = g_srch.segs[si].termStrBase as usize
+    return data[base + srel..base + srel + slen]
+}
+
+func segFindTerm(si: usize, tok: []u8) -> i32 {
+    var lo: usize = 0
+    var hi = g_srch.segs[si].termCount as usize
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let cmp = srchBytesCmp(segTermAt(si, mid), tok)
+        if cmp == 0 { return mid as i32 }
+        if cmp < 0 { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return -1
+}
+
+func segLowerBoundTerm(si: usize, pref: []u8) -> usize {
+    var lo: usize = 0
+    var hi = g_srch.segs[si].termCount as usize
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if srchBytesCmp(segTermAt(si, mid), pref) < 0 { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return lo
+}
+
+func segFindTri(si: usize, key: u32) -> i32 {
+    let data = g_srch.segs[si].data
+    let base = g_srch.segs[si].triDirOff as usize
+    var lo: usize = 0
+    var hi = g_srch.segs[si].triCount as usize
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let mk = wire.WireGetU32LE(data, base + mid * 16)
+        if mk == key { return mid as i32 }
+        if mk < key { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return -1
+}
+
+func segFindDoc(si: usize, docId: u32) -> i32 {
+    let data = g_srch.segs[si].data
+    let base = g_srch.segs[si].docDirOff as usize
+    var lo: usize = 0
+    var hi = g_srch.segs[si].docCount as usize
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let md = wire.WireGetU32LE(data, base + mid * 24)
+        if md == docId { return mid as i32 }
+        if md < docId { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return -1
+}
+
+func segReadDocText(si: usize, docId: u32, mut dst: []mut u8) -> usize {
+    let di = segFindDoc(si, docId)
+    if di < 0 { return 0 }
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].docDirOff as usize) + (di as usize) * 24
+    let trel = wire.WireGetU32LE(data, ent + 16) as usize
+    let tlen = wire.WireGetU32LE(data, ent + 20) as usize
+    if tlen > dst.len { return 0 }
+    let off = (g_srch.segs[si].textBase as usize) + trel
+    return srchCopy(dst, 0, data[off..off + tlen])
+}
+
+func segTermDf(si: usize, tok: []u8) -> u32 {
+    let ti = segFindTerm(si, tok)
+    if ti < 0 { return 0 }
+    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
+    return wire.WireGetU32LE(g_srch.segs[si].data, ent + 12)
+}
+
+func segTriDf(si: usize, key: u32) -> u32 {
+    let ti = segFindTri(si, key)
+    if ti < 0 { return 0 }
+    let ent = (g_srch.segs[si].triDirOff as usize) + (ti as usize) * 16
+    return wire.WireGetU32LE(g_srch.segs[si].data, ent + 8)
+}
+
+func segAccumTermBm25(si: usize, tok: []u8, nDocs: f64, totalDf: f64, avgdl: f64) {
+    let ti = segFindTerm(si, tok)
+    if ti < 0 { return }
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
+    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+    let df = wire.WireGetU32LE(data, ent + 12) as usize
+    var prevDoc: u64 = 0
+    for _i in 0..df {
+        var dDelta: u64 = 0
+        var tf: u64 = 0
+        p = getVarint(data, p, &mut dDelta)
+        prevDoc += dDelta
+        p = getVarint(data, p, &mut tf)
+        var posSkip: u64 = 0
+        for _j in 0..(tf as usize) {
+            p = getVarint(data, p, &mut posSkip)
+        }
+        let d = prevDoc as usize
+        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 {
+            srchScoreBump(prevDoc as u32, srchBm25(nDocs, totalDf, tf as f64, g_srch.doc_len[d] as f64, avgdl))
+        }
+    }
+}
+
+func segAccumPrefixBm25(si: usize, pref: []u8, nDocs: f64, avgdl: f64) {
+    let tc = g_srch.segs[si].termCount as usize
+    var idx = segLowerBoundTerm(si, pref)
+    let data = g_srch.segs[si].data
+    while idx < tc {
+        let term = segTermAt(si, idx)
+        if term.len < pref.len || !srchBytesEq(term[0..pref.len], pref) { break }
+        let ent = (g_srch.segs[si].termDirOff as usize) + idx * 16
+        var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+        let df = wire.WireGetU32LE(data, ent + 12) as usize
+        var prevDoc: u64 = 0
+        for _i in 0..df {
+            var dDelta: u64 = 0
+            var tf: u64 = 0
+            p = getVarint(data, p, &mut dDelta)
+            prevDoc += dDelta
+            p = getVarint(data, p, &mut tf)
+            var posSkip: u64 = 0
+            for _j in 0..(tf as usize) { p = getVarint(data, p, &mut posSkip) }
+            let d = prevDoc as usize
+            if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 {
+                srchScoreBump(prevDoc as u32, srchBm25(nDocs, df as f64, tf as f64, g_srch.doc_len[d] as f64, avgdl))
+            }
+        }
+        idx += 1
+    }
+}
+
+func segCollectTermDocs(si: usize, tok: []u8, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let ti = segFindTerm(si, tok)
+    if ti < 0 { return }
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
+    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+    let df = wire.WireGetU32LE(data, ent + 12) as usize
+    var prevDoc: u64 = 0
+    for _i in 0..df {
+        var dDelta: u64 = 0
+        var tf: u64 = 0
+        p = getVarint(data, p, &mut dDelta)
+        prevDoc += dDelta
+        p = getVarint(data, p, &mut tf)
+        var posSkip: u64 = 0
+        for _j in 0..(tf as usize) { p = getVarint(data, p, &mut posSkip) }
+        let d = prevDoc as usize
+        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 && g_srch.cand_mark[d] != gen {
+            g_srch.cand_mark[d] = gen
+            if count[0] < outDocs.len { outDocs[count[0]] = prevDoc as u32; count[0] += 1 }
+        }
+    }
+}
+
+func segLoadDocPositions(si: usize, docId: u32, tok: []u8, mut outPos: []mut u32) -> usize {
+    let ti = segFindTerm(si, tok)
+    if ti < 0 { return 0 }
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
+    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+    let df = wire.WireGetU32LE(data, ent + 12) as usize
+    var prevDoc: u64 = 0
+    for _i in 0..df {
+        var dDelta: u64 = 0
+        var tf: u64 = 0
+        p = getVarint(data, p, &mut dDelta)
+        prevDoc += dDelta
+        p = getVarint(data, p, &mut tf)
+        if prevDoc == (docId as u64) {
+            var prevPos: u64 = 0
+            var n: usize = 0
+            for _j in 0..(tf as usize) {
+                var pDelta: u64 = 0
+                p = getVarint(data, p, &mut pDelta)
+                prevPos += pDelta
+                if n < outPos.len { outPos[n] = prevPos as u32; n += 1 }
+            }
+            return n
+        }
+        var posSkip: u64 = 0
+        for _j in 0..(tf as usize) { p = getVarint(data, p, &mut posSkip) }
+        if prevDoc > (docId as u64) { break }
+    }
+    return 0
+}
+
+func segCollectTriDocs(si: usize, key: u32, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let ti = segFindTri(si, key)
+    if ti < 0 { return }
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].triDirOff as usize) + (ti as usize) * 16
+    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
+    let df = wire.WireGetU32LE(data, ent + 8) as usize
+    var prevDoc: u64 = 0
+    for _i in 0..df {
+        var dDelta: u64 = 0
+        p = getVarint(data, p, &mut dDelta)
+        prevDoc += dDelta
+        let d = prevDoc as usize
+        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 && g_srch.cand_mark[d] != gen {
+            g_srch.cand_mark[d] = gen
+            if count[0] < outDocs.len { outDocs[count[0]] = prevDoc as u32; count[0] += 1 }
+        }
+    }
+}
+
+func segMarkTriDocs(si: usize, key: u32, gen: u32) {
+    let ti = segFindTri(si, key)
+    if ti < 0 { return }
+    let data = g_srch.segs[si].data
+    let ent = (g_srch.segs[si].triDirOff as usize) + (ti as usize) * 16
+    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
+    let df = wire.WireGetU32LE(data, ent + 8) as usize
+    var prevDoc: u64 = 0
+    for _i in 0..df {
+        var dDelta: u64 = 0
+        p = getVarint(data, p, &mut dDelta)
+        prevDoc += dDelta
+        let d = prevDoc as usize
+        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 {
+            g_srch.cand_mark[d] = gen
+        }
+    }
+}
+
+// Shell-sort term indices lexicographically (O(N log^1.5 N), zero extra memory).
+func sortActiveTerms(n: usize) {
+    for i in 0..n { g_srch.sort_idx[i] = i as u32 }
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let cur = g_srch.sort_idx[i]
+            let co = g_srch.term_off[cur as usize] as usize
+            let cl = g_srch.term_len[cur as usize] as usize
+            let cs = g_srch.term_pool[co..co + cl]
+            var j = i
+            while j >= gap {
+                let prev = g_srch.sort_idx[j - gap]
+                let po = g_srch.term_off[prev as usize] as usize
+                let pl = g_srch.term_len[prev as usize] as usize
+                if srchBytesCmp(g_srch.term_pool[po..po + pl], cs) <= 0 { break }
+                g_srch.sort_idx[j] = prev
+                j -= gap
+            }
+            g_srch.sort_idx[j] = cur
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+func sortActiveTris(n: usize) {
+    for i in 0..n { g_srch.sort_idx[i] = i as u32 }
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let cur = g_srch.sort_idx[i]
+            let ck = g_srch.tri_key[cur as usize]
+            var j = i
+            while j >= gap {
+                let prev = g_srch.sort_idx[j - gap]
+                if g_srch.tri_key[prev as usize] <= ck { break }
+                g_srch.sort_idx[j] = prev
+                j -= gap
+            }
+            g_srch.sort_idx[j] = cur
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+func saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
+    var tmpP: [1200]u8
+    var dstP: [1200]u8
+    let tl = segPath(tmpP[..], b"manifest.tmp")
+    let dl = segPath(dstP[..], b"manifest.dsm")
+    let fd = fs.open_rw(tmpP[0..tl].as_str())?
+    defer fs.close(fd)
+    fs.truncate(fd, 0)?
+    var w: SegWriter
+    w.fd = fd
+    swPutU32(&mut w, MAN_MAGIC)?
+    swPutU32(&mut w, g_srch.next_seg_id)?
+    swPutU32(&mut w, g_srch.doc_next_id)?
+    swPutU32(&mut w, g_srch.seg_count as u32)?
+    for i in 0..g_srch.seg_count {
+        swPutU32(&mut w, g_srch.segs[i].segId)?
+    }
+    var tombs: u32 = 0
+    for d in 0..(g_srch.doc_next_id as usize) {
+        if g_srch.doc_live[d] == 2 { tombs += 1 }
+    }
+    swPutU32(&mut w, tombs)?
+    for d in 0..(g_srch.doc_next_id as usize) {
+        if g_srch.doc_live[d] == 2 { swPutU32(&mut w, d as u32)? }
+    }
+    swFlush(&mut w)?
+    var crcB: [4]u8
+    wire.WirePutU32LE(crcB[..], 0, w.crc)
+    let _nw = fs.pwrite(fd, w.pos, crcB[..])?
+    fs.fsync(fd)?
+    fs.rename(tmpP[0..tl].as_str(), dstP[0..dl].as_str())?
+    fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
+}
+
+// Flushes active mutable buffer into an immutable CRC-protected DSI1 disk segment,
+// maps it zero-copy via fs.mmap_ro, updates manifest.dsm, and resets active memory.
+func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !g_srch.has_dir || g_srch.act_doc_count == 0 { return }
+    if g_srch.seg_count >= SRC_MAX_SEGS {
+        SearchCompact()?
+    }
+    let segId = g_srch.next_seg_id
+    g_srch.next_seg_id += 1
+    var fname: [64]u8
+    let fnl = segFileName(segId, fname[..])
+    var fpath: [1200]u8
+    let fpl = segPath(fpath[..], fname[0..fnl])
+    let pathStr = fpath[0..fpl].as_str()
+    let fd = fs.open_rw(pathStr)?
+    fs.truncate(fd, 0)?
+    var w: SegWriter
+    w.fd = fd
+    var hdr: [64]u8
+    swWrite(&mut w, hdr[..])? // reserve 64B header
+    let postBase = swPos(&w)
+
+    // 1. Term postings (sorted lexicographically by term)
+    sortActiveTerms(g_srch.term_count)
+    var outTerms: usize = 0
+    for oi in 0..g_srch.term_count {
+        let tidx = g_srch.sort_idx[oi] as usize
+        let preRel = (swPos(&w) - postBase) as u32
+        var df: u32 = 0
+        var prevDoc: u64 = 0
+        var cur = g_srch.term_post_head[tidx]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            let d = g_srch.post_doc[idx]
+            if g_srch.doc_live[d as usize] == 1 {
+                let du = d as u64
+                swPutVarint(&mut w, du - prevDoc)?
+                prevDoc = du
+                swPutVarint(&mut w, g_srch.post_tf[idx] as u64)?
+                var prevPos: u64 = 0
+                var pn = g_srch.post_pos_head[idx]
+                while pn != 0 {
+                    let pi = (pn - 1) as usize
+                    let pv = g_srch.pos_val[pi] as u64
+                    swPutVarint(&mut w, pv - prevPos)?
+                    prevPos = pv
+                    pn = g_srch.pos_next[pi]
+                }
+                df += 1
+            }
+            cur = g_srch.post_next[idx]
+        }
+        if df > 0 {
+            g_srch.flush_term_post[outTerms] = preRel
+            g_srch.flush_term_len[outTerms] = g_srch.term_len[tidx] as u16
+            g_srch.flush_term_df[outTerms] = df
+            g_srch.sort_idx[outTerms] = tidx as u32
+            outTerms += 1
+        }
+    }
+
+    // 2. Trigram postings (sorted numerically by triKey)
+    var outTris: usize = 0
+    // Save sorted term ids in cand_docs temporarily
+    for i in 0..outTerms { g_srch.cand_docs[i] = g_srch.sort_idx[i] }
+    sortActiveTris(g_srch.tri_count)
+    for oi in 0..g_srch.tri_count {
+        let tidx = g_srch.sort_idx[oi] as usize
+        let preRel = (swPos(&w) - postBase) as u32
+        var df: u32 = 0
+        var prevDoc: u64 = 0
+        var cur = g_srch.tri_post_head[tidx]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            let d = g_srch.tri_doc[idx]
+            if g_srch.doc_live[d as usize] == 1 {
+                let du = d as u64
+                swPutVarint(&mut w, du - prevDoc)?
+                prevDoc = du
+                df += 1
+            }
+            cur = g_srch.tri_post_next[idx]
+        }
+        if df > 0 {
+            g_srch.flush_tri_post[outTris] = preRel
+            g_srch.flush_tri_key[outTris] = g_srch.tri_key[tidx]
+            g_srch.flush_tri_df[outTris] = df
+            outTris += 1
+        }
+    }
+
+    // 3. Term strings
+    let termStrBase = swPos(&w)
+    var strRelCur: u32 = 0
+    for i in 0..outTerms {
+        let tidx = g_srch.cand_docs[i] as usize
+        let off = g_srch.term_off[tidx] as usize
+        let len = g_srch.term_len[tidx] as usize
+        g_srch.flush_term_str[i] = strRelCur
+        swWrite(&mut w, g_srch.term_pool[off..off + len])?
+        strRelCur += len as u32
+    }
+
+    // 4. Document raw text bytes
+    let textBase = swPos(&w)
+    var liveDocCount: u32 = 0
+    for i in 0..g_srch.act_doc_count {
+        let d = g_srch.act_doc_id[i]
+        if g_srch.doc_live[d as usize] != 1 { continue }
+        let off = g_srch.act_text_off[i] as usize
+        let len = g_srch.act_text_len[i] as usize
+        swWrite(&mut w, g_srch.act_text_pool[off..off + len])?
+        liveDocCount += 1
+    }
+
+    // 5. Doc directory (sorted by doc_id ascending)
+    let docDirOff = swPos(&w)
+    var textRelCur: u32 = 0
+    for i in 0..g_srch.act_doc_count {
+        let d = g_srch.act_doc_id[i]
+        let du = d as usize
+        if g_srch.doc_live[du] != 1 { continue }
+        let len = g_srch.act_text_len[i]
+        swPutU32(&mut w, d)?
+        swPutU32(&mut w, g_srch.doc_len[du])?
+        swPutU64(&mut w, g_srch.doc_ext_id[du])?
+        swPutU32(&mut w, textRelCur)?
+        swPutU32(&mut w, len)?
+        textRelCur += len
+    }
+
+    // 6. Term directory
+    let termDirOff = swPos(&w)
+    for i in 0..outTerms {
+        swPutU32(&mut w, g_srch.flush_term_str[i])?
+        swPutU16(&mut w, g_srch.flush_term_len[i])?
+        swPutU16(&mut w, 0)?
+        swPutU32(&mut w, g_srch.flush_term_post[i])?
+        swPutU32(&mut w, g_srch.flush_term_df[i])?
+    }
+
+    // 7. Trigram directory
+    let triDirOff = swPos(&w)
+    for i in 0..outTris {
+        swPutU32(&mut w, g_srch.flush_tri_key[i])?
+        swPutU32(&mut w, g_srch.flush_tri_post[i])?
+        swPutU32(&mut w, g_srch.flush_tri_df[i])?
+        swPutU32(&mut w, 0)?
+    }
+    swFlush(&mut w)?
+
+    // Backpatch header and compute exact CRC-32C footer over [0..end].
+    wire.WirePutU32LE(hdr[..], 0, SEG_MAGIC)
+    wire.WirePutU32LE(hdr[..], 4, liveDocCount)
+    wire.WirePutU32LE(hdr[..], 8, outTerms as u32)
+    wire.WirePutU32LE(hdr[..], 12, outTris as u32)
+    wire.WirePutU64LE(hdr[..], 16, docDirOff)
+    wire.WirePutU64LE(hdr[..], 24, termDirOff)
+    wire.WirePutU64LE(hdr[..], 32, triDirOff)
+    wire.WirePutU64LE(hdr[..], 40, termStrBase)
+    wire.WirePutU64LE(hdr[..], 48, textBase)
+    wire.WirePutU64LE(hdr[..], 56, postBase)
+    let _hw = fs.pwrite(fd, 0, hdr[..])?
+    // Recompute exact CRC-32C over entire file [0..w.pos]
+    var crc: u32 = 0
+    var rp: u64 = 0
+    while rp < w.pos {
+        var chunk = (w.pos - rp) as usize
+        if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
+        let nr = fs.pread(fd, rp, w.buf[0..chunk])?
+        if nr == 0 { fail SearchErr.Io }
+        crc = wire.WireCrcExtend(crc, w.buf[0..nr])
+        rp += nr as u64
+    }
+    var crcB: [4]u8
+    wire.WirePutU32LE(crcB[..], 0, crc)
+    let _cw = fs.pwrite(fd, w.pos, crcB[..])?
+    fs.fsync(fd)?
+    fs.close(fd)
+    fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
+
+    // Clear active doc slots & active buffers
+    for i in 0..g_srch.act_doc_count {
+        g_srch.doc_act_slot[g_srch.act_doc_id[i] as usize] = 0
+    }
+    srchResetActive()
+    let si = g_srch.seg_count
+    segMapFile(pathStr, segId, &mut g_srch.segs[si])?
+    g_srch.seg_count += 1
+    g_srch.total_disk_terms += outTerms
+    saveManifest()?
+}
+
+// Streaming K-way merge compaction across all mapped disk segments.
+// Drops tombstoned docs while preserving sorted order and unbounded dictionary size.
+func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !g_srch.has_dir { return }
+    if g_srch.act_doc_count > 0 {
+        SearchFlush()?
+    }
+    if g_srch.seg_count <= 1 { return }
+
+    let nSegs = g_srch.seg_count
+    let newSegId = g_srch.next_seg_id
+    g_srch.next_seg_id += 1
+    var oldIds: [64]u32
+    for s in 0..nSegs { oldIds[s] = g_srch.segs[s].segId }
+
+    var fname: [64]u8
+    let fnl = segFileName(newSegId, fname[..])
+    var fpath: [1200]u8
+    let fpl = segPath(fpath[..], fname[0..fnl])
+    let pathStr = fpath[0..fpl].as_str()
+    let fd = fs.open_rw(pathStr)?
+    fs.truncate(fd, 0)?
+    var w: SegWriter
+    w.fd = fd
+    var hdr: [64]u8
+    swWrite(&mut w, hdr[..])?
+    let postBase = swPos(&w)
+
+    // Also write side temp files for term/tri dirs so we use O(1) RAM regardless of term count.
+    var tdPath: [1200]u8
+    var tsPath: [1200]u8
+    var rdPath: [1200]u8
+    let tdl = segPath(tdPath[..], b"compact_td.tmp")
+    let tsl = segPath(tsPath[..], b"compact_ts.tmp")
+    let rdl = segPath(rdPath[..], b"compact_rd.tmp")
+    let tdFd = fs.open_rw(tdPath[0..tdl].as_str())?
+    let tsFd = fs.open_rw(tsPath[0..tsl].as_str())?
+    let rdFd = fs.open_rw(rdPath[0..rdl].as_str())?
+    defer fs.close(tdFd)
+    defer fs.close(tsFd)
+    defer fs.close(rdFd)
+    fs.truncate(tdFd, 0)?
+    fs.truncate(tsFd, 0)?
+    fs.truncate(rdFd, 0)?
+    var tdw: SegWriter; tdw.fd = tdFd
+    var tsw: SegWriter; tsw.fd = tsFd
+    var rdw: SegWriter; rdw.fd = rdFd
+
+    // 1. K-way merge term dictionaries
+    var tCur: [64]usize
+    var outTerms: u32 = 0
+    var strRelCur: u32 = 0
+    while true {
+        var bestSeg: i32 = -1
+        for s in 0..nSegs {
+            if tCur[s] >= (g_srch.segs[s].termCount as usize) { continue }
+            if bestSeg < 0 || srchBytesCmp(segTermAt(s, tCur[s]), segTermAt(bestSeg as usize, tCur[bestSeg as usize])) < 0 {
+                bestSeg = s as i32
+            }
+        }
+        if bestSeg < 0 { break }
+        let bs = bestSeg as usize
+        let term = segTermAt(bs, tCur[bs])
+        var matchSegs: [64]usize
+        var nMatch: usize = 0
+        for s in 0..nSegs {
+            if tCur[s] < (g_srch.segs[s].termCount as usize) && srchBytesEq(segTermAt(s, tCur[s]), term) {
+                matchSegs[nMatch] = s
+                nMatch += 1
+            }
+        }
+        // Merge live postings across matching segments in ascending doc_id order.
+        let preRel = (swPos(&w) - postBase) as u32
+        var curP: [64]usize
+        var remDf: [64]usize
+        var curDoc: [64]u64
+        var curTf: [64]u64
+        var hasDoc: [64]bool
+        for mi in 0..nMatch {
+            let s = matchSegs[mi]
+            let data = g_srch.segs[s].data
+            let ent = (g_srch.segs[s].termDirOff as usize) + tCur[s] * 16
+            curP[mi] = (g_srch.segs[s].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+            remDf[mi] = wire.WireGetU32LE(data, ent + 12) as usize
+            if remDf[mi] > 0 {
+                var dDelta: u64 = 0
+                var tf: u64 = 0
+                curP[mi] = getVarint(data, curP[mi], &mut dDelta)
+                curP[mi] = getVarint(data, curP[mi], &mut tf)
+                curDoc[mi] = dDelta
+                curTf[mi] = tf
+                hasDoc[mi] = true
+            }
+            tCur[s] += 1
+        }
+        var outDf: u32 = 0
+        var prevDoc: u64 = 0
+        while true {
+            var pick: i32 = -1
+            var pickDoc: u64 = 0
+            for mi in 0..nMatch {
+                if !hasDoc[mi] { continue }
+                if pick < 0 || curDoc[mi] < pickDoc {
+                    pick = mi as i32
+                    pickDoc = curDoc[mi]
+                }
+            }
+            if pick < 0 { break }
+            let pm = pick as usize
+            let ps = matchSegs[pm]
+            let pdata = g_srch.segs[ps].data
+            let tf = curTf[pm]
+            let live = (pickDoc as usize) < SRC_MAX_DOCS && g_srch.doc_live[pickDoc as usize] == 1
+            if live {
+                swPutVarint(&mut w, pickDoc - prevDoc)?
+                prevDoc = pickDoc
+                swPutVarint(&mut w, tf)?
+            }
+            for _j in 0..(tf as usize) {
+                var pDelta: u64 = 0
+                curP[pm] = getVarint(pdata, curP[pm], &mut pDelta)
+                if live { swPutVarint(&mut w, pDelta)? }
+            }
+            if live { outDf += 1 }
+            remDf[pm] -= 1
+            if remDf[pm] > 0 {
+                var dDelta: u64 = 0
+                var ntf: u64 = 0
+                curP[pm] = getVarint(pdata, curP[pm], &mut dDelta)
+                curP[pm] = getVarint(pdata, curP[pm], &mut ntf)
+                curDoc[pm] += dDelta
+                curTf[pm] = ntf
+            } else {
+                hasDoc[pm] = false
+            }
+        }
+        if outDf > 0 {
+            swWrite(&mut tsw, term)?
+            swPutU32(&mut tdw, strRelCur)?
+            swPutU16(&mut tdw, term.len as u16)?
+            swPutU16(&mut tdw, 0)?
+            swPutU32(&mut tdw, preRel)?
+            swPutU32(&mut tdw, outDf)?
+            strRelCur += term.len as u32
+            outTerms += 1
+        }
+    }
+
+    // 2. K-way merge trigram dictionaries
+    var rCur: [64]usize
+    var outTris: u32 = 0
+    while true {
+        var bestSeg: i32 = -1
+        var bestKey: u32 = 0
+        for s in 0..nSegs {
+            if rCur[s] >= (g_srch.segs[s].triCount as usize) { continue }
+            let ent = (g_srch.segs[s].triDirOff as usize) + rCur[s] * 16
+            let key = wire.WireGetU32LE(g_srch.segs[s].data, ent)
+            if bestSeg < 0 || key < bestKey { bestSeg = s as i32; bestKey = key }
+        }
+        if bestSeg < 0 { break }
+        let preRel = (swPos(&w) - postBase) as u32
+        var matchSegs: [64]usize
+        var nMatch: usize = 0
+        var curP: [64]usize
+        var remDf: [64]usize
+        var curDoc: [64]u64
+        var hasDoc: [64]bool
+        for s in 0..nSegs {
+            if rCur[s] >= (g_srch.segs[s].triCount as usize) { continue }
+            let data = g_srch.segs[s].data
+            let ent = (g_srch.segs[s].triDirOff as usize) + rCur[s] * 16
+            if wire.WireGetU32LE(data, ent) != bestKey { continue }
+            let mi = nMatch
+            nMatch += 1
+            matchSegs[mi] = s
+            curP[mi] = (g_srch.segs[s].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
+            remDf[mi] = wire.WireGetU32LE(data, ent + 8) as usize
+            if remDf[mi] > 0 {
+                var dDelta: u64 = 0
+                curP[mi] = getVarint(data, curP[mi], &mut dDelta)
+                curDoc[mi] = dDelta
+                hasDoc[mi] = true
+            }
+            rCur[s] += 1
+        }
+        var outDf: u32 = 0
+        var prevDoc: u64 = 0
+        var hasPrev = false
+        while true {
+            var pick: i32 = -1
+            var pickDoc: u64 = 0
+            for mi in 0..nMatch {
+                if !hasDoc[mi] { continue }
+                if pick < 0 || curDoc[mi] < pickDoc { pick = mi as i32; pickDoc = curDoc[mi] }
+            }
+            if pick < 0 { break }
+            let pm = pick as usize
+            let ps = matchSegs[pm]
+            let pdata = g_srch.segs[ps].data
+            if (pickDoc as usize) < SRC_MAX_DOCS && g_srch.doc_live[pickDoc as usize] == 1 {
+                if !hasPrev || pickDoc != prevDoc {
+                    swPutVarint(&mut w, pickDoc - prevDoc)?
+                    prevDoc = pickDoc
+                    hasPrev = true
+                    outDf += 1
+                }
+            }
+            remDf[pm] -= 1
+            if remDf[pm] > 0 {
+                var dDelta: u64 = 0
+                curP[pm] = getVarint(pdata, curP[pm], &mut dDelta)
+                curDoc[pm] += dDelta
+            } else {
+                hasDoc[pm] = false
+            }
+        }
+        if outDf > 0 {
+            swPutU32(&mut rdw, bestKey)?
+            swPutU32(&mut rdw, preRel)?
+            swPutU32(&mut rdw, outDf)?
+            swPutU32(&mut rdw, 0)?
+            outTris += 1
+        }
+    }
+
+    // 3. Copy term strings from temp file
+    swFlush(&mut tsw)?
+    swFlush(&mut tdw)?
+    swFlush(&mut rdw)?
+    let termStrBase = swPos(&w)
+    var rp: u64 = 0
+    while rp < tsw.pos {
+        var chunk = (tsw.pos - rp) as usize
+        if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
+        let nr = fs.pread(tsFd, rp, g_srch.norm_buf[0..chunk])?
+        if nr == 0 { break }
+        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        rp += nr as u64
+    }
+
+    // 4. K-way merge live doc raw texts & doc directory
+    let textBase = swPos(&w)
+    var ddPath: [1200]u8
+    let ddl = segPath(ddPath[..], b"compact_dd.tmp")
+    let ddFd = fs.open_rw(ddPath[0..ddl].as_str())?
+    defer fs.close(ddFd)
+    fs.truncate(ddFd, 0)?
+    var ddw: SegWriter; ddw.fd = ddFd
+    var dCur: [64]usize
+    var liveDocsOut: u32 = 0
+    var textRelCur: u32 = 0
+    while true {
+        var pickSeg: i32 = -1
+        var pickDoc: u32 = 0
+        for s in 0..nSegs {
+            if dCur[s] >= (g_srch.segs[s].docCount as usize) { continue }
+            let ent = (g_srch.segs[s].docDirOff as usize) + dCur[s] * 24
+            let d = wire.WireGetU32LE(g_srch.segs[s].data, ent)
+            if pickSeg < 0 || d < pickDoc { pickSeg = s as i32; pickDoc = d }
+        }
+        if pickSeg < 0 { break }
+        let s = pickSeg as usize
+        let data = g_srch.segs[s].data
+        let ent = (g_srch.segs[s].docDirOff as usize) + dCur[s] * 24
+        dCur[s] += 1
+        if (pickDoc as usize) < SRC_MAX_DOCS && g_srch.doc_live[pickDoc as usize] == 1 {
+            let dlen = wire.WireGetU32LE(data, ent + 4)
+            let extId = wire.WireGetU64LE(data, ent + 8)
+            let trel = wire.WireGetU32LE(data, ent + 16) as usize
+            let tlen = wire.WireGetU32LE(data, ent + 20)
+            let off = (g_srch.segs[s].textBase as usize) + trel
+            swWrite(&mut w, data[off..off + (tlen as usize)])?
+            swPutU32(&mut ddw, pickDoc)?
+            swPutU32(&mut ddw, dlen)?
+            swPutU64(&mut ddw, extId)?
+            swPutU32(&mut ddw, textRelCur)?
+            swPutU32(&mut ddw, tlen)?
+            textRelCur += tlen
+            liveDocsOut += 1
+        }
+    }
+    swFlush(&mut ddw)?
+
+    // 5. Append doc dir, term dir, tri dir
+    let docDirOff = swPos(&w)
+    rp = 0
+    while rp < ddw.pos {
+        var chunk = (ddw.pos - rp) as usize
+        if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
+        let nr = fs.pread(ddFd, rp, g_srch.norm_buf[0..chunk])?
+        if nr == 0 { break }
+        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        rp += nr as u64
+    }
+    let termDirOff = swPos(&w)
+    rp = 0
+    while rp < tdw.pos {
+        var chunk = (tdw.pos - rp) as usize
+        if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
+        let nr = fs.pread(tdFd, rp, g_srch.norm_buf[0..chunk])?
+        if nr == 0 { break }
+        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        rp += nr as u64
+    }
+    let triDirOff = swPos(&w)
+    rp = 0
+    while rp < rdw.pos {
+        var chunk = (rdw.pos - rp) as usize
+        if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
+        let nr = fs.pread(rdFd, rp, g_srch.norm_buf[0..chunk])?
+        if nr == 0 { break }
+        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        rp += nr as u64
+    }
+    swFlush(&mut w)?
+
+    // Header + CRC-32C footer
+    wire.WirePutU32LE(hdr[..], 0, SEG_MAGIC)
+    wire.WirePutU32LE(hdr[..], 4, liveDocsOut)
+    wire.WirePutU32LE(hdr[..], 8, outTerms)
+    wire.WirePutU32LE(hdr[..], 12, outTris)
+    wire.WirePutU64LE(hdr[..], 16, docDirOff)
+    wire.WirePutU64LE(hdr[..], 24, termDirOff)
+    wire.WirePutU64LE(hdr[..], 32, triDirOff)
+    wire.WirePutU64LE(hdr[..], 40, termStrBase)
+    wire.WirePutU64LE(hdr[..], 48, textBase)
+    wire.WirePutU64LE(hdr[..], 56, postBase)
+    let _hw = fs.pwrite(fd, 0, hdr[..])?
+    var crc: u32 = 0
+    rp = 0
+    while rp < w.pos {
+        var chunk = (w.pos - rp) as usize
+        if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
+        let nr = fs.pread(fd, rp, w.buf[0..chunk])?
+        if nr == 0 { fail SearchErr.Io }
+        crc = wire.WireCrcExtend(crc, w.buf[0..nr])
+        rp += nr as u64
+    }
+    var crcB: [4]u8
+    wire.WirePutU32LE(crcB[..], 0, crc)
+    let _cw = fs.pwrite(fd, w.pos, crcB[..])?
+    fs.fsync(fd)?
+    fs.close(fd)
+
+    // Unlink temp files
+    fs.unlink(tdPath[0..tdl].as_str())
+    fs.unlink(tsPath[0..tsl].as_str())
+    fs.unlink(rdPath[0..rdl].as_str())
+    fs.unlink(ddPath[0..ddl].as_str())
+
+    // Swap segments atomically via manifest.dsm
+    var newSeg: DiskSeg
+    segMapFile(pathStr, newSegId, &mut newSeg)?
+    for s in 0..nSegs { segUnmap(&mut g_srch.segs[s]) }
+    g_srch.segs[0] = newSeg
+    g_srch.seg_count = 1
+    g_srch.total_disk_terms = outTerms as usize
+    saveManifest()?
+    for s in 0..nSegs {
+        var oname: [64]u8
+        let onl = segFileName(oldIds[s], oname[..])
+        var opath: [1200]u8
+        let opl = segPath(opath[..], oname[0..onl])
+        fs.unlink(opath[0..opl].as_str())
+    }
+}
+
+func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    SearchClose()
+    fs.mkdir_all(dir)?
+    let db = str.as_bytes(dir)
+    if db.len == 0 || db.len > g_srch.dir_buf.len - 64 { fail SearchErr.BadPath }
+    g_srch.dir_len = srchCopy(g_srch.dir_buf[..], 0, db)
+    g_srch.has_dir = true
+
+    var mp: [1200]u8
+    let ml = segPath(mp[..], b"manifest.dsm")
+    let opened = fs.open_ro(mp[0..ml].as_str())
+    if opened.err == 2 { return }
+    let fd = opened?
+    defer fs.close(fd)
+    let sz = fs.fsize(fd)? as usize
+    if sz < 24 || sz > g_srch.norm_buf.len { fail SearchErr.Corrupt }
+    var off: usize = 0
+    while off < sz {
+        let nr = fs.pread(fd, off as u64, g_srch.norm_buf[off..sz])?
+        if nr == 0 { fail SearchErr.Corrupt }
+        off += nr
+    }
+    let m = g_srch.norm_buf[0..sz]
+    if wire.WireGetU32LE(m, 0) != MAN_MAGIC || wire.WireCrc(m[0..sz - 4]) != wire.WireGetU32LE(m, sz - 4) {
+        fail SearchErr.Corrupt
+    }
+    g_srch.next_seg_id = wire.WireGetU32LE(m, 4)
+    g_srch.doc_next_id = wire.WireGetU32LE(m, 8)
+    let sc = wire.WireGetU32LE(m, 12) as usize
+    if sc > SRC_MAX_SEGS || 16 + sc * 4 + 4 > sz - 4 { fail SearchErr.Corrupt }
+    var p: usize = 16
+    for i in 0..sc {
+        let sid = wire.WireGetU32LE(m, p)
+        p += 4
+        var fname: [64]u8
+        let fnl = segFileName(sid, fname[..])
+        var fpath: [1200]u8
+        let fpl = segPath(fpath[..], fname[0..fnl])
+        segMapFile(fpath[0..fpl].as_str(), sid, &mut g_srch.segs[i])?
+        g_srch.total_disk_terms += g_srch.segs[i].termCount as usize
+    }
+    g_srch.seg_count = sc
+    let tombs = wire.WireGetU32LE(m, p) as usize
+    p += 4
+    // Rebuild doc registry from mapped segments then apply tombstones
+    for s in 0..sc {
+        let data = g_srch.segs[s].data
+        let base = g_srch.segs[s].docDirOff as usize
+        for di in 0..(g_srch.segs[s].docCount as usize) {
+            let ent = base + di * 24
+            let d = wire.WireGetU32LE(data, ent) as usize
+            if d < SRC_MAX_DOCS {
+                let dlen = wire.WireGetU32LE(data, ent + 4)
+                let extId = wire.WireGetU64LE(data, ent + 8)
+                if g_srch.doc_live[d] == 0 {
+                    g_srch.doc_live[d] = 1
+                    g_srch.doc_len[d] = dlen
+                    g_srch.doc_ext_id[d] = extId
+                    let slot = srchHashU64(extId, SRC_EXT_HASH - 1)
+                    g_srch.ext_next[d] = g_srch.ext_head[slot]
+                    g_srch.ext_head[slot] = (d + 1) as u32
+                    g_srch.live_docs += 1
+                    g_srch.total_tokens += dlen as u64
+                }
+            }
+        }
+    }
+    for _t in 0..tombs {
+        if p + 4 > sz - 4 { break }
+        let td = wire.WireGetU32LE(m, p) as usize
+        p += 4
+        if td < SRC_MAX_DOCS && g_srch.doc_live[td] == 1 {
+            g_srch.doc_live[td] = 2
+            if g_srch.live_docs > 0 { g_srch.live_docs -= 1 }
+            let dl = g_srch.doc_len[td] as u64
+            if g_srch.total_tokens >= dl { g_srch.total_tokens -= dl }
+            else { g_srch.total_tokens = 0 }
+        }
+    }
+}
+
+func SearchSaveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !g_srch.has_dir { return }
+    saveManifest()?
+}
+
+func SearchClose() uses /fs:rw {
+    for i in 0..g_srch.seg_count {
+        segUnmap(&mut g_srch.segs[i])
+    }
+    SearchReset()
+}

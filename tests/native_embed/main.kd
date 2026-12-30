@@ -1,0 +1,78 @@
+// Pure-Kuda end-to-end test for deltadb.embed (no deltadbd, no network, no Raft).
+pkg main
+
+import (
+    deltadb.embed
+    deltadb.storage
+    deltadb.search
+    std.text
+)
+
+func main() -> void ! (embed.EmbedErr | search.SearchErr | Errno) uses /fs:rw, /io/stdout:wo {
+    // 1. Pure in-memory mode
+    var mem = embed.OpenMemory()
+    embed.Put(&mut mem, b"app", b"deltadb")?
+    var out: [256]u8
+    let gn = embed.Get(&mem, b"app", out[..])
+    assert(gn == 7 && text.Equal(out[0..gn], b"deltadb"))
+    assert(embed.IndexDoc(&mut mem, 1, b"local embedded search without server") >= 0)
+    var ids: [8]u64
+    var scs: [8]f32
+    assert(embed.Search(b"embedded search", 5, ids[..], scs[..]) == 1 && ids[0] == 1)
+    embed.Close(&mut mem)
+    println("[1/2] OK embed_memory")
+
+    // 2. Persistent mode across Checkpoint -> Close -> Open
+    let dir = "/tmp/ddb-embed-test"
+    var db = embed.Open(dir)?
+    embed.Put(&mut db, b"greeting", b"hello embedded")?
+    let tid = embed.CreateTable(&mut db, b"notes")?
+    let _c0 = embed.AddCol(&mut db, tid, b"id", storage.COL_INT, true, true)?
+    let _c1 = embed.AddCol(&mut db, tid, b"title", storage.COL_TEXT, true, false)?
+    let r0 = embed.InsertRow(&mut db, tid, 42)?
+    embed.SetCell(&mut db, r0, 0, b"42")?
+    embed.SetCell(&mut db, r0, 1, b"Pure Kuda Search")?
+
+    assert(embed.IndexDoc(&mut db, 42, b"Caf\xc3\xa9 pure kuda embedded search engine") >= 0)
+    assert(embed.IndexDoc(&mut db, 43, b"unrelated image rendering pipeline") >= 0)
+
+    var c42: [32]u8
+    var c43: [32]u8
+    for i in 0..32 { c42[i] = 15; c43[i] = 1 }
+    embed.PutVector(&mut db, 42, c42[..], 1.0f32, 1)
+    embed.PutVector(&mut db, 43, c43[..], 1.0f32, 1)
+
+    embed.Checkpoint(&mut db)?
+    embed.Close(&mut db)
+
+    // Reopen from disk and verify ALL 4 models survived identically.
+    var db2 = embed.Open(dir)?
+    let gn2 = embed.Get(&db2, b"greeting", out[..])
+    assert(gn2 == 14 && text.Equal(out[0..gn2], b"hello embedded"))
+
+    let t2 = storage.TblFind(b"notes")
+    assert(t2 >= 0 && embed.RowCount(t2) == 1)
+    var rows: [8]u32
+    assert(embed.SelectEq(t2, 0, b"42", rows[..]) == 1)
+    let cn = embed.GetCell(t2, rows[0] as i32, 1, out[..])
+    assert(cn == 16 && text.Equal(out[0..cn], b"Pure Kuda Search"))
+
+    assert(embed.Search(b"caf\xc3\xa9", 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    assert(embed.SearchPhrase(b"embedded search engine", 0, 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    assert(embed.SearchSubstring(b"embed", false, 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    assert(embed.SearchRegex(b"kuda [a-z]+ search", false, 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    let hlen = embed.Highlight(42, b"embedded", b"<b>", b"</b>", 200, out[..])
+    assert(hlen > 0 && search.SimdFindSub(out[0..hlen], b"<b>embedded</b>") >= 0)
+
+    var qlut: [512]f32
+    for d in 0..32 {
+        for j in 0..16 { qlut[d * 16 + j] = (j as f32) - 7.5f32 }
+    }
+    var vids: [4]u32
+    var vscs: [4]f32
+    assert(embed.SearchVector(qlut[..], 0, vids[..], vscs[..]) == 2 && vids[0] == 42)
+    assert(embed.SearchHybrid(b"search", qlut[..], 0, 2, 60.0f32, ids[..], scs[..]) == 2 && ids[0] == 42)
+    embed.Close(&mut db2)
+    println("[2/2] OK embed_persistent_restart_all_4_models")
+    println("NATIVE_EMBED_OK")
+}

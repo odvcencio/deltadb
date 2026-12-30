@@ -1,0 +1,268 @@
+// Trigram inverted index for substring & Thompson-NFA regex acceleration.
+pkg search
+
+func triPack(b0: u8, b1: u8, b2: u8) -> u32 {
+    return (b0 as u32) | ((b1 as u32) << 8u32) | ((b2 as u32) << 16u32)
+}
+
+func triHashKey(k: u32) -> usize {
+    let x = (k ^ (k >> 16u32)) * 0x45d9f3bu32
+    return ((x ^ (x >> 16u32)) as usize) & (SRC_TRI_HASH - 1)
+}
+
+func triFindActive(key: u32, create: bool) -> i32 {
+    let slot = triHashKey(key)
+    var link = g_srch.tri_head[slot]
+    while link != 0 {
+        let idx = (link - 1) as usize
+        if g_srch.tri_key[idx] == key { return idx as i32 }
+        link = g_srch.tri_next[idx]
+    }
+    if !create || g_srch.tri_count >= SRC_MAX_TRIS { return -1 }
+    let id = g_srch.tri_count
+    g_srch.tri_count += 1
+    g_srch.tri_key[id] = key
+    g_srch.tri_df[id] = 0
+    g_srch.tri_post_head[id] = 0
+    g_srch.tri_post_tail[id] = 0
+    g_srch.tri_next[id] = g_srch.tri_head[slot]
+    g_srch.tri_head[slot] = (id + 1) as u32
+    return id as i32
+}
+
+func triSeenInsert(key: u32, gen: u32) -> bool {
+    var slot = ((key * 2654435761u32) >> 16u32) as usize
+    for _p in 0..32 {
+        let s = slot & 65535
+        if g_srch.tri_seen_mark[s] != gen {
+            g_srch.tri_seen_mark[s] = gen
+            g_srch.tri_seen_key[s] = key
+            return true
+        }
+        if g_srch.tri_seen_key[s] == key { return false }
+        slot += 1
+    }
+    return false
+}
+
+func triIndexDoc(docId: u32, normBytes: []u8) {
+    if normBytes.len < 3 { return }
+    g_srch.tri_seen_gen += 1
+    let gen = g_srch.tri_seen_gen
+    var i: usize = 0
+    while i + 3 <= normBytes.len {
+        let key = triPack(normBytes[i], normBytes[i + 1], normBytes[i + 2])
+        if triSeenInsert(key, gen) {
+            let tidx = triFindActive(key, true)
+            if tidx >= 0 && g_srch.tri_post_used + 1 < SRC_MAX_TRI_POSTS {
+                let tu = tidx as usize
+                let tail = g_srch.tri_post_tail[tu]
+                if tail == 0 || g_srch.tri_doc[(tail - 1) as usize] != docId {
+                    g_srch.tri_post_used += 1
+                    let node = g_srch.tri_post_used as u32
+                    let ni = (node - 1) as usize
+                    g_srch.tri_doc[ni] = docId
+                    g_srch.tri_post_next[ni] = 0
+                    if tail == 0 {
+                        g_srch.tri_post_head[tu] = node
+                    } else {
+                        g_srch.tri_post_next[(tail - 1) as usize] = node
+                    }
+                    g_srch.tri_post_tail[tu] = node
+                    g_srch.tri_df[tu] += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func triTotalDf(key: u32) -> u32 {
+    var df: u32 = 0
+    let tidx = triFindActive(key, false)
+    if tidx >= 0 { df += g_srch.tri_df[tidx as usize] }
+    for si in 0..g_srch.seg_count {
+        df += segTriDf(si, key)
+    }
+    return df
+}
+
+func triCollectDocs(key: u32, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let tidx = triFindActive(key, false)
+    if tidx >= 0 {
+        var cur = g_srch.tri_post_head[tidx as usize]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            let d = g_srch.tri_doc[idx]
+            if g_srch.doc_live[d as usize] == 1 && g_srch.cand_mark[d as usize] != gen {
+                g_srch.cand_mark[d as usize] = gen
+                if count[0] < outDocs.len { outDocs[count[0]] = d; count[0] += 1 }
+            }
+            cur = g_srch.tri_post_next[idx]
+        }
+    }
+    for si in 0..g_srch.seg_count {
+        segCollectTriDocs(si, key, outDocs, count, gen)
+    }
+}
+
+func triMarkDocs(key: u32, gen: u32) {
+    let tidx = triFindActive(key, false)
+    if tidx >= 0 {
+        var cur = g_srch.tri_post_head[tidx as usize]
+        while cur != 0 {
+            let idx = (cur - 1) as usize
+            let d = g_srch.tri_doc[idx]
+            if g_srch.doc_live[d as usize] == 1 {
+                g_srch.cand_mark[d as usize] = gen
+            }
+            cur = g_srch.tri_post_next[idx]
+        }
+    }
+    for si in 0..g_srch.seg_count {
+        segMarkTriDocs(si, key, gen)
+    }
+}
+
+// Intersects all trigrams of normSub, starting with the rarest posting list.
+func triIntersectQuery(normSub: []u8, mut outDocs: []mut u32) -> usize {
+    if normSub.len < 3 { return 0 }
+    var keys: [64]u32
+    var nKeys: usize = 0
+    var i: usize = 0
+    while i + 3 <= normSub.len && nKeys < 64 {
+        let key = triPack(normSub[i], normSub[i + 1], normSub[i + 2])
+        var dup = false
+        for j in 0..nKeys { if keys[j] == key { dup = true; break } }
+        if !dup { keys[nKeys] = key; nKeys += 1 }
+        i += 1
+    }
+    if nKeys == 0 { return 0 }
+    var bestIdx: usize = 0
+    var bestDf = triTotalDf(keys[0])
+    if bestDf == 0 { return 0 }
+    for j in 1..nKeys {
+        let df = triTotalDf(keys[j])
+        if df == 0 { return 0 }
+        if df < bestDf { bestDf = df; bestIdx = j }
+    }
+    g_srch.cand_gen += 1
+    let seedGen = g_srch.cand_gen
+    var count: usize = 0
+    triCollectDocs(keys[bestIdx], outDocs, &mut count, seedGen)
+    for j in 0..nKeys {
+        if j == bestIdx || count == 0 { continue }
+        g_srch.cand_gen += 1
+        let mGen = g_srch.cand_gen
+        triMarkDocs(keys[j], mGen)
+        var kept: usize = 0
+        for ci in 0..count {
+            let d = outDocs[ci]
+            if g_srch.cand_mark[d as usize] == mGen {
+                outDocs[kept] = d
+                kept += 1
+            }
+        }
+        count = kept
+    }
+    return count
+}
+
+func srchCollectAllLive(mut outDocs: []mut u32) -> usize {
+    var count: usize = 0
+    let lim = g_srch.doc_next_id as usize
+    for d in 0..lim {
+        if g_srch.doc_live[d] == 1 && count < outDocs.len {
+            outDocs[count] = d as u32
+            count += 1
+        }
+    }
+    return count
+}
+
+func SearchSubstring(needle: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if g_srch.live_docs == 0 || needle.len == 0 || k == 0 { return 0 }
+    var normNeed: [256]u8
+    let nl = NormalizeUtf8(needle, normNeed[..])
+    var cCount: usize = 0
+    if nl >= 3 {
+        cCount = triIntersectQuery(normNeed[0..nl], g_srch.cand_docs[..])
+    } else {
+        cCount = srchCollectAllLive(g_srch.cand_docs[..])
+    }
+    g_srch.last_candidates = cCount
+    g_srch.score_gen += 1
+    var matched: usize = 0
+    for ci in 0..cCount {
+        let d = g_srch.cand_docs[ci]
+        let tlen = srchGetDocTextSlice(d, g_srch.doc_tmp[..])
+        if tlen == 0 { continue }
+        var pos: i64 = -1
+        if caseSensitive {
+            pos = SimdFindSub(g_srch.doc_tmp[0..tlen], needle)
+        } else {
+            let dn = NormalizeUtf8(g_srch.doc_tmp[0..tlen], g_srch.norm_buf[..])
+            pos = SimdFindSub(g_srch.norm_buf[0..dn], normNeed[0..nl])
+        }
+        if pos >= 0 {
+            let sc = 1.0f32 + 1.0f32 / (1.0f32 + ((pos as f32) * 0.01f32))
+            g_srch.score_mark[d as usize] = g_srch.score_gen
+            g_srch.score_acc[d as usize] = sc
+            if matched < g_srch.sort_idx.len {
+                g_srch.sort_idx[matched] = d
+                matched += 1
+            }
+        }
+    }
+    return srchEmitTopK(matched, k, outExtIds, outScores)
+}
+
+func SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if g_srch.live_docs == 0 || pattern.len == 0 || k == 0 { return 0 }
+    var prog: RegexProg
+    if !RegexCompile(pattern, caseInsensitive, &mut prog) { return 0 }
+    var plan: RegexLitPlan
+    RegexPlanTrigrams(pattern, caseInsensitive, &mut plan)
+
+    var cCount: usize = 0
+    if plan.canPrune {
+        g_srch.excl_gen += 1
+        let seenGen = g_srch.excl_gen
+        for bi in 0..plan.nBranches {
+            let off = bi * RX_MAX_LIT_LEN
+            let llen = plan.litLen[bi]
+            let bn = triIntersectQuery(plan.lits[off..off + llen], g_srch.branch_buf[..])
+            for j in 0..bn {
+                let d = g_srch.branch_buf[j]
+                if g_srch.excl_mark[d as usize] != seenGen {
+                    g_srch.excl_mark[d as usize] = seenGen
+                    if cCount < g_srch.cand_docs.len {
+                        g_srch.cand_docs[cCount] = d
+                        cCount += 1
+                    }
+                }
+            }
+        }
+    } else {
+        cCount = srchCollectAllLive(g_srch.cand_docs[..])
+    }
+    g_srch.last_candidates = cCount
+    g_srch.score_gen += 1
+    var matched: usize = 0
+    for ci in 0..cCount {
+        let d = g_srch.cand_docs[ci]
+        let tlen = srchGetDocTextSlice(d, g_srch.doc_tmp[..])
+        if tlen == 0 { continue }
+        let m = RegexFindSpan(&prog, g_srch.doc_tmp[0..tlen], 0)
+        if m.found {
+            let sc = 1.0f32 + 1.0f32 / (1.0f32 + ((m.start as f32) * 0.01f32))
+            g_srch.score_mark[d as usize] = g_srch.score_gen
+            g_srch.score_acc[d as usize] = sc
+            if matched < g_srch.sort_idx.len {
+                g_srch.sort_idx[matched] = d
+                matched += 1
+            }
+        }
+    }
+    return srchEmitTopK(matched, k, outExtIds, outScores)
+}
