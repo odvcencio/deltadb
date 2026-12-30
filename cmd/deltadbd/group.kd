@@ -46,7 +46,7 @@ func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
         p += 1
     }
     var end = p
-    while end < s.len && s[end] > 32 && s[end] != 59 {
+    while end < s.len && s[end] > 32 && s[end] != 59 && s[end] != 40 {
         end += 1
     }
     let verb = s[p..end]
@@ -62,7 +62,7 @@ func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
     if s.len + 2 > GROUP_LIMIT {
         return 0
     }
-    if wire.PgwEq(verb, b"insert") || wire.PgwEq(verb, b"update") || wire.PgwEq(verb, b"delete") {
+    if wire.PgwEq(verb, b"insert") || wire.PgwEq(verb, b"update") || wire.PgwEq(verb, b"delete") || wire.PgwEq(verb, b"vec_upsert") {
         return s.len + 2
     }
     return 0
@@ -225,13 +225,7 @@ func commitMulti(lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | stor
                 synced?
             }
             storage.TblRelease()
-            if stagedVectors {
-                let vp = persistVectors(data)
-                if vp.err != 0 {
-                    halted = true
-                    vp?
-                }
-            }
+            stagedVectors = false
         } else {
             storage.TblRelease()
         }
@@ -318,12 +312,14 @@ func groupRequest(id: usize, s: []u8, reserve: usize, lock: chan<u8>, gate: chan
     atomic.store_i64(&mut ready[id], 1)
     let permit = <-gate
     let token = <-lock
+    beginWriteSeq()
     if atomic.load_i64(&ready[id]) == 1 {
         flushGroup(id, lock)
     }
     assert(atomic.load_i64(&ready[id]) == 2)
     let n = copyAt(out, 0, inbox[id].output[0..inbox[id].reply])
     atomic.store_i64(&mut ready[id], 0)
+    endWriteSeq()
     lock <- token
     gate <- permit
     return n

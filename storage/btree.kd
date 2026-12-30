@@ -217,12 +217,22 @@ func btInternalChildIdx(intIdx: usize, key: i64, row: u32) -> usize {
 func btFindLeaf(t: usize, key: i64, row: u32) -> u32 {
     var cur = btrees.root[t]
     if cur == 0 { return 0 }
-    if btrees.root_is_leaf[t] { return cur }
-    while true {
+    if btrees.root_is_leaf[t] {
+        if (cur as usize) > BT_MAX_LEAVES { return 0 }
+        return cur
+    }
+    var steps: usize = 0
+    while steps < 16 {
+        steps += 1
+        if cur == 0 || (cur as usize) > BT_MAX_INTERNALS { return 0 }
         let idx = (cur - 1) as usize
+        let cnt = btrees.i_count[idx] as usize
+        if cnt > BT_ORDER { return 0 }
         let slot = btInternalChildIdx(idx, key, row)
+        if slot > cnt { return 0 }
         let child = btrees.i_child[idx * BT_CHILD_CAP + slot]
         if btrees.i_leaf_parent[idx] {
+            if child == 0 || (child as usize) > BT_MAX_LEAVES { return 0 }
             return child
         }
         cur = child
@@ -581,13 +591,16 @@ func BTreeRange(tree: i32, lo: i64, openLo: bool, hi: i64, openHi: bool, hasLo: 
         var pos: usize = 0
         if hasLo {
             lf = btFindLeaf(t, lo, 0)
-            if lf == 0 { return 0 }
+            if lf == 0 || (lf as usize) > BT_MAX_LEAVES { return 0 }
             pos = btLeafLowerBound((lf - 1) as usize, lo, 0)
         }
-        while lf != 0 && emitted < cap {
+        var leafSteps: usize = 0
+        while lf != 0 && (lf as usize) <= BT_MAX_LEAVES && emitted < cap && leafSteps < BT_MAX_LEAVES {
+            leafSteps += 1
             let idx = (lf - 1) as usize
             let base = idx * BT_ORDER
             let n = btrees.l_count[idx] as usize
+            if n > BT_ORDER { return emitted }
             while pos < n && emitted < cap {
                 let k = btrees.l_keys[base + pos]
                 if hasHi && (k > hi || (openHi && k == hi)) { return emitted }
@@ -609,14 +622,18 @@ func BTreeRange(tree: i32, lo: i64, openLo: bool, hi: i64, openHi: bool, hasLo: 
 
     // Descending scan via prev leaf pointers.
     var lf = btrees.last_leaf[t]
-    if lf == 0 { return 0 }
+    if lf == 0 || (lf as usize) > BT_MAX_LEAVES { return 0 }
     var pos: usize = btrees.l_count[lf - 1] as usize
+    if pos > BT_ORDER { return 0 }
     if hasHi {
         lf = btFindLeaf(t, hi, 0xffffffffu32)
-        if lf == 0 { return 0 }
+        if lf == 0 || (lf as usize) > BT_MAX_LEAVES { return 0 }
         pos = btLeafLowerBound((lf - 1) as usize, hi, 0xffffffffu32)
+        if pos > BT_ORDER { return 0 }
     }
-    while lf != 0 && emitted < cap {
+    var leafSteps: usize = 0
+    while lf != 0 && (lf as usize) <= BT_MAX_LEAVES && emitted < cap && leafSteps < BT_MAX_LEAVES {
+        leafSteps += 1
         let idx = (lf - 1) as usize
         let base = idx * BT_ORDER
         while pos > 0 && emitted < cap {
@@ -633,7 +650,10 @@ func BTreeRange(tree: i32, lo: i64, openLo: bool, hi: i64, openHi: bool, hasLo: 
             }
         }
         lf = btrees.l_prev[idx]
-        if lf != 0 { pos = btrees.l_count[lf - 1] as usize }
+        if lf != 0 && (lf as usize) <= BT_MAX_LEAVES {
+            pos = btrees.l_count[lf - 1] as usize
+            if pos > BT_ORDER { return emitted }
+        }
     }
     return emitted
 }
@@ -652,10 +672,13 @@ func BTreeCountRange(tree: i32, lo: i64, openLo: bool, hi: i64, openHi: bool, ha
         pos = btLeafLowerBound((lf - 1) as usize, lo, 0)
     }
     var hits: u64 = 0
-    while lf != 0 {
+    var leafSteps: usize = 0
+    while lf != 0 && (lf as usize) <= BT_MAX_LEAVES && leafSteps < BT_MAX_LEAVES {
+        leafSteps += 1
         let idx = (lf - 1) as usize
         let base = idx * BT_ORDER
         let n = btrees.l_count[idx] as usize
+        if n > BT_ORDER { return hits }
         while pos < n {
             let k = btrees.l_keys[base + pos]
             if hasHi && (k > hi || (openHi && k == hi)) { return hits }

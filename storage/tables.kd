@@ -956,8 +956,11 @@ func TblGetCell(row: i32, cid: i32, mut dst: []mut u8) -> usize {
 func TblLookupPKReadOnly(tid: i32, pk: i64) -> i32 {
     if !tbl_valid(tid) { return -1 }
     var link = g_tbl.pk_head[pk_bucket(tid as u8, pk)]
-    while link != 0 {
+    var steps: usize = 0
+    while link != 0 && steps < 1024 {
+        steps += 1
         let r = (link as usize) - 1
+        if r >= TBL_MAX_ROWS { return -1 }
         if tbl_live(r, tid) && g_tbl.row_pk[r] == pk { return r as i32 }
         link = g_tbl.pk_next[r]
     }

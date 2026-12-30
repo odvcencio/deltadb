@@ -1205,6 +1205,55 @@ func search(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
     return selected(out,p,count as usize)
 }
 
+func searchFast(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
+    if !take(s,b"(") { fail StmtErr.Syntax; }
+    let mask = number(nextToken(s))?
+    if !take(s,b",") { fail StmtErr.Syntax; }
+    let k = number(nextToken(s))?
+    if k == 0 || k > 64 { fail StmtErr.BadValue; }
+    if !take(s,b",") { fail StmtErr.Syntax; }
+    let qsign = number(nextToken(s))?
+    if !take(s,b",") || !take(s,b"[") { fail StmtErr.Syntax; }
+    var n: usize = 0
+    while true {
+        if n >= 512 { fail StmtErr.BadValue; }
+        lut[n] = decimal(nextToken(s))?
+        n = n+1
+        if !take(s,b",") { break; }
+    }
+    if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
+    if n == 32 {
+        while n > 0 {
+            n = n-1
+            let weight = lut[n]
+            for j in 0..16 { lut[n*16+j] = weight*((j as f32)-7.5f32); }
+        }
+    } else if n != 512 { fail StmtErr.BadValue; }
+    var ids: [64]u32
+    var scores: [64]f32
+    let count = vector.VecScoreMipsFast(lut,qsign,mask,ids[0..k as usize],scores[0..k as usize])
+    var p = pairHeader(out,b"id",b"score")
+    for i in 0..count {
+        let start = p
+        p = beginRow(out,p,68,2)
+        p = numeric(out,p,ids[i] as u64)
+        var v = scores[i]
+        let offset = p
+        p = p+4
+        if v < 0.0f32 { out[p] = 45; p = p+1; v = -v; }
+        if !(v < 1.0e12f32) { fail StmtErr.BadValue; }
+        let scaled = (v*1000000.0f32+0.5f32) as u64
+        p = digits(out,p,scaled/1000000)
+        out[p] = 46
+        p = p+1
+        var d: u64 = 100000
+        while d > 0 { out[p] = (48+(scaled/d)%10) as u8; p = p+1; d = d/10; }
+        be(out,offset,p-offset-4)
+        be(out,start+1,p-start-1)
+    }
+    return selected(out,p,count as usize)
+}
+
 func track(tx: i32, kind: u8, hash: u64) -> void ! DbErr {
     if tx >= 0 && storage.TxReadTrack(tx,kind,0,hash) != 0 { fail DbErr.Full; }
 }
@@ -1544,6 +1593,10 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
         track(tx,3,0)?
         return search(s,out)?
     }
+    if take(s,b"vec_search_fast") {
+        track(tx,3,0)?
+        return searchFast(s,out)?
+    }
     if select {
         if take(s,b"version") {
             if !take(s,b"(") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
@@ -1774,17 +1827,21 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
         }
         if peerCount == 0 {
             let token = <-lock
+            beginWriteSeq()
             size = pgMessage(id,buf[0],buf[5..n+1],out)
             size = pgFinish(id,buf[0],size,out)
+            endWriteSeq()
             lock <- token
         } else {
             let permit = <-gate
             let token = <-lock
+            beginWriteSeq()
             let before = storage.WalDurableLSN()
             size = pgMessage(id,buf[0],buf[5..n+1],out)
             let done = settleProposal(lock,before)
             if done.err != 0 { size = queryError(id,done,out) }
             size = pgFinish(id,buf[0],size,out)
+            endWriteSeq()
             lock <- token
             gate <- permit
         }
@@ -1797,7 +1854,18 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
 // the permit was taken. Close the group after 16 admissions so a stream
 // of new readers cannot hold the permit indefinitely.
 @guarded
-var readers: i64
+var (
+    readers: i64
+    writeSeq: i64
+)
+
+func beginWriteSeq() {
+    atomic.add_i64(&mut writeSeq, 1)
+}
+
+func endWriteSeq() {
+    atomic.add_i64(&mut writeSeq, 1)
+}
 
 func beginRead(lock: chan<u8>) {
     while true {
@@ -1820,6 +1888,18 @@ func endRead(lock: chan<u8>) {
 }
 
 func pgTryFastRead(s: []u8, lock: chan<u8>, mut out: []mut u8) -> usize uses /clock:ro {
+    // Optimistic seqlock read: zero locks, zero channels, zero atomic RMWs.
+    let s1 = atomic.load_i64(&writeSeq)
+    if (s1 & 1) == 0 && !halted {
+        let n = pgFastRead(s,out)
+        let s2 = atomic.load_i64(&writeSeq)
+        if s1 == s2 && (s2 & 1) == 0 {
+            if n > 0 && n+6 <= out.len {
+                return copyAt(out,n,b"Z\x00\x00\x00\x05I")
+            }
+            return 0
+        }
+    }
     beginRead(lock)
     var n: usize = 0
     if !halted {
@@ -1909,17 +1989,21 @@ func respSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []
             var len: usize
             if peerCount == 0 {
                 let token = <-lock
+                beginWriteSeq()
                 if halted { len = wire.RespError(dst,b"storage failure") }
                 else { len = resp(buf[p..size],&cmd,dst) }
+                endWriteSeq()
                 lock <- token
             } else {
                 let permit = <-gate
                 let token = <-lock
+                beginWriteSeq()
                 let before = storage.WalDurableLSN()
                 if halted { len = wire.RespError(dst,b"storage failure") }
                 else { len = resp(buf[p..size],&cmd,dst) }
                 let done = settleProposal(lock,before)
                 if done.err != 0 { len = respUnconfirmed(done,dst) }
+                endWriteSeq()
                 lock <- token
                 gate <- permit
             }
@@ -2055,22 +2139,25 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
     let logTerm = wire.WireGetU64LE(h,40)
     let token = <-lock
     if halted { lock <- token; fail DbErr.Halted; }
+    beginWriteSeq()
     let oldDeadline = electionDeadline
     let res = applyRaftRequest(h[5],wire.WireGetU64LE(h,16),raft.RaftSender(h),index,logTerm,wire.WireGetU64LE(h,48),rpc[0..n as usize])
     if res.err != 0 {
         halted = true
+        endWriteSeq()
         lock <- token
         fail DbErr.Halted
     }
     let vote = res.val
     if !storage.RaftTimerStep(oldDeadline,electionDeadline,h[5] == 1,vote == 1) {
         halted = true
+        endWriteSeq()
         lock <- token
         fail DbErr.Halted
     }
     if vote == 1 && h[5] != 1 && initialVoters != 0 {
         let restored = restoreVoters()
-        if restored.err != 0 { halted = true; lock <- token; fail DbErr.Halted }
+        if restored.err != 0 { halted = true; endWriteSeq(); lock <- token; fail DbErr.Halted }
     }
     var reply: [1]u8
     reply[0] = vote
@@ -2087,7 +2174,7 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
         // snapshot behind our checkpoint. Send a hint, never a vote.
         matched = db.commit_lsn
         let saved = storage.WalTermAt(matched)
-        if saved.err != 0 { halted = true; lock <- token; fail DbErr.Halted }
+        if saved.err != 0 { halted = true; endWriteSeq(); lock <- token; fail DbErr.Halted }
         matchedTerm = saved.val
     } else if vote == 0 && (h[5] == 2 || h[5] == raft.AppendWalEntry) {
         matched = min(index,storage.WalDurableLSN())
@@ -2095,9 +2182,11 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
     let current = db.term
     let committed = db.commit_lsn
     if !observeStep(true,vote == 1 && h[5] != 1,wire.WireGetU64LE(h,48),matched) {
+        endWriteSeq()
         lock <- token
         fail DbErr.Halted
     }
+    endWriteSeq()
     lock <- token
     raft.RaftNetSendFrame(fd,4,current,node,matched,matchedTerm,committed,reply)?
 }
@@ -2358,11 +2447,13 @@ func ticker(lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw 
         }
         let permit = <-gate
         let token = <-lock
+        beginWriteSeq()
         if !halted {
             let tick = raftTick(lock)
             if fatal(tick) { halted = true; }
             let _valid = observeReplica()
         }
+        endWriteSeq()
         lock <- token
         gate <- permit
     }
@@ -2383,8 +2474,10 @@ func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/
             } else {
                 let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
                 let token = <-lock
+                beginWriteSeq()
                 rollback(id)
                 let _valid = observeReplica()
+                endWriteSeq()
                 lock <- token
             }
             net.close(fd)
