@@ -61,11 +61,13 @@ test "a join larger than the row buffer fails before LIMIT can hide truncation" 
     storage.TblReset()
     applyRecord(13,b"CREATE TABLE a (v INT)")?
     applyRecord(13,b"CREATE TABLE b (v INT)")?
-    for i in 0..91 {
+    for i in 0..257 {
         applyRecord(13,b"INSERT INTO a VALUES(1)")?
         applyRecord(13,b"INSERT INTO b VALUES(1)")?
     }
     var out: [512]u8
-    let huge = joinForTest(b"a.v FROM a JOIN b ON a.v=b.v LIMIT 1",out)
+    let huge = joinForTest(b"a.v FROM a JOIN b ON a.v=b.v ORDER BY a.v LIMIT 1",out)
     assert(huge.err != 0)
+    let fast = joinForTest(b"a.v FROM a JOIN b ON a.v=b.v LIMIT 1",out)
+    assert(fast.err == 0)
 }

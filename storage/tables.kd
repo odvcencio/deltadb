@@ -1073,6 +1073,7 @@ func TblSetRowInline(row: i32, tid: i32, ncols: usize, valsBuf: []u8, offs: []us
         }
     }
     rememberRow(r)
+    tbl_reindex(r, -1, true)
     g_tbl.nulls[r] = nullBits
     g_tbl.decoded[r] = decBits
     if n > ncols {

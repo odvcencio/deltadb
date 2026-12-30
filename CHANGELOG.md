@@ -2,6 +2,25 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## [0.8.0] - 2026-12-30
+
+### Added
+
+- **Standalone Search & Embedded API (`#31`):** added `deltadb.search` (Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, and hybrid RRF), `deltadb.embed` local API, and server SQL search predicates with pure-Kuda search/embed test suites.
+- **Wave 2 Engine & PG Compatibility (`#28`):** composite `PK`/`UNIQUE`/`FK`/`CHECK`, `ALTER`/`DROP`/`TRUNCATE`, `ON CONFLICT`, `RETURNING`, multi-window functions, CTEs, subqueries, FTS BM25, temporal `AS OF LSN`, live `TableStats`/`ANALYZE`, vectorized hash join, `GROUP BY`/`HAVING`, order-64 B+ tree for `O(log N + K)` range & `ORDER BY LIMIT` scans, and 131K-vector TurboQuant store.
+- **Paged Group Commit & High Concurrency (`#26`, `#27`):** paged checkpoint format, shared durable commits for concurrent writers, 192 MiB configurable pages, 96 B inline cells, 32 MiB reclaimable blob slab, 16 KiB tx staging, and 116 concurrent workers (16 RESP + 100 PG) inside the linuxrt fiber limit.
+
+### Performance
+
+- **Wave 3 (`#29`):** non-blocking seqlock reads across `fsync()`, zero follower `writeSeq` churn, cached-int `GROUP BY`, row-bounded hash join, lock-free range fastread, inline `INSERT`, bulk history skip, dense ADC, top-16 weighted SWAR QJL pre-screen, and buffered `PgConn`.
+- **Wave 4 (`#30`):** slice-by-4 CRC-32C, 4-way parallel `GROUP BY` (1.66 ms/1M rows), parallel vector search + lock-free `VEC_SEARCH`, and fast arithmetic `UPDATE`.
+
+### Fixed
+
+- Unindex prior empty-cell secondary index entries (`tbl_reindex(r, -1, true)`) inside `TblSetRowInline` before applying new row nulls/values.
+- Updated `vector/vector.kd` import from `x.turboquant` to `std.sci as turboquant` for Kuda `0.21.0` compatibility.
+- Updated `deltadbd` runtime version string to `DeltaDB 0.8.0 (pure Kuda)`.
+
 ## [0.7.0] - 2026-12-29
 
 ### Breaking Changes
