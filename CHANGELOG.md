@@ -2,6 +2,14 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## [0.8.1] - 2026-12-30
+
+### Fixed
+
+- Re-linked primary key index entries in `TblSetCell` so in-place primary key updates stay consistent (`#33`).
+- Added `/io/stderr:wo` to `checkWideText` and refreshed Kuda `0.21.0` docs (`#34`).
+- Updated `deltadbd` runtime version string to `DeltaDB 0.8.1 (pure Kuda)`.
+
 ## [0.8.0] - 2026-12-30
 
 ### Added
