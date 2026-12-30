@@ -1,7 +1,7 @@
 pkg vector
 
 import (
-    x.turboquant
+    std.sci as turboquant
     deltadb.wire
 )
 

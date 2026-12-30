@@ -1,8 +1,10 @@
-# DeltaDB (`δDB`)
+# DeltaDB (`δDB` — `v0.8.0`)
 
-DeltaDB combines a key-value cache, SQL transactions, quantized vector search, and Raft replication in pure Kuda. The server uses Kuda's standard library and has no external package dependencies.
+DeltaDB combines a key-value cache, SQL transactions, quantized vector search, full-text / trigram search, and Raft replication in pure Kuda (`0.21.0`). The server uses Kuda's standard library and has no external package dependencies.
 
 The native Linux server uses five OS threads for its connection handlers and background work. Kuda schedules the fibers with `ppoll` and `eventfd`.
+
+> **New in `v0.8.0`:** standalone `deltadb.search` (Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, hybrid RRF), `deltadb.embed` local API, paged group commit, order-64 B+ tree range scans, Wave 2 PG compatibility (CTEs, subqueries, window functions, `ON CONFLICT`, `RETURNING`, `ALTER`/`DROP`/`TRUNCATE`, `AS OF LSN`), non-blocking seqlock reads, slice-by-4 CRC-32C, and 4-way parallel `GROUP BY` (1.66 ms/1M rows).
 
 ## Highlights
 
@@ -23,7 +25,9 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
 | `cmd/deltadbd/` | `main.kd`, `group.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
-| `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
+| `search/` | `deltadb.search` | Standalone scalable search engine (Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, hybrid RRF) |
+| `embed/` | `deltadb.embed` | Local embedded DeltaDB API with SQL, KV, vector, and search predicates |
+| `tests/` | `native_search`, `native_embed`, `native_wave2`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Pure-Kuda live TCP/search/embed/wave2 suites, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
 ### Errors
 
