@@ -48,7 +48,7 @@ func HistReset() {
 func HistCount() -> usize { return g_hist.count }
 
 func HistRecordFromUndo(lsn: u64) {
-    if !undo.active || undo.count == 0 { return }
+    if !undo.active || undo.count == 0 || undo.count > 256 { return }
     for i in 0..undo.count {
         let r = undo.rows[i] as usize
         let slot = g_hist.head

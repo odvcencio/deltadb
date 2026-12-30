@@ -800,21 +800,56 @@ func (pc: &mut PgConn) RunBuf(sql: []u8, mut buf: []mut u8, mut rows: []mut u8, 
     var sawErr = false
     var errKind: ClientErr = ClientErr.Refused
     for j in 0..5 { pc.sqlstate[j] = 0 }
+    var pos: usize = 0
+    var have: usize = 0
     while true {
-        let size = pgReadRaw(&pc.conn, buf)?
-        let kind = buf[0]
+        while have - pos < 5 {
+            if pos > 0 {
+                let rem = have - pos
+                for i in 0..rem { buf[i] = buf[pos + i] }
+                have = rem
+                pos = 0
+            }
+            let ms = remaining(&pc.conn)?
+            let got = net.read_timeout(pc.conn.fd, buf[have..buf.len], ms)?
+            guard got != 0 else { fail ClientErr.Closed }
+            have += got
+        }
+        let msgLen = readBE(buf[pos..have], 1)?
+        guard msgLen >= 4 && msgLen < buf.len else {
+            fail ClientErr.Malformed
+        }
+        let total = msgLen + 1
+        while have - pos < total {
+            if pos > 0 && buf.len - pos < total {
+                let rem = have - pos
+                for i in 0..rem { buf[i] = buf[pos + i] }
+                have = rem
+                pos = 0
+            }
+            let ms = remaining(&pc.conn)?
+            let got = net.read_timeout(pc.conn.fd, buf[have..buf.len], ms)?
+            guard got != 0 else { fail ClientErr.Closed }
+            have += got
+        }
+        let frame = buf[pos..pos + total]
+        pos += total
+        let kind = frame[0]
+        if kind == PG_READY && (msgLen != 5 || (frame[5] != 73 && frame[5] != 84 && frame[5] != 69)) {
+            fail ClientErr.Malformed
+        }
         if kind == PG_NOTICE || kind == PG_PARAM || kind == PG_KEY {
             continue
         }
         if kind == PG_ERR {
-            let payload = buf[5..size]
+            let payload = frame[5..total]
             pgExtractSqlstate(payload, pc.sqlstate[..])
             errKind = pgErrFromFrame(payload)
             sawErr = true
             continue
         }
         if kind == PG_READY {
-            pc.txStatus = buf[5]
+            pc.txStatus = frame[5]
             if sawErr {
                 fail errKind
             }
@@ -836,16 +871,16 @@ func (pc: &mut PgConn) RunBuf(sql: []u8, mut buf: []mut u8, mut rows: []mut u8, 
         if kind == PG_ROW {
             if !exec {
                 var row: PgRow
-                guard PgIterRows(buf[0..size], 0, &mut row) else {
+                guard PgIterRows(frame[0..total], 0, &mut row) else {
                     fail ClientErr.Malformed
                 }
-                used = text.Put(rows, used, buf[0..size])
+                used = text.Put(rows, used, frame[0..total])
                 guard used <= rows.len else {
                     fail ClientErr.ShortOutput
                 }
             }
         } else if kind == PG_CMDCOMPLETE {
-            affected = PgAffected(buf[5..size])?
+            affected = PgAffected(frame[5..total])?
             complete = true
         } else {
             fail ClientErr.Malformed

@@ -142,8 +142,18 @@ func VecPut(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
     }
 }
 
-// Unrolled 4-bit LUT ADC scoring over 32 dimensions (16 packed bytes).
-// Four independent accumulators break loop-carried float dependency chains.
+// 5-op SWAR popcount for lower 32 bits (used for 1-bit QJL Hamming filtering).
+@assert_fact(allocates == none)
+func popcnt32(v: u64) -> u32 {
+    var x = v & 0xffffffffu64
+    x = x - ((x >> 1) & 0x55555555u64)
+    x = (x & 0x33333333u64) + ((x >> 2) & 0x33333333u64)
+    x = (x + (x >> 4)) & 0x0f0f0f0fu64
+    return (((x * 0x01010101u64) >> 24) & 0xffu64) as u32
+}
+
+// Compact 4-iter unrolled 4-bit LUT ADC scoring over 32 dims (16 packed bytes).
+// Four independent accumulators break loop-carried float dependency chains without spilling.
 func adcScore32(off: usize, lut: []f32) -> f32 {
     var s0: f32 = 0.0f32
     var s1: f32 = 0.0f32
@@ -155,7 +165,7 @@ func adcScore32(off: usize, lut: []f32) -> f32 {
         let p1 = g_vec.codes[off + b + 1] as usize
         let p2 = g_vec.codes[off + b + 2] as usize
         let p3 = g_vec.codes[off + b + 3] as usize
-        let d = b * 2 * 16
+        let d = b * 32
         s0 = s0 + lut[d + (p0 & 15)] + lut[d + 16 + (p0 >> 4)]
         s1 = s1 + lut[d + 32 + (p1 & 15)] + lut[d + 48 + (p1 >> 4)]
         s2 = s2 + lut[d + 64 + (p2 & 15)] + lut[d + 80 + (p2 >> 4)]
@@ -165,21 +175,52 @@ func adcScore32(off: usize, lut: []f32) -> f32 {
     return (s0 + s1) + (s2 + s3)
 }
 
-// LUT entries are inner products for unit vectors. Keep the best k in
-// descending order, breaking ties by id, even when outputs are short.
+// Select the 16 dimensions with the largest LUT spread (max - min) for weighted QJL screening.
+@assert_fact(allocates == none)
+func buildTop16Mask(lut: []f32) -> u64 {
+    var spread: [32]f32
+    var picked: [32]bool
+    for d in 0..32 {
+        let base = d * 16
+        var lo = lut[base]
+        var hi = lo
+        for j in 1..16 {
+            let v = lut[base + j]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        spread[d] = hi - lo
+    }
+    var mask: u64 = 0
+    for _sel in 0..16 {
+        var bestD: usize = 0
+        var bestS: f32 = -1.0f32
+        for d in 0..32 {
+            if !picked[d] && spread[d] > bestS {
+                bestS = spread[d]
+                bestD = d
+            }
+        }
+        picked[bestD] = true
+        mask = mask | (1u64 << (bestD as u32))
+    }
+    return mask
+}
+
+// Exact 4-bit LUT ADC scoring with dense specialization and compact 4-accumulator ILP.
 @assert_fact(allocates == none)
 func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
     if k == 0 || query_lut.len < 512 || g_vec_count == 0 { return 0; }
     let limit = g_vec.max_id + 1
+    let dense = (g_vec_count as usize) == limit && required_mask == 0
     var n: usize = 0
-    for i in 0..limit {
-        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
-            let score: f32 = adcScore32(i * 16, query_lut) * g_vec.norm[i]
-            if n == k && score <= out_scores[k - 1] {
-                continue
-            }
+    var worst: f32 = -1.0e38f32
+    if dense {
+        for i in 0..limit {
+            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            if n == k && score <= worst { continue }
             var j: usize = n
             while j > 0 {
                 if out_scores[j - 1] >= score { break; }
@@ -193,6 +234,29 @@ func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []m
                 out_ids[j] = i as u32
                 out_scores[j] = score
                 if n < k { n = n + 1; }
+                if n == k { worst = out_scores[k - 1] }
+            }
+        }
+        return n as u32
+    }
+    for i in 0..limit {
+        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
+            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            if n == k && score <= worst { continue }
+            var j: usize = n
+            while j > 0 {
+                if out_scores[j - 1] >= score { break; }
+                if j < k {
+                    out_scores[j] = out_scores[j - 1]
+                    out_ids[j] = out_ids[j - 1]
+                }
+                j = j - 1
+            }
+            if j < k {
+                out_ids[j] = i as u32
+                out_scores[j] = score
+                if n < k { n = n + 1; }
+                if n == k { worst = out_scores[k - 1] }
             }
         }
     }
@@ -237,8 +301,8 @@ func VecScoreRowIds(query_lut: []f32, required_mask: u64, rows: []u32, mut out_i
     return n as u32
 }
 
-// Two-stage ANN search: 1-bit QJL sign pre-screen skips bottom half of candidates
-// when the collection is large (>= 2048), cutting LUT lookups 3-8x.
+// Two-stage ANN search: top-16 spread-weighted SWAR popcount Hamming pre-screen
+// with adaptive top-K Hamming bound + exact compact 4-accumulator ADC on survivors.
 @assert_fact(allocates == none)
 func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     if g_vec_count < 2048 {
@@ -246,31 +310,78 @@ func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut
     }
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
+    if k > 64 { k = 64 }
     if k == 0 || query_lut.len < 512 { return 0; }
-    let q: [1]u64 = [query_sign & 0xffffffff]
+    let q = query_sign & 0xffffffffu64
+    let topMask = buildTop16Mask(query_lut)
     let limit = g_vec.max_id + 1
+    let dense = (g_vec_count as usize) == limit && required_mask == 0
+    var topHam: [64]u32
+    var hamCap: u32 = 16
     var n: usize = 0
-    for i in 0..limit {
-        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
-            if n == k {
-                let sdot = turboquant.QjlSignDotU64(vec_word(g_vec.sign, i), q) - 32
-                if sdot < -4 { continue }
-            }
-            let score: f32 = adcScore32(i * 16, query_lut) * g_vec.norm[i]
-            if n == k && score <= out_scores[k - 1] { continue }
+    var worst: f32 = -1.0e38f32
+    if dense {
+        for i in 0..limit {
+            let ham = popcnt32((g_vec.sign[i] ^ q) & topMask)
+            if n == k && ham > hamCap { continue }
+            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            if n == k && score <= worst { continue }
             var j: usize = n
             while j > 0 {
                 if out_scores[j - 1] >= score { break }
                 if j < k {
                     out_scores[j] = out_scores[j - 1]
                     out_ids[j] = out_ids[j - 1]
+                    topHam[j] = topHam[j - 1]
                 }
                 j -= 1
             }
             if j < k {
                 out_ids[j] = i as u32
                 out_scores[j] = score
+                topHam[j] = ham
                 if n < k { n += 1 }
+                if n == k {
+                    worst = out_scores[k - 1]
+                    var mx: u32 = 0
+                    for t in 0..k {
+                        if topHam[t] > mx { mx = topHam[t] }
+                    }
+                    hamCap = mx + 1
+                }
+            }
+        }
+        return n as u32
+    }
+    for i in 0..limit {
+        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
+            let ham = popcnt32((g_vec.sign[i] ^ q) & topMask)
+            if n == k && ham > hamCap { continue }
+            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            if n == k && score <= worst { continue }
+            var j: usize = n
+            while j > 0 {
+                if out_scores[j - 1] >= score { break }
+                if j < k {
+                    out_scores[j] = out_scores[j - 1]
+                    out_ids[j] = out_ids[j - 1]
+                    topHam[j] = topHam[j - 1]
+                }
+                j -= 1
+            }
+            if j < k {
+                out_ids[j] = i as u32
+                out_scores[j] = score
+                topHam[j] = ham
+                if n < k { n += 1 }
+                if n == k {
+                    worst = out_scores[k - 1]
+                    var mx: u32 = 0
+                    for t in 0..k {
+                        if topHam[t] > mx { mx = topHam[t] }
+                    }
+                    hamCap = mx + 1
+                }
             }
         }
     }

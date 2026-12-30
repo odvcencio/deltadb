@@ -82,6 +82,8 @@ func metaSavepoint() {
     for t in 0..TBL_MAX_TABLES {
         g_meta.saved_dropped[t] = g_meta.tables[t].dropped
         g_meta.saved_cols[t] = g_tbl.cols[t]
+        g_tbl.saved_row_lo[t] = g_tbl.row_lo[t]
+        g_tbl.saved_row_hi[t] = g_tbl.row_hi[t]
         g_meta.saved_uniq_count[t] = g_meta.tables[t].uniq_count
         g_meta.saved_fk_count[t] = g_meta.tables[t].fk_count
         g_meta.saved_chk_count[t] = g_meta.tables[t].chk_count
@@ -100,6 +102,8 @@ func metaUndo() {
     for t in 0..TBL_MAX_TABLES {
         g_meta.tables[t].dropped = g_meta.saved_dropped[t]
         g_tbl.cols[t] = g_meta.saved_cols[t]
+        g_tbl.row_lo[t] = g_tbl.saved_row_lo[t]
+        g_tbl.row_hi[t] = g_tbl.saved_row_hi[t]
         g_meta.tables[t].uniq_count = g_meta.saved_uniq_count[t]
         g_meta.tables[t].fk_count = g_meta.saved_fk_count[t]
         g_meta.tables[t].chk_count = g_meta.saved_chk_count[t]
@@ -329,11 +333,15 @@ func TblIndexDropped(iid: i32) -> bool {
 
 func TblTruncate(tid: i32) -> bool {
     if !tbl_valid(tid) { return false }
-    for r in 0..g_tbl.limit {
+    let lo = TblRowLo(tid)
+    let hi = TblRowHi(tid)
+    for r in lo..hi {
         if tbl_live(r, tid) {
             TblDeleteRow(r)
         }
     }
+    g_tbl.row_lo[tid] = TBL_MAX_ROWS as u32
+    g_tbl.row_hi[tid] = 0
     return true
 }
 
