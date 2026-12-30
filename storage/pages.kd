@@ -7,24 +7,41 @@ import deltadb.wire
 
 const (
     PAGE_SIZE: usize = 8192
-    PAGE_BUDGET: usize = 67108864
-    PAGE_COUNT: usize = 8202
+    PAGE_BUDGET: usize = 201326592
+    PAGE_COUNT: usize = 24592
+    SIZE_CLASSES: usize = 10
 )
 
 struct RowPages {
-    data: [67190784]u8,
-    directory: [73818]u32,
-    recycled: [8202]u32,
+    data: [201457664]u8,
+    directory: [245920]u32,
+    recycled: [24592]u32,
     allocated: usize,
     available: usize,
     bytes: usize,
-    count: [9]usize,
+    budget: usize,
+    count: [10]usize,
     refs: [1048576]u32,
     sizes: [1048576]u16,
-    scratch: [1056]u8,
+    scratch: [4096]u8,
 }
 
 var pages: RowPages
+
+func TblSetPageBudget(bytes: usize) {
+    if bytes == 0 || bytes > PAGE_BUDGET {
+        pages.budget = PAGE_BUDGET
+    } else {
+        pages.budget = bytes
+    }
+}
+
+func TblPageBudget() -> usize {
+    if pages.budget == 0 {
+        return PAGE_BUDGET
+    }
+    return pages.budget
+}
 
 func TblPageCount() -> usize {
     return pages.allocated - pages.available
@@ -38,7 +55,10 @@ func resetPages() {
     pages.allocated = 0
     pages.available = 0
     pages.bytes = 0
-    for i in 0..9 {
+    if pages.budget == 0 {
+        pages.budget = PAGE_BUDGET
+    }
+    for i in 0..SIZE_CLASSES {
         pages.count[i] = 0
     }
 }
@@ -157,12 +177,28 @@ func tbl_cell(r: usize, c: usize) -> []u8 {
     }
     if pages.data[p] == 255 {
         let off = wire.WireGetU32LE(pages.data, p + 1) as usize
-        return tbl_slice(g_tbl.text_pool, off, wire.WireGetU32LE(pages.data, p + 5) as usize)
+        return blobSlice(off, wire.WireGetU32LE(pages.data, p + 5) as usize)
     }
     return tbl_slice(pages.data, p + 1, pages.data[p] as usize)
 }
 
-func prepareCell(r: usize, col: usize, val: []u8) -> usize {
+func freeRowBlobs(r: usize) {
+    if pages.sizes[r] == 0 {
+        return
+    }
+    var p = rowOffset(r)
+    let end = p + (pages.sizes[r] as usize)
+    while p < end {
+        if pages.data[p] == 255 {
+            let off = wire.WireGetU32LE(pages.data, p + 1)
+            let len = wire.WireGetU32LE(pages.data, p + 5) as usize
+            blobFree(off, len)
+        }
+        p = nextCell(p)
+    }
+}
+
+func prepareCellWithBlob(r: usize, col: usize, val: []u8, blobOff: u32) -> usize {
     var src: usize
     if pages.sizes[r] != 0 {
         src = rowOffset(r)
@@ -184,7 +220,7 @@ func prepareCell(r: usize, col: usize, val: []u8) -> usize {
             }
         } else if val.len > TBL_INLINE_CAP {
             pages.scratch[n] = 255
-            wire.WirePutU32LE(pages.scratch, n + 1, g_tbl.text_pool_len as u32)
+            wire.WirePutU32LE(pages.scratch, n + 1, blobOff)
             wire.WirePutU32LE(pages.scratch, n + 5, val.len as u32)
             n += 9
         } else {
@@ -197,10 +233,33 @@ func prepareCell(r: usize, col: usize, val: []u8) -> usize {
     if n == g_tbl.cols[tid] as usize {
         return n
     }
-    if (8usize << sizeClass(n)) > PAGE_BUDGET - pages.bytes + rowSlotBytes(r) {
+    if (8usize << sizeClass(n)) > TblPageBudget() - pages.bytes + rowSlotBytes(r) {
         return 0
     }
     return n
+}
+
+func prepareCell(r: usize, col: usize, val: []u8) -> usize {
+    return prepareCellWithBlob(r, col, val, 0)
+}
+
+func freeCellBlob(r: usize, col: usize) {
+    if pages.sizes[r] == 0 {
+        return
+    }
+    var p = rowOffset(r)
+    let end = p + (pages.sizes[r] as usize)
+    for i in 0..col {
+        if p == end {
+            return
+        }
+        p = nextCell(p)
+    }
+    if p < end && pages.data[p] == 255 {
+        let off = wire.WireGetU32LE(pages.data, p + 1)
+        let len = wire.WireGetU32LE(pages.data, p + 5) as usize
+        blobFree(off, len)
+    }
 }
 
 func installCell(r: usize, n: usize) {

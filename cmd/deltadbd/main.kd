@@ -21,6 +21,10 @@ const (
     KV_EMPTY: u8 = 0
     KV_LIVE: u8 = 1
     KV_TOMB: u8 = 2
+    RESP_SLOTS: usize = 16
+    PG_SLOTS: usize = 100
+    CLIENT_SLOTS: usize = 116
+    RAFT_SLOT: usize = 116
 )
 
 struct ServerState {
@@ -38,8 +42,6 @@ struct ServerState {
     valSize: [8192]usize,
     state: [8192]u8,
     expiresMs: [8192]u64,
-    vectors: [65536]u8,
-    vecSize: [64]usize,
 }
 
 struct Session {
@@ -60,13 +62,13 @@ var (
     queryRows: [1048576]u32
     joinRight: [8193]i32
     joinLeft: [8193]u32
-    clients: [40]Session
-    // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
-    snapshot: [234881024]u8
-    rpc: [234881024]u8
+    clients: [120]Session
+    // Wide TEXT rows and 32-column tables fit comfortably in 160 MiB.
+    snapshot: [167772160]u8
+    rpc: [167772160]u8
     replay: [65536]u8
     halted: bool = false
-    outBuf: [234881024]u8
+    outBuf: [167772160]u8
     sqlCell: [32768]u8
     editBuf: [65536]u8
     editOff: [32]usize
@@ -318,12 +320,12 @@ func writeTimedKV(kind: u8, key: []u8, val: []u8, deadline: u64) -> void ! (Stmt
         storage.TxStageDel(tx,1,0,storage.TxHashBytes(batch[4..4+(batch[3] as usize)]))
         certify(tx)?
         proposeRecord(9,batch[0..size])?
-        if !batcher.collecting && peerCount == 0 { applyBatch(batch[0..size])?; }
+        if incrementalGroup || (!batcher.collecting && peerCount == 0) { applyBatch(batch[0..size])?; }
         return
     }
     certify(tx)?
     proposeRecord(kind, buf[0..n])?
-    if batcher.collecting || peerCount > 0 { return; }
+    if !incrementalGroup && (batcher.collecting || peerCount > 0) { return; }
     applyRecord(kind,buf[0..n])?
 }
 
@@ -342,11 +344,9 @@ func encode() -> usize ! (StmtErr | DbErr) {
         }
     }
     wire.WirePutU32LE(snapshot, 0, p as u32)
-    for j in 0..64 {
-        let n = db.vecSize[j]
-        wire.WirePutU16LE(snapshot, p, n as u16)
-        p = copyAt(snapshot, p+2, db.vectors[j*1024..j*1024+n])
-    }
+    let vlen = vector.VecEncodeSnapshot(snapshot[p..snapshot.len])
+    if vlen == 0 { fail DbErr.Full; }
+    p = p + vlen
     let size = storage.TblSnapshotEncode(snapshot[p..snapshot.len])
     if size == 0 { fail DbErr.Full; }
     return p+size
@@ -370,14 +370,19 @@ func decode(s: []u8, index: u64) -> void ! (StmtErr | DbErr) {
         applyRecord(10, s[p..p+size])?
         p = p+size
     }
-    for j in 0..64 {
-        db.vecSize[j] = 0
-        if p+2 > s.len { fail DbErr.BadRecord; }
-        let n = wire.WireGetU16LE(s, p) as usize
-        p = p+2
-        if p+n > s.len { fail DbErr.BadRecord; }
-        if n > 0 { applyRecord(8, s[p..p+n])?; }
-        p = p+n
+    if p+4 <= s.len && wire.WireGetU32LE(s, p) == vector.VEC_SNAP_MAGIC {
+        let used = vector.VecDecodeSnapshot(s[p..s.len])
+        if used < 0 { fail DbErr.BadRecord; }
+        p = p + (used as usize)
+    } else {
+        for j in 0..64 {
+            if p+2 > s.len { fail DbErr.BadRecord; }
+            let n = wire.WireGetU16LE(s, p) as usize
+            p = p+2
+            if p+n > s.len { fail DbErr.BadRecord; }
+            if n > 0 { applyRecord(8, s[p..p+n])?; }
+            p = p+n
+        }
     }
     if storage.TblSnapshotDecode(s[p..s.len]) != 0 { fail DbErr.BadRecord; }
     applied = config
@@ -399,7 +404,6 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
     storage.TxReset()
     vector.VecReset()
     for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
-    for j in 0..64 { db.vecSize[j] = 0; }
     if n > 0 { decode(snapshot[0..n as usize],storage.WalBaseLSN())?; }
     replayed = storage.WalBaseLSN()
     var off: u64 = 0
@@ -609,6 +613,15 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     if !done(s) { fail StmtErr.Syntax }
 }
 
+// Keep page and long-text exhaustion distinct from a malformed value.
+func setCell(row: i32, col: i32, value: []u8) -> void ! (StmtErr | DbErr) {
+    let status = storage.TblSetCell(row,col,value)
+    if status == 0 { return }
+    let full = -storage.TBL_ERR_FULL
+    if status == full { fail DbErr.Full }
+    fail StmtErr.Refused
+}
+
 // The entire VALUES list shares one preview, one constraint check per
 // tuple and one WAL record. An error in any tuple rolls back all of them.
 func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtErr | DbErr) {
@@ -662,7 +675,7 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtEr
                 if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused }
             } else if storage.TblSetNull(row,cols[i]) != 0 { fail StmtErr.Refused }
         } else {
-            if storage.TblSetCell(row,cols[i],v) != 0 { fail StmtErr.Refused; }
+            setCell(row,cols[i],v)?
         }
     }
     if !take(s,b")") { fail StmtErr.Syntax }
@@ -749,7 +762,7 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
                     continue
                 }
                 let start = editOff[k]
-                if storage.TblSetCell(row as i32,cols[k],editBuf[start..start+editLen[k]]) != 0 { fail StmtErr.Refused; }
+                setCell(row as i32,cols[k],editBuf[start..start+editLen[k]])?
             }
         }
     }
@@ -801,7 +814,7 @@ func upsert(s: []u8, validateOnly: bool) -> void ! StmtErr {
     if s.len > 1024 { fail StmtErr.TooLong; }
     if !take(s,b"vec_upsert") || !take(s,b"(") { fail StmtErr.Syntax; }
     let id = number(nextToken(s))?
-    if id >= 64 { fail StmtErr.BadValue; }
+    if id >= (vector.VEC_CAP as u64) { fail StmtErr.BadValue; }
     if !take(s,b",") { fail StmtErr.Syntax; }
     let norm = decimal(nextToken(s))?
     if norm < 0.0f32 { fail StmtErr.BadValue; }
@@ -817,13 +830,14 @@ func upsert(s: []u8, validateOnly: bool) -> void ! StmtErr {
     }
     if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
     if validateOnly { return; }
-    vector.VecPut(id as u32,codes,norm,meta)
     if preview {
-        stagedVectors = true
-        return
+        if !stagedVectors {
+            vector.VecBeginUndo()
+            stagedVectors = true
+        }
+        vector.VecSaveUndo(id as u32)
     }
-    db.vecSize[id] = s.len
-    for j in 0..s.len { db.vectors[(id as usize)*1024+j] = s[j]; }
+    vector.VecPut(id as u32,codes,norm,meta)
 }
 
 func validKV(s: []u8) -> bool {
@@ -1280,10 +1294,45 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     cursor = suffix
     var n: usize = 0
     var filter: i32 = -1
+    var fastOrdered = false
     if take(s,b"where") {
         n = whereRows(s,tid)?
         filter = probeColumn
-    } else { n = storage.TblScan(tid,queryRows); }
+    } else if !distinct && !counting && !explain && take(s,b"order") && take(s,b"by") {
+        let obTok = nextToken(s)
+        let obName = stripQual(obTok)
+        let obCol = storage.TblFindCol(tid, obName)
+        let desc = take(s,b"desc")
+        if !desc { take(s,b"asc") }
+        let okNulls = !take(s,b"nulls")
+        if okNulls && obCol >= 0 && (obTok.len == obName.len || storage.TblFind(obTok[0..obTok.len-obName.len-1]) == tid) &&
+            storage.TblRequired(tid,obCol) && storage.TblFindIntTree(tid,obCol) >= 0 && take(s,b"limit") && !take(s,b"all") {
+            let limTok = nextToken(s)
+            let limParsed = text.ParseInt(limTok)
+            var skip: usize = 0
+            var okOff = true
+            if take(s,b"offset") {
+                let offParsed = text.ParseInt(nextToken(s))
+                if offParsed.err != 0 || offParsed.val < 0 { okOff = false }
+                else { skip = offParsed.val as usize }
+            }
+            if okOff && limParsed.err == 0 && limParsed.val >= 0 && limParsed.val <= (queryRows.len as i64) && done(s) {
+                let got = storage.TblSelectOrderedLimit(tid,obCol,desc,skip,limParsed.val as usize,queryRows)
+                if got >= 0 {
+                    n = got as usize
+                    for i in 0..n { positions[i] = i as u32 }
+                    fastOrdered = true
+                }
+            }
+        }
+        if !fastOrdered {
+            cursor = suffix
+            n = storage.TblScan(tid,queryRows)
+        }
+    } else {
+        cursor = suffix
+        n = storage.TblScan(tid,queryRows)
+    }
     if distinct { n = distinctRows(tid,cols[0..count],n)? }
     if counting {
         if take(s,b"order") { fail StmtErr.Syntax }
@@ -1291,7 +1340,9 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
         if !explain { return countReply(out,star,cols[0],n,visible != 0)? }
         return single(out,b"QUERY PLAN",b"Aggregate",true)
     }
-    n = orderRows(s,tid,-1,n)?
+    if !fastOrdered {
+        n = orderRows(s,tid,-1,n)?
+    }
     if explain {
         var plan: [256]u8
         if filter == -2 { return single(out,b"QUERY PLAN",b"Integer Range Scan",true) }
@@ -1350,14 +1401,19 @@ struct SavedKV {
 }
 @guarded
 var (
-    savedKV: [1200]SavedKV
+    savedKV: [4096]SavedKV
     savedCount: usize = 0
     preview: bool = false
     stagedVectors: bool = false
+    incrementalGroup: bool = false
+    kvMemberMark: usize = 0
+    kvMemberActive: bool = false
 )
 
 func rememberKV(i: usize) -> void ! DbErr {
-    for j in 0..savedCount { if savedKV[j].slot == i { return; } }
+    var start: usize = 0
+    if kvMemberActive { start = kvMemberMark }
+    for j in start..savedCount { if savedKV[j].slot == i { return; } }
     if savedCount == savedKV.len { fail DbErr.Full; }
     savedKV[savedCount].slot = i
     savedKV[savedCount].deadline = db.expiresMs[i]
@@ -1369,9 +1425,10 @@ func rememberKV(i: usize) -> void ! DbErr {
     savedCount = savedCount+1
 }
 
-func undoPreview() -> void ! StmtErr {
-    storage.TblUndo()
-    for j in 0..savedCount {
+func undoKVTo(mark: usize) {
+    var j = savedCount
+    while j > mark {
+        j -= 1
         let i = savedKV[j].slot
         db.state[i] = savedKV[j].state
         if db.state[i] == KV_LIVE {
@@ -1379,14 +1436,15 @@ func undoPreview() -> void ! StmtErr {
             db.expiresMs[i] = savedKV[j].deadline
         }
     }
-    // Only staged reads materialize vector changes. The durable commands
-    // stay untouched, including when a transaction adds a new vector.
+    savedCount = mark
+}
+
+func undoPreview() -> void ! StmtErr {
+    storage.TblUndo()
+    undoKVTo(0)
     if stagedVectors {
-        vector.VecReset()
-        for i in 0..64 {
-            let n = db.vecSize[i]
-            if n > 0 { upsert(db.vectors[i*1024..i*1024+n],false)?; }
-        }
+        let _ok = vector.VecRollbackUndo()
+        stagedVectors = false
     }
 }
 
@@ -1552,6 +1610,11 @@ func runQuery(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr
 }
 
 func pgQuery(id: usize, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
+    if incrementalGroup {
+        let res = runQuery(id,s,out)
+        if res.err == 0 { return res.val; }
+        return queryError(id,res,out)
+    }
     storage.TblSavepoint()
     savedCount = 0
     stagedVectors = false
@@ -1702,6 +1765,13 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
             if amount > 0 { send(fd,out[0..amount])? }
             continue
         }
+        if peerCount == 0 && clients[id].tx < 0 && buf[0] == 81 && pgLooksLikeSelect(buf[5..n+1]) {
+            let fast = pgTryFastRead(buf[5..n+1],lock,out)
+            if fast > 0 {
+                send(fd,out[0..fast])?
+                continue
+            }
+        }
         if peerCount == 0 {
             let token = <-lock
             size = pgMessage(id,buf[0],buf[5..n+1],out)
@@ -1732,7 +1802,7 @@ var readers: i64
 func beginRead(lock: chan<u8>) {
     while true {
         let state = atomic.load_i64(&readers)
-        if (state & 255) == 0 || state >= 16*256 { break; }
+        if (state & 255) == 0 || state >= 128*256 { break; }
         if atomic.cas_i64(&mut readers,state,state+257) { return; }
     }
     let permit = <-lock
@@ -1747,6 +1817,19 @@ func endRead(lock: chan<u8>) {
         atomic.store_i64(&mut readers,0)
         lock <- 1
     }
+}
+
+func pgTryFastRead(s: []u8, lock: chan<u8>, mut out: []mut u8) -> usize uses /clock:ro {
+    beginRead(lock)
+    var n: usize = 0
+    if !halted {
+        n = pgFastRead(s,out)
+    }
+    endRead(lock)
+    if n > 0 && n+6 <= out.len {
+        return copyAt(out,n,b"Z\x00\x00\x00\x05I")
+    }
+    return 0
 }
 
 func respSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
@@ -2293,9 +2376,9 @@ func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/
         let conn = net.accept_timeout(listener,waitMs)
         if conn.err == 0 {
             let fd = conn.val
-            if id == 36 {
+            if id == RAFT_SLOT {
                 let _rpc = raftSession(fd,lock)
-            } else if id < 16 {
+            } else if id < RESP_SLOTS {
                 let _resp = respSession(fd,id,lock,gate,clients[id].input,clients[id].output)
             } else {
                 let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
@@ -2314,31 +2397,63 @@ func listen(addr: str) -> !i32 uses /net/tcp:rw {
     return net.listen(addr)?
 }
 
-func fourWorkers(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
+func respPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    par {
+        worker(listener,0,lock,gate)
+        worker(listener,1,lock,gate)
+        worker(listener,2,lock,gate)
+        worker(listener,3,lock,gate)
+        worker(listener,4,lock,gate)
+        worker(listener,5,lock,gate)
+        worker(listener,6,lock,gate)
+        worker(listener,7,lock,gate)
+        worker(listener,8,lock,gate)
+        worker(listener,9,lock,gate)
+        worker(listener,10,lock,gate)
+        worker(listener,11,lock,gate)
+        worker(listener,12,lock,gate)
+        worker(listener,13,lock,gate)
+        worker(listener,14,lock,gate)
+        worker(listener,15,lock,gate)
+    }
+}
+
+func pgGroup25(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
     par {
         worker(listener,first+0,lock,gate)
         worker(listener,first+1,lock,gate)
         worker(listener,first+2,lock,gate)
         worker(listener,first+3,lock,gate)
-    }
-}
-
-func respPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
-    par {
-        fourWorkers(listener,lock,gate,0)
-        fourWorkers(listener,lock,gate,4)
-        fourWorkers(listener,lock,gate,8)
-        fourWorkers(listener,lock,gate,12)
+        worker(listener,first+4,lock,gate)
+        worker(listener,first+5,lock,gate)
+        worker(listener,first+6,lock,gate)
+        worker(listener,first+7,lock,gate)
+        worker(listener,first+8,lock,gate)
+        worker(listener,first+9,lock,gate)
+        worker(listener,first+10,lock,gate)
+        worker(listener,first+11,lock,gate)
+        worker(listener,first+12,lock,gate)
+        worker(listener,first+13,lock,gate)
+        worker(listener,first+14,lock,gate)
+        worker(listener,first+15,lock,gate)
+        worker(listener,first+16,lock,gate)
+        worker(listener,first+17,lock,gate)
+        worker(listener,first+18,lock,gate)
+        worker(listener,first+19,lock,gate)
+        worker(listener,first+20,lock,gate)
+        worker(listener,first+21,lock,gate)
+        worker(listener,first+22,lock,gate)
+        worker(listener,first+23,lock,gate)
+        worker(listener,first+24,lock,gate)
     }
 }
 
 func pgPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     par {
-        fourWorkers(listener,lock,gate,16)
-        fourWorkers(listener,lock,gate,20)
-        fourWorkers(listener,lock,gate,24)
-        fourWorkers(listener,lock,gate,28)
-        fourWorkers(listener,lock,gate,32)
+        pgGroup25(listener,lock,gate,16)
+        pgGroup25(listener,lock,gate,41)
+        pgGroup25(listener,lock,gate,66)
+        pgGroup25(listener,lock,gate,91)
     }
 }
 
@@ -2356,7 +2471,7 @@ func serve(pg_addr: str, resp_addr: str, raft_addr: str) -> !void uses /net/tcp:
     par {
         respPool(redis,lock,gate)
         pgPool(pg,lock,gate)
-        worker(peer,36,lock,gate)
+        worker(peer,RAFT_SLOT,lock,gate)
         ticker(lock,gate)
     }
 }
@@ -3069,6 +3184,11 @@ func run() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | r
             let n = number(str.as_bytes(value)) ?? 0
             if n == 0 || n > 64 { fail StartErr.Option }
             raftBatchLimit = n as u32
+        }
+        else if storage.TblEqual(flag,b"--page-budget-mb") {
+            let mb = number(str.as_bytes(value)) ?? 0
+            if mb == 0 || mb > 192 { fail StartErr.Option }
+            storage.TblSetPageBudget((mb as usize) * 1048576)
         }
         else if storage.TblEqual(flag,b"--raft-id") {
             node = number(str.as_bytes(value)) ?? 0

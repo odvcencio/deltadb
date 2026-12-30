@@ -88,6 +88,8 @@ func main() uses /io/stdout:wo {
 
 func checkBudget() {
     storage.TblReset()
+    storage.TblSetPageBudget(67108864)
+    let budget = storage.TblPageBudget()
     assert(storage.TblCreate(b"full", false) == 0)
     assert(storage.TblAddCol(0, b"a", 2, false) == 0)
     assert(storage.TblAddCol(0, b"b", 2, false) == 1)
@@ -96,16 +98,17 @@ func checkBudget() {
         let r = storage.TblInsert(0, i as i64)
         assert(r == i as i32 && storage.TblSetCell(r, 0, value) == 0)
     }
-    assert(storage.TblPageBytes() == storage.PAGE_BUDGET && storage.TblPageCount() == 8192)
+    assert(storage.TblPageBytes() == budget && storage.TblPageCount() == 8192)
     assert(storage.TblSetCell(0, 1, value) == -53100)
     storage.TblDeleteRow(17)
     // The first change fits after the deletion but the second cannot.
     assert(storage.TblUpdateWhere(0, 1, b"", 1, value) == -53100)
-    assert(storage.TblCellView(0, 1).len == 0 && storage.TblPageBytes() == storage.PAGE_BUDGET - 64)
+    assert(storage.TblCellView(0, 1).len == 0 && storage.TblPageBytes() == budget - 64)
     assert(storage.TblSetCell(0, 1, value) == 0)
-    assert(storage.TblPageBytes() == storage.PAGE_BUDGET)
+    assert(storage.TblPageBytes() == budget)
     for i in 0..storage.TBL_MAX_ROWS {
         storage.TblDeleteRow(i)
     }
     assert(storage.TblPageBytes() == 0 && storage.TblPageCount() == 0)
+    storage.TblSetPageBudget(storage.PAGE_BUDGET)
 }

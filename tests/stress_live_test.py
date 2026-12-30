@@ -305,28 +305,39 @@ def readers(args, data):
 
 
 def capacity(args, data):
+    limit = 1 << 20
     values = [(i, (i*3931 % 8192 - 4096)*99999999999991) for i in range(8192)]
     best = [[str(i), str(v)] for i, v in sorted(values, key=lambda pair: pair[1])[:8]]
     for turn in range(4):
         opened = time.perf_counter()
-        with server(args.binary, data) as node, closing(PgClient(node.pg_port)) as pg:
+        with server(args.binary, data, "--page-budget-mb", "64") as node, closing(PgClient(node.pg_port, timeout=30)) as pg:
             ready = (time.perf_counter() - opened) * 1000
             if turn == 0:
-                query(pg, "CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+                query(pg, "CREATE TABLE items (id INT PRIMARY KEY, v INT, pad TEXT, more TEXT)")
                 query(pg, "CREATE INDEX ix ON items (v)")
-                for i, v in values:
-                    query(pg, f"INSERT INTO items VALUES ({i}, {v})")
-                full = pg.query("INSERT INTO items VALUES (10001, 0)")
+                # Later keys have positive values, so the original eight minima stay valid.
+                for start in range(0, limit, 1024):
+                    batch = ",".join(f"({i},{values[i][1] if i < len(values) else i})"
+                                     for i in range(start, start + 1024))
+                    result = query(pg, "INSERT INTO items (id,v) VALUES " + batch)
+                    assert result["tag"] == "INSERT 0 1024", result
+                full = pg.query(f"INSERT INTO items (id,v) VALUES ({limit},0)")
                 assert full["err"]["C"] == "53100", full
+                # Every row now occupies a 64-byte slot. Growing one slot must fail.
+                query(pg, "UPDATE items SET pad='abcdefghijklmnopqrstuvwxyz0'")
+                growth = pg.query("UPDATE items SET more='abcdefghijklmnopqrstuvwxyz012345' WHERE id=0")
+                assert growth["err"]["C"] == "53100", growth
                 query(pg, "CHECKPOINT")
+            assert query(pg, "SELECT COUNT(*) FROM items")["rows"] == [[str(limit)]]
+            assert query(pg, "SELECT more FROM items WHERE id=0")["rows"] == [[None]]
             times = []
             for _ in range(10):
                 start = time.perf_counter()
-                rows = query(pg, "SELECT * FROM items ORDER BY v LIMIT 8")["rows"]
+                rows = query(pg, "SELECT id,v FROM items ORDER BY v LIMIT 8")["rows"]
                 times.append((time.perf_counter() - start) * 1000)
                 assert rows == best, rows
             if turn:
-                print(f"rows=8192 ready_ms={ready:.2f} limit8_median_ms={statistics.median(times):.3f}")
+                print(f"rows={limit} ready_ms={ready:.2f} limit8_median_ms={statistics.median(times):.3f}")
 
 
 def wal(args, data):

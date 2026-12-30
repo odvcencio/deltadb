@@ -1,0 +1,198 @@
+// Reclaimable 64 MiB size-classed blob slab for values > TBL_INLINE_CAP (96 B).
+// Uses deferred frees while a savepoint is active so rollback never reads
+// overwritten bytes, and returns newly allocated blobs immediately on undo.
+pkg storage
+
+const (
+    BLOB_POOL_CAP: usize = 33554432
+    BLOB_CLASSES: usize = 9
+    BLOB_CHUNK_SIZE: usize = 32768
+    BLOB_CHUNKS: usize = 1024
+    BLOB_LOG_CAP: usize = 65536
+)
+
+struct BlobSlab {
+    data: [33554432]u8,
+    free_head: [9]i32,
+    chunks_used: usize,
+    live_bytes: usize,
+    // Undo-safe deferred frees and allocation rollback log.
+    defer_off: [65536]u32,
+    defer_cls: [65536]u8,
+    defer_count: usize,
+    alloc_off: [65536]u32,
+    alloc_cls: [65536]u8,
+    alloc_count: usize,
+    overflow: bool,
+}
+
+var blobs: BlobSlab
+
+func blobClass(n: usize) -> usize {
+    var c: usize = 0
+    while (128usize << c) < n && c + 1 < BLOB_CLASSES {
+        c += 1
+    }
+    return c
+}
+
+func blobWidth(c: usize) -> usize {
+    return 128usize << c
+}
+
+func blobReset() {
+    for c in 0..BLOB_CLASSES {
+        blobs.free_head[c] = -1
+    }
+    blobs.chunks_used = 0
+    blobs.live_bytes = 0
+    blobs.defer_count = 0
+    blobs.alloc_count = 0
+    blobs.overflow = false
+}
+
+func blobPushFree(off: u32, c: usize) {
+    let p = off as usize
+    let prev = blobs.free_head[c]
+    blobs.data[p] = (prev & 255) as u8
+    blobs.data[p + 1] = ((prev >> 8) & 255) as u8
+    blobs.data[p + 2] = ((prev >> 16) & 255) as u8
+    blobs.data[p + 3] = ((prev >> 24) & 255) as u8
+    blobs.free_head[c] = off as i32
+}
+
+func blobPopFree(c: usize) -> i32 {
+    let head = blobs.free_head[c]
+    if head < 0 {
+        return -1
+    }
+    let p = head as usize
+    let next = ((blobs.data[p] as u32) | ((blobs.data[p + 1] as u32) << 8) | ((blobs.data[p + 2] as u32) << 16) | ((blobs.data[p + 3] as u32) << 24)) as i32
+    blobs.free_head[c] = next
+    return head
+}
+
+func blobCanAlloc(n: usize) -> bool {
+    if n == 0 || n > BLOB_CHUNK_SIZE {
+        return false
+    }
+    let c = blobClass(n)
+    if blobs.free_head[c] >= 0 {
+        return true
+    }
+    return blobs.chunks_used < BLOB_CHUNKS
+}
+
+// Allocate a blob slot and copy data into it. Returns -1 if slab is full.
+func blobAlloc(data: []u8) -> i32 {
+    if data.len == 0 || data.len > BLOB_CHUNK_SIZE {
+        return -1
+    }
+    let c = blobClass(data.len)
+    var slot = blobPopFree(c)
+    if slot < 0 {
+        if blobs.chunks_used >= BLOB_CHUNKS {
+            return -1
+        }
+        let base = blobs.chunks_used * BLOB_CHUNK_SIZE
+        blobs.chunks_used += 1
+        let width = blobWidth(c)
+        let nslots = BLOB_CHUNK_SIZE / width
+        // Push slots 1..nslots-1 onto free list; return slot 0 immediately.
+        var k = nslots
+        while k > 1 {
+            k -= 1
+            blobPushFree((base + k * width) as u32, c)
+        }
+        slot = base as i32
+    }
+    tbl_copy(blobs.data, slot as usize, data)
+    blobs.live_bytes += blobWidth(c)
+    if undo.active {
+        if blobs.alloc_count < BLOB_LOG_CAP {
+            blobs.alloc_off[blobs.alloc_count] = slot as u32
+            blobs.alloc_cls[blobs.alloc_count] = c as u8
+            blobs.alloc_count += 1
+        } else {
+            blobs.overflow = true
+        }
+    }
+    return slot
+}
+
+func blobFreeImmediate(off: u32, len: usize) {
+    if len == 0 || len > BLOB_CHUNK_SIZE {
+        return
+    }
+    let c = blobClass(len)
+    let w = blobWidth(c)
+    if blobs.live_bytes >= w {
+        blobs.live_bytes -= w
+    }
+    blobPushFree(off, c)
+}
+
+func blobFree(off: u32, len: usize) {
+    if len == 0 || len > BLOB_CHUNK_SIZE {
+        return
+    }
+    let c = blobClass(len)
+    if undo.active {
+        if blobs.defer_count < BLOB_LOG_CAP {
+            blobs.defer_off[blobs.defer_count] = off
+            blobs.defer_cls[blobs.defer_count] = c as u8
+            blobs.defer_count += 1
+        }
+        return
+    }
+    blobFreeImmediate(off, len)
+}
+
+func blobRelease() {
+    for i in 0..blobs.defer_count {
+        let c = blobs.defer_cls[i] as usize
+        let w = blobWidth(c)
+        if blobs.live_bytes >= w {
+            blobs.live_bytes -= w
+        }
+        blobPushFree(blobs.defer_off[i], c)
+    }
+    blobs.defer_count = 0
+    blobs.alloc_count = 0
+    blobs.overflow = false
+}
+
+func blobRollbackTo(allocMark: usize, deferMark: usize) {
+    var i = blobs.alloc_count
+    while i > allocMark {
+        i -= 1
+        let c = blobs.alloc_cls[i] as usize
+        let w = blobWidth(c)
+        if blobs.live_bytes >= w {
+            blobs.live_bytes -= w
+        }
+        blobPushFree(blobs.alloc_off[i], c)
+    }
+    blobs.alloc_count = allocMark
+    blobs.defer_count = deferMark
+}
+
+func blobRollbackAll() {
+    blobRollbackTo(0, 0)
+    blobs.overflow = false
+}
+
+func blobSlice(off: usize, len: usize) -> []u8 {
+    return blobs.data[off..off + len]
+}
+
+func TblBlobBytes() -> usize {
+    return blobs.live_bytes
+}
+
+func TblBlobFreeBudget() -> usize {
+    if blobs.live_bytes >= BLOB_POOL_CAP {
+        return 0
+    }
+    return BLOB_POOL_CAP - blobs.live_bytes
+}
