@@ -38,7 +38,7 @@ spec:
           emptyDir: {}
       containers:
         - name: deltadb
-          image: ghcr.io/odvcencio/deltadb:v0.3.0
+          image: ghcr.io/odvcencio/deltadb:v0.8.1
           args: ["--pg", ":5432", "--resp", ":6379", "--raft", ":7100", "--data", "/data"]
           # env:
           #   - name: DELTADB_PASSWORD
