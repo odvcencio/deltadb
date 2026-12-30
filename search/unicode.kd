@@ -1,0 +1,294 @@
+// Pure-Kuda Unicode tokenization, case-folding, CJK bigram emission, and SIMD substring search.
+pkg search
+
+import std.text
+
+const (
+    TOK_MAX_BYTES: usize = 64
+)
+
+struct TokSpan {
+    byteStart: usize,
+    byteEnd: usize,
+    pos: u32,
+    len: usize,
+    buf: [64]u8,
+}
+
+struct TokIter {
+    pos: usize,
+    ord: u32,
+    codeMode: bool,
+    cjkPending: bool,
+    cjkPrev: u32,
+    cjkPrevStart: usize,
+    cjkPrevEnd: usize,
+    cjkCurStart: usize,
+    cjkCurEnd: usize,
+    cjkCur: u32,
+}
+
+func TokIterInit(codeMode: bool) -> TokIter {
+    var it: TokIter
+    it.codeMode = codeMode
+    return it
+}
+
+func encodeUtf8(cp: u32, mut dst: []mut u8, pos: usize) -> usize {
+    if cp < 0x80u32 {
+        if pos + 1 > dst.len { return pos }
+        dst[pos] = cp as u8
+        return pos + 1
+    }
+    if cp < 0x800u32 {
+        if pos + 2 > dst.len { return pos }
+        dst[pos] = (0xc0u32 | (cp >> 6u32)) as u8
+        dst[pos + 1] = (0x80u32 | (cp & 0x3fu32)) as u8
+        return pos + 2
+    }
+    if cp < 0x10000u32 {
+        if pos + 3 > dst.len { return pos }
+        dst[pos] = (0xe0u32 | (cp >> 12u32)) as u8
+        dst[pos + 1] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)) as u8
+        dst[pos + 2] = (0x80u32 | (cp & 0x3fu32)) as u8
+        return pos + 3
+    }
+    if pos + 4 > dst.len { return pos }
+    dst[pos] = (0xf0u32 | (cp >> 18u32)) as u8
+    dst[pos + 1] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)) as u8
+    dst[pos + 2] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)) as u8
+    dst[pos + 3] = (0x80u32 | (cp & 0x3fu32)) as u8
+    return pos + 4
+}
+
+func isCjk(cp: u32) -> bool {
+    return (cp >= 0x3040u32 && cp <= 0x30ffu32) ||
+        (cp >= 0x3400u32 && cp <= 0x4dbfu32) ||
+        (cp >= 0x4e00u32 && cp <= 0x9fffu32) ||
+        (cp >= 0xac00u32 && cp <= 0xd7afu32)
+}
+
+func isUnicodeWord(cp: u32, codeMode: bool) -> bool {
+    if cp < 0x80u32 {
+        if (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+            return true
+        }
+        return codeMode && cp == 95u32
+    }
+    if cp >= 0x00c0u32 && cp <= 0x024fu32 {
+        return cp != 0x00d7u32 && cp != 0x00f7u32
+    }
+    if cp >= 0x0370u32 && cp <= 0x03ffu32 { return true } // Greek
+    if cp >= 0x0400u32 && cp <= 0x052fu32 { return true } // Cyrillic
+    if cp >= 0x0590u32 && cp <= 0x097fu32 { return true } // Hebrew, Arabic, Devanagari
+    return isCjk(cp)
+}
+
+func lowerAsciiByte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+// Lowercases valid UTF-8 scalars via std.text.LowerUnicode; preserves invalid bytes safely.
+func NormalizeUtf8(src: []u8, mut dst: []mut u8) -> usize {
+    var i: usize = 0
+    var out: usize = 0
+    while i < src.len && out < dst.len {
+        let b = src[i]
+        if b < 0x80 {
+            dst[out] = lowerAsciiByte(b)
+            out += 1
+            i += 1
+            continue
+        }
+        let cpOpt = text.NextCodepoint(src, i)
+        if cpOpt.err == 0 && cpOpt.val.next > i {
+            let lo = text.LowerUnicode(cpOpt.val.value)
+            let nx = encodeUtf8(lo, dst, out)
+            if nx == out { break }
+            out = nx
+            i = cpOpt.val.next
+        } else {
+            dst[out] = b
+            out += 1
+            i += 1
+        }
+    }
+    return out
+}
+
+func srchBytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func srchBytesCmp(a: []u8, b: []u8) -> i32 {
+    var n = a.len
+    if b.len < n { n = b.len }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+func srchCopy(mut dst: []mut u8, off: usize, src: []u8) -> usize {
+    if off > dst.len || src.len > dst.len - off { return 0 }
+    for i in 0..src.len { dst[off + i] = src[i] }
+    return src.len
+}
+
+// SIMD-accelerated exact substring search using Vec<u8, 16>.
+func SimdFindSub(hay: []u8, needle: []u8) -> i64 {
+    if needle.len == 0 { return 0 }
+    if needle.len > hay.len { return -1 }
+    let first = needle[0]
+    let limit = hay.len - needle.len + 1
+    let vFirst: Vec<u8, 16> = simd.splat(first)
+    var i: usize = 0
+    while i + 16 <= hay.len && i < limit {
+        let chunk: Vec<u8, 16> = simd.load(hay, i)
+        if simd.count(chunk == vFirst) > 0 {
+            var end = i + 16
+            if end > limit { end = limit }
+            var j = i
+            while j < end {
+                if hay[j] == first {
+                    var matchOk = true
+                    var k: usize = 1
+                    while k < needle.len {
+                        if hay[j + k] != needle[k] { matchOk = false; break }
+                        k += 1
+                    }
+                    if matchOk { return j as i64 }
+                }
+                j += 1
+            }
+        }
+        i += 16
+    }
+    while i < limit {
+        if hay[i] == first {
+            var matchOk = true
+            var k: usize = 1
+            while k < needle.len {
+                if hay[i + k] != needle[k] { matchOk = false; break }
+                k += 1
+            }
+            if matchOk { return i as i64 }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Streaming Unicode word + CJK unigram/bigram tokenizer.
+func TokNext(src: []u8, it: &mut TokIter, mut out: &mut TokSpan) -> bool {
+    if it.cjkPending {
+        it.cjkPending = false
+        var n: usize = 0
+        n = encodeUtf8(it.cjkPrev, out.buf[..], n)
+        n = encodeUtf8(it.cjkCur, out.buf[..], n)
+        out.byteStart = it.cjkPrevStart
+        out.byteEnd = it.cjkCurEnd
+        out.pos = it.ord
+        out.len = n
+        it.ord += 1
+        it.cjkPrev = it.cjkCur
+        it.cjkPrevStart = it.cjkCurStart
+        it.cjkPrevEnd = it.cjkCurEnd
+        return true
+    }
+    while it.pos < src.len {
+        let start = it.pos
+        var cp: u32 = 0
+        var next = start + 1
+        let b = src[start]
+        if b < 0x80 {
+            cp = b as u32
+        } else {
+            let cpOpt = text.NextCodepoint(src, start)
+            if cpOpt.err == 0 && cpOpt.val.next > start {
+                cp = cpOpt.val.value
+                next = cpOpt.val.next
+            } else {
+                it.pos = next
+                it.cjkPrev = 0
+                continue
+            }
+        }
+        if !isUnicodeWord(cp, it.codeMode) {
+            it.pos = next
+            it.cjkPrev = 0
+            continue
+        }
+        if isCjk(cp) {
+            // Emit CJK unigram now; remember previous CJK char for overlapping bigram.
+            let prev = it.cjkPrev
+            let prevStart = it.cjkPrevStart
+            var n: usize = 0
+            n = encodeUtf8(cp, out.buf[..], n)
+            out.byteStart = start
+            out.byteEnd = next
+            out.pos = it.ord
+            out.len = n
+            it.ord += 1
+            it.pos = next
+            if prev != 0 {
+                it.cjkPending = true
+                it.cjkPrev = prev
+                it.cjkPrevStart = prevStart
+                it.cjkCur = cp
+                it.cjkCurStart = start
+                it.cjkCurEnd = next
+            } else {
+                it.cjkPrev = cp
+                it.cjkPrevStart = start
+                it.cjkPrevEnd = next
+            }
+            return true
+        }
+        it.cjkPrev = 0
+        var tlen: usize = 0
+        var endPos = start
+        while it.pos < src.len {
+            let cs = it.pos
+            var ccp: u32 = 0
+            var cnx = cs + 1
+            let cb = src[cs]
+            if cb < 0x80 {
+                ccp = cb as u32
+            } else {
+                let copt = text.NextCodepoint(src, cs)
+                if copt.err == 0 && copt.val.next > cs {
+                    ccp = copt.val.value
+                    cnx = copt.val.next
+                } else {
+                    break
+                }
+            }
+            if !isUnicodeWord(ccp, it.codeMode) || isCjk(ccp) { break }
+            let lo = text.LowerUnicode(ccp)
+            let w = encodeUtf8(lo, out.buf[..], tlen)
+            if w > tlen && w <= TOK_MAX_BYTES {
+                tlen = w
+            }
+            endPos = cnx
+            it.pos = cnx
+        }
+        if tlen >= 2 {
+            out.byteStart = start
+            out.byteEnd = endPos
+            out.pos = it.ord
+            out.len = tlen
+            it.ord += 1
+            return true
+        }
+    }
+    return false
+}
