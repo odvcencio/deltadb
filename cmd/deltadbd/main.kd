@@ -159,7 +159,15 @@ enum LinkErr { Timeout, Closed, BadStartup, BadLength, }
 enum CheckErr { Failed(u32), }
 
 func copyAt(mut dst: []mut u8, p: usize, s: []u8) -> usize {
-    for i in 0..s.len { dst[p+i] = s[i]; }
+    var i: usize = 0
+    while i + 8 <= s.len {
+        wire.WirePutU64LE(dst, p + i, wire.WireGetU64LE(s, i))
+        i += 8
+    }
+    while i < s.len {
+        dst[p + i] = s[i]
+        i += 1
+    }
     return p + s.len
 }
 
@@ -723,10 +731,11 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     var updStart: usize = 0
     let conflictMode = peekOnConflict(s, tid, &mut updStart)?
     let hasRet = scanReturning(s, tid)?
+    let hasCon = storage.TblHasConstraints(tid)
     affected = 0
     while true {
         if !take(s,b"(") { fail StmtErr.Syntax }
-        let hitRow = insertTuple(s,legacy,tid,cols[0..count],conflictMode,updStart)?
+        let hitRow = insertTuple(s,legacy,tid,cols[0..count],conflictMode,updStart,hasCon)?
         if hitRow >= 0 {
             affected += 1
             if hasRet { retAppendRow(hitRow)? }
@@ -780,7 +789,7 @@ func setCell(row: i32, col: i32, value: []u8) -> void ! (StmtErr | DbErr) {
 
 // The entire VALUES list shares one preview, one constraint check per
 // tuple and one WAL record. An error in any tuple rolls back all of them.
-func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8, updStart: usize) -> i32 ! (StmtErr | DbErr) {
+func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8, updStart: usize, hasCon: bool) -> i32 ! (StmtErr | DbErr) {
     let count = cols.len
     let start = cursor
     let primary = storage.TblPrimaryColumn(tid)
@@ -946,7 +955,7 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8,
         }
         if !take(s,b")") { fail StmtErr.Syntax }
     }
-    if !legacy {
+    if !legacy && hasCon {
         if !storage.TblCheckUniqueRow(tid, row as usize) {
             if conflictMode == 1 {
                 storage.TblDeleteRow(row as usize)
@@ -975,9 +984,11 @@ func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
 }
 
 func applyArithCell(row: i32, col: i32, op: u8, delta: i64) -> void ! (StmtErr | DbErr) {
+    var d = delta
+    if op == 45 { d = -delta }
+    if storage.TblAddIntCellFast(row, col, d) == 0 { return }
     let cur = text.ParseInt(storage.TblCellView(row, col)) ?? 0i64
-    var nextV = cur + delta
-    if op == 45 { nextV = cur - delta }
+    var nextV = cur + d
     var numBuf: [24]u8
     let formatted = text.FormatI64(nextV, numBuf) ?? b"0"
     setCell(row, col, formatted)?
@@ -1540,7 +1551,7 @@ func search(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
     } else if n != 512 { fail StmtErr.BadValue; }
     var ids: [64]u32
     var scores: [64]f32
-    let count = vector.VecScoreMipsFiltered(lut,mask,ids[0..k as usize],scores[0..k as usize])
+    let count = vector.VecScoreMipsFilteredPar(lut,mask,ids[0..k as usize],scores[0..k as usize])
     var p = pairHeader(out,b"id",b"score")
     for i in 0..count {
         let start = p
@@ -1596,7 +1607,7 @@ func searchFast(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
     } else if n != 512 { fail StmtErr.BadValue; }
     var ids: [64]u32
     var scores: [64]f32
-    let count = vector.VecScoreMipsFast(lut,qsign,mask,ids[0..k as usize],scores[0..k as usize])
+    let count = vector.VecScoreMipsFastPar(lut,qsign,mask,ids[0..k as usize],scores[0..k as usize])
     var p = pairHeader(out,b"id",b"score")
     for i in 0..count {
         let start = p

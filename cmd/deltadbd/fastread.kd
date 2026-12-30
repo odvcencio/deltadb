@@ -5,6 +5,7 @@ pkg main
 
 import (
     deltadb.storage
+    deltadb.vector
     deltadb.wire
     std.text
 )
@@ -171,6 +172,90 @@ func fastEmitIntRange(tid: i32, wcid: i32, lo: i64, hi: i64, isGt: bool, isLt: b
     return fastEmitRows(tid, cols, rrows[0..got as usize], out)
 }
 
+// 7. Lock-free seqlock parallel vector search (VEC_SEARCH / VEC_SEARCH_FAST).
+// Uses stack-local flut so concurrent readers never touch shared global lut.
+func fastVecSearch(s: []u8, cur: &mut FastCur, fast: bool, mut lit: []mut u8, mut out: []mut u8) -> usize {
+    if !fastTake(s, cur, b"(", lit) { return 0 }
+    let maskTok = fastNext(s, cur, lit)
+    let maskP = text.ParseUint(maskTok)
+    if cur.eof || cur.quoted || maskP.err != 0 { return 0 }
+    if !fastTake(s, cur, b",", lit) { return 0 }
+    let kTok = fastNext(s, cur, lit)
+    let kP = text.ParseUint(kTok)
+    if cur.eof || cur.quoted || kP.err != 0 || kP.val == 0 || kP.val > 64 { return 0 }
+    var qsign: u64 = 0
+    if fast {
+        if !fastTake(s, cur, b",", lit) { return 0 }
+        let qsTok = fastNext(s, cur, lit)
+        let qsP = text.ParseUint(qsTok)
+        if cur.eof || cur.quoted || qsP.err != 0 { return 0 }
+        qsign = qsP.val
+    }
+    if !fastTake(s, cur, b",", lit) || !fastTake(s, cur, b"[", lit) { return 0 }
+    var flut: [512]f32
+    var n: usize = 0
+    while true {
+        if n >= 512 { return 0 }
+        let neg = fastTake(s, cur, b"-", lit)
+        let ftok = fastNext(s, cur, lit)
+        if cur.eof || cur.quoted { return 0 }
+        let dp = decimal(ftok)
+        if dp.err != 0 { return 0 }
+        var fv = dp.val
+        if neg { fv = -fv }
+        flut[n] = fv
+        n += 1
+        if !fastTake(s, cur, b",", lit) { break }
+    }
+    if !fastTake(s, cur, b"]", lit) || !fastTake(s, cur, b")", lit) || !fastDone(s, cur, lit) { return 0 }
+    if n == 32 {
+        if fast && qsign == 0 {
+            var bits: u64 = 0
+            for i in 0..32 {
+                if flut[i] >= 0.0f32 { bits = bits | (1u64 << (i as u32)) }
+            }
+            qsign = bits
+        }
+        while n > 0 {
+            n -= 1
+            let weight = flut[n]
+            for j in 0..16 { flut[n * 16 + j] = weight * ((j as f32) - 7.5f32) }
+        }
+    } else if n != 512 {
+        return 0
+    }
+    var ids: [64]u32
+    var scores: [64]f32
+    let k = kP.val as usize
+    var count: u32 = 0
+    if fast {
+        count = vector.VecScoreMipsFastPar(flut[..], qsign, maskP.val, ids[0..k], scores[0..k])
+    } else {
+        count = vector.VecScoreMipsFilteredPar(flut[..], maskP.val, ids[0..k], scores[0..k])
+    }
+    if 128 + (count as usize) * 48 > out.len { return 0 }
+    var p = pairHeader(out, b"id", b"score")
+    for i in 0..count {
+        let start = p
+        p = beginRow(out, p, 68, 2)
+        p = numeric(out, p, ids[i] as u64)
+        var v = scores[i]
+        let offset = p
+        p += 4
+        if v < 0.0f32 { out[p] = 45; p += 1; v = -v }
+        if !(v < 1.0e12f32) { return 0 }
+        let scaled = (v * 1000000.0f32 + 0.5f32) as u64
+        p = digits(out, p, scaled / 1000000)
+        out[p] = 46
+        p += 1
+        var d: u64 = 100000
+        while d > 0 { out[p] = (48 + (scaled / d) % 10) as u8; p += 1; d = d / 10 }
+        be(out, offset, p - offset - 4)
+        be(out, start + 1, p - start - 1)
+    }
+    return selected(out, p, count as usize)
+}
+
 func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
     if raw.len < 2 || raw[raw.len - 1] != 0 {
         return 0
@@ -183,6 +268,12 @@ func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
     }
     // 1. SELECT COUNT(*) FROM <table> [WHERE <int_idx_col> (>|>=|<|<=) A [AND <col> (<|<=|>|>=) B]] [;]
     let afterSelect = cur.pos
+    if fastTake(s, &mut cur, b"vec_search", lit) {
+        return fastVecSearch(s, &mut cur, false, lit, out)
+    }
+    if fastTake(s, &mut cur, b"vec_search_fast", lit) {
+        return fastVecSearch(s, &mut cur, true, lit, out)
+    }
     if fastTake(s, &mut cur, b"count", lit) {
         if !fastTake(s, &mut cur, b"(", lit) || !fastTake(s, &mut cur, b"*", lit) || !fastTake(s, &mut cur, b")", lit) {
             return 0

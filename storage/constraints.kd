@@ -416,3 +416,8 @@ func TblColCount(tid: i32) -> usize {
     if !tbl_valid(tid) { return 0 }
     return g_tbl.cols[tid] as usize
 }
+
+func TblHasConstraints(tid: i32) -> bool {
+    if !tbl_valid(tid) { return false }
+    return g_meta.tables[tid].pk_ncol > 0 || g_meta.tables[tid].uniq_count > 0 || g_meta.tables[tid].fk_count > 0 || g_meta.tables[tid].chk_count > 0
+}

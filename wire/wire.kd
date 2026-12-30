@@ -1,7 +1,5 @@
 pkg wire
 
-import std.crypto
-
 struct DbStorage {
     wal: [262144]u8,
     offsets: [4096]usize,
@@ -253,12 +251,55 @@ func WireWalRecordPayloadU64(idx: u32) -> u64 {
 }
 
 // Keep WAL, snapshot, and RPC checksums on the same Castagnoli convention.
-func WireCrc(data: []u8) -> u32 {
-    return crypto.Crc32cBytes(data)
+var (
+    g_crc_ready: bool = false
+    g_crc_tab: [1024]u32 // 4 x 256 slice-by-4 Castagnoli CRC-32C table (4 KiB)
+)
+
+func crcInit() {
+    if g_crc_ready { return }
+    for i in 0..256 {
+        var c: u32 = i as u32
+        for _b in 0..8 {
+            let mask: u32 = 0u32 - (c & 1u32)
+            c = (c >> 1u32) ^ (0x82f63b78u32 & mask)
+        }
+        g_crc_tab[i] = c
+    }
+    for i in 0..256 {
+        var c = g_crc_tab[i]
+        c = (c >> 8u32) ^ g_crc_tab[(c & 0xffu32) as usize]
+        g_crc_tab[256 + i] = c
+        c = (c >> 8u32) ^ g_crc_tab[(c & 0xffu32) as usize]
+        g_crc_tab[512 + i] = c
+        c = (c >> 8u32) ^ g_crc_tab[(c & 0xffu32) as usize]
+        g_crc_tab[768 + i] = c
+    }
+    g_crc_ready = true
 }
 
 func WireCrcExtend(previous: u32, data: []u8) -> u32 {
-    return crypto.Crc32cUpdate(previous, data)
+    if !g_crc_ready { crcInit() }
+    var c: u32 = previous ^ 0xffffffffu32
+    var i: usize = 0
+    let n = data.len
+    while i + 4 <= n {
+        let w = WireGetU32LE(data, i) ^ c
+        c = g_crc_tab[768 + ((w & 0xffu32) as usize)] ^
+            g_crc_tab[512 + (((w >> 8u32) & 0xffu32) as usize)] ^
+            g_crc_tab[256 + (((w >> 16u32) & 0xffu32) as usize)] ^
+            g_crc_tab[((w >> 24u32) & 0xffu32) as usize]
+        i += 4
+    }
+    while i < n {
+        c = g_crc_tab[((c ^ (data[i] as u32)) & 0xffu32) as usize] ^ (c >> 8u32)
+        i += 1
+    }
+    return c ^ 0xffffffffu32
+}
+
+func WireCrc(data: []u8) -> u32 {
+    return WireCrcExtend(0u32, data)
 }
 
 func WireWalCopyRecord(idx: u32, mut dst: []mut u8) -> usize {
@@ -286,6 +327,14 @@ func WireEncodeWal(mut f: []mut u8, kind: u8, lsn: u64, tx_id: u64, page_id: u64
     WirePutU64LE(f, 64, actor_id)
     WirePutU32LE(f, 72, WireCrc(payload))
     WirePutU32LE(f, 76, WireCrc(f[0..76]))
-    for j in 0..payload.len { f[80+j] = payload[j]; }
+    var j: usize = 0
+    while j + 8 <= payload.len {
+        WirePutU64LE(f, 80 + j, WireGetU64LE(payload, j))
+        j += 8
+    }
+    while j < payload.len {
+        f[80 + j] = payload[j]
+        j += 1
+    }
     return size
 }
