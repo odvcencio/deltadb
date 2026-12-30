@@ -72,6 +72,10 @@ enum ClientErr {
     WrongPassword,
     Refused, // any other error reply of the server
     Duplicate, // SQLSTATE 23505
+    ForeignKey, // SQLSTATE 23503
+    CheckViolation, // SQLSTATE 23514
+    NotNull, // SQLSTATE 23502
+    Aborted, // SQLSTATE 25P02
     BadSQL, // SQLSTATE 42601
 }
 
@@ -562,7 +566,32 @@ func PgIterRows(rows: []u8, pos: usize, row: &mut PgRow) -> bool {
     return true
 }
 
-func pgRead(c: &Conn, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+func pgErrFromFrame(data: []u8) -> ClientErr {
+    if text.Find(data, b"C28P01\x00").has_val {
+        return ClientErr.WrongPassword
+    }
+    if text.Find(data, b"C23505\x00").has_val {
+        return ClientErr.Duplicate
+    }
+    if text.Find(data, b"C23503\x00").has_val {
+        return ClientErr.ForeignKey
+    }
+    if text.Find(data, b"C23514\x00").has_val {
+        return ClientErr.CheckViolation
+    }
+    if text.Find(data, b"C23502\x00").has_val {
+        return ClientErr.NotNull
+    }
+    if text.Find(data, b"C25P02\x00").has_val {
+        return ClientErr.Aborted
+    }
+    if text.Find(data, b"C42601\x00").has_val {
+        return ClientErr.BadSQL
+    }
+    return ClientErr.Refused
+}
+
+func pgReadRaw(c: &Conn, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     guard frame.len >= 5 else { fail ClientErr.ShortOutput }
     receive(c, frame[0..5])?
     let size = readBE(frame, 1)?
@@ -570,23 +599,18 @@ func pgRead(c: &Conn, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /
         fail ClientErr.Malformed
     }
     receive(c, frame[5..size + 1])?
-    if frame[0] == PG_ERR {
-        let data = frame[5..size + 1]
-        if text.Find(data, b"C28P01\x00").has_val {
-            fail ClientErr.WrongPassword
-        }
-        if text.Find(data, b"C23505\x00").has_val {
-            fail ClientErr.Duplicate
-        }
-        if text.Find(data, b"C42601\x00").has_val {
-            fail ClientErr.BadSQL
-        }
-        fail ClientErr.Refused
-    }
-    guard !(frame[0] == PG_READY && (size != 5 || frame[5] != PG_IDLE)) else {
+    if frame[0] == PG_READY && (size != 5 || (frame[5] != 73 && frame[5] != 84 && frame[5] != 69)) {
         fail ClientErr.Malformed
     }
     return size + 1
+}
+
+func pgRead(c: &Conn, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    let n = pgReadRaw(c, frame)?
+    if frame[0] == PG_ERR {
+        fail pgErrFromFrame(frame[5..n])
+    }
+    return n
 }
 
 func pgLogin(c: &Conn, cfg: &Config, mut buf: []mut u8) -> void ! (ClientErr | Errno) uses /net:rw, /clock:ro {
@@ -717,4 +741,134 @@ func PgQuery(cfg: &Config, sql: []u8, mut rows: []mut u8) -> usize ! (ClientErr 
 
 func PgExec(cfg: &Config, sql: []u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
     return cfg.Exec(sql)?
+}
+
+// Persistent PostgreSQL Wire v3 session (holds BEGIN/COMMIT state and avoids
+// per-query TCP handshake overhead during benchmarks and test suites).
+struct PgConn {
+    conn: Conn,
+    txStatus: u8,
+    sqlstate: [5]u8,
+}
+
+func pgExtractSqlstate(data: []u8, mut out: []mut u8) {
+    for j in 0..5 { out[j] = 0 }
+    var p: usize = 0
+    while p + 1 < data.len && data[p] != 0 {
+        let code = data[p]
+        let endOpt = text.FindByte(data[p + 1..data.len], 0)
+        guard endOpt.has_val else { return }
+        let flen = endOpt.val
+        if code == 67 && flen == 5 { // 'C' SQLSTATE
+            for j in 0..5 { out[j] = data[p + 1 + j] }
+            return
+        }
+        p = p + 1 + flen + 1
+    }
+}
+
+func PgOpen(cfg: &Config) -> PgConn ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    var c = connect(cfg.addr)?
+    c.deadline = clock.mono_ns() + 60_000_000_000
+    var buf: [32768]u8
+    let login = pgLogin(&c, cfg, buf[..])
+    if login.err != 0 {
+        net.close(c.fd)
+        login?
+    }
+    var pc: PgConn
+    pc.conn = c
+    pc.txStatus = PG_IDLE
+    return pc
+}
+
+func (pc: &mut PgConn) Close() uses /net:rw, /clock:ro {
+    terminate(&pc.conn)
+    net.close(pc.conn.fd)
+}
+
+func (pc: &mut PgConn) RunBuf(sql: []u8, mut buf: []mut u8, mut rows: []mut u8, exec: bool) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    pc.conn.deadline = clock.mono_ns() + 60_000_000_000
+    let n = PgMessage(buf, PG_QUERY, sql)
+    guard n <= buf.len else {
+        fail ClientErr.BadArgument
+    }
+    send(&pc.conn, buf[0..n])?
+    var used: usize = 0
+    var affected: usize = 0
+    var complete = false
+    var sawErr = false
+    var errKind: ClientErr = ClientErr.Refused
+    for j in 0..5 { pc.sqlstate[j] = 0 }
+    while true {
+        let size = pgReadRaw(&pc.conn, buf)?
+        let kind = buf[0]
+        if kind == PG_NOTICE || kind == PG_PARAM || kind == PG_KEY {
+            continue
+        }
+        if kind == PG_ERR {
+            let payload = buf[5..size]
+            pgExtractSqlstate(payload, pc.sqlstate[..])
+            errKind = pgErrFromFrame(payload)
+            sawErr = true
+            continue
+        }
+        if kind == PG_READY {
+            pc.txStatus = buf[5]
+            if sawErr {
+                fail errKind
+            }
+            if !complete {
+                fail ClientErr.Malformed
+            }
+            if exec {
+                return affected
+            }
+            return used
+        }
+        if sawErr { continue }
+        guard !complete else {
+            fail ClientErr.Malformed
+        }
+        if kind == PG_ROWDESC {
+            continue
+        }
+        if kind == PG_ROW {
+            if !exec {
+                var row: PgRow
+                guard PgIterRows(buf[0..size], 0, &mut row) else {
+                    fail ClientErr.Malformed
+                }
+                used = text.Put(rows, used, buf[0..size])
+                guard used <= rows.len else {
+                    fail ClientErr.ShortOutput
+                }
+            }
+        } else if kind == PG_CMDCOMPLETE {
+            affected = PgAffected(buf[5..size])?
+            complete = true
+        } else {
+            fail ClientErr.Malformed
+        }
+    }
+}
+
+func (pc: &mut PgConn) QueryBuf(sql: []u8, mut frame: []mut u8, mut rows: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    return pc.RunBuf(sql, frame, rows, false)?
+}
+
+func (pc: &mut PgConn) Query(sql: []u8, mut rows: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    var buf: [65536]u8
+    return pc.RunBuf(sql, buf[..], rows, false)?
+}
+
+func (pc: &mut PgConn) ExecBuf(sql: []u8, mut frame: []mut u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    var empty: [1]u8
+    return pc.RunBuf(sql, frame, empty[..], true)?
+}
+
+func (pc: &mut PgConn) Exec(sql: []u8) -> usize ! (ClientErr | Errno) uses /net:rw, /clock:ro {
+    var buf: [65536]u8
+    var empty: [1]u8
+    return pc.RunBuf(sql, buf[..], empty[..], true)?
 }

@@ -35,6 +35,23 @@ inbox: [116]Mailbox
 batcher: CommitGroup
 )
 
+func hasWordCI(s: []u8, word: []u8) -> bool {
+    var i: usize = 0
+    var inStr = false
+    while i < s.len {
+        let c = s[i]
+        if c == 39 { inStr = !inStr; i += 1; continue }
+        if !inStr && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            let st = i
+            while i < s.len && ((s[i] >= 65 && s[i] <= 90) || (s[i] >= 97 && s[i] <= 122) || s[i] == 95) { i += 1 }
+            if wire.PgwEq(s[st..i], word) { return true }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 // Classify only commands with bounded replies. The actual parser still
 // checks the entire statement and the transaction state under the lock.
 func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
@@ -46,7 +63,7 @@ func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
         p += 1
     }
     var end = p
-    while end < s.len && s[end] > 32 && s[end] != 59 {
+    while end < s.len && s[end] > 32 && s[end] != 59 && s[end] != 40 {
         end += 1
     }
     let verb = s[p..end]
@@ -62,7 +79,11 @@ func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
     if s.len + 2 > GROUP_LIMIT {
         return 0
     }
+    if wire.PgwEq(verb, b"vec_upsert") {
+        return s.len + 2
+    }
     if wire.PgwEq(verb, b"insert") || wire.PgwEq(verb, b"update") || wire.PgwEq(verb, b"delete") {
+        if hasWordCI(s, b"returning") { return 0 }
         return s.len + 2
     }
     return 0
@@ -224,16 +245,10 @@ func commitMulti(lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | stor
                 halted = true
                 synced?
             }
-            storage.TblRelease()
-            if stagedVectors {
-                let vp = persistVectors(data)
-                if vp.err != 0 {
-                    halted = true
-                    vp?
-                }
-            }
+            storage.TblReleaseHistory(db.commit_lsn)
+            stagedVectors = false
         } else {
-            storage.TblRelease()
+            storage.TblReleaseHistory(db.commit_lsn)
         }
         return 0
     }
@@ -318,12 +333,14 @@ func groupRequest(id: usize, s: []u8, reserve: usize, lock: chan<u8>, gate: chan
     atomic.store_i64(&mut ready[id], 1)
     let permit = <-gate
     let token = <-lock
+    beginWriteSeq()
     if atomic.load_i64(&ready[id]) == 1 {
         flushGroup(id, lock)
     }
     assert(atomic.load_i64(&ready[id]) == 2)
     let n = copyAt(out, 0, inbox[id].output[0..inbox[id].reply])
     atomic.store_i64(&mut ready[id], 0)
+    endWriteSeq()
     lock <- token
     gate <- permit
     return n

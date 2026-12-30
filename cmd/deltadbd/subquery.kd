@@ -1,0 +1,612 @@
+// CTEs (WITH name AS (SELECT ...) SELECT ...) and WHERE subqueries
+// (IN / NOT IN / EXISTS / NOT EXISTS / scalar comparisons).
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.text
+)
+
+const (
+    CTE_MAX_ROWS: usize = 4096
+    CTE_MAX_COLS: usize = 16
+    CTE_POOL_CAP: usize = 524288
+    SUBQ_MAX_ROWS: usize = 4096
+    SUBQ_POOL_CAP: usize = 262144
+)
+
+@guarded
+var (
+    cteNameBuf: [64]u8
+    cteColName: [512]u8
+    cteColNameOff: [16]u16
+    cteColNameLen: [16]u16
+    cteColOid: [16]u32
+    cteCellOff: [65536]u32
+    cteCellLen: [65536]u16
+    cteCellNull: [65536]bool
+    ctePool: [524288]u8
+    cteIdx: [4096]u32
+
+    subqRows: [4096]u32
+    subqOff: [4096]u32
+    subqLen: [4096]u16
+    subqNull: [4096]bool
+    subqPool: [262144]u8
+)
+
+func cteCmpCell(a: []u8, b: []u8, oid: u32) -> i32 {
+    if oid == 20 {
+        let pa = text.ParseInt(a)
+        let pb = text.ParseInt(b)
+        if pa.err == 0 && pb.err == 0 {
+            if pa.val < pb.val { return -1 }
+            if pa.val > pb.val { return 1 }
+            return 0
+        }
+    }
+    if oid == 700 {
+        let fa = decimal(a)
+        let fb = decimal(b)
+        if fa.err == 0 && fb.err == 0 {
+            if fa.val < fb.val { return -1 }
+            if fa.val > fb.val { return 1 }
+            return 0
+        }
+    }
+    let lim = min(a.len, b.len)
+    for i in 0..lim {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+func cteFindCol(nCols: usize, name: []u8) -> i32 {
+    let bare = stripQual(name)
+    for c in 0..nCols {
+        let off = cteColNameOff[c] as usize
+        let len = cteColNameLen[c] as usize
+        if wire.PgwEq(cteColName[off..off + len], bare) { return c as i32 }
+    }
+    return -1
+}
+
+func cteCell(r: usize, c: usize) -> []u8 {
+    let idx = r * CTE_MAX_COLS + c
+    let off = cteCellOff[idx] as usize
+    let len = cteCellLen[idx] as usize
+    return ctePool[off..off + len]
+}
+
+// Extract balanced parenthesized text starting right after '('.
+// Leaves cursor right after matching ')'.
+func extractParens(s: []u8) -> []u8 ! StmtErr {
+    let start = cursor
+    var depth: usize = 1
+    while cursor < s.len && depth > 0 {
+        let ch = s[cursor]
+        if ch == 39 {
+            cursor += 1
+            while cursor < s.len {
+                if s[cursor] == 39 {
+                    cursor += 1
+                    if cursor < s.len && s[cursor] == 39 { cursor += 1; continue }
+                    break
+                }
+                cursor += 1
+            }
+            continue
+        }
+        if ch == 40 { depth += 1 }
+        else if ch == 41 {
+            depth -= 1
+            if depth == 0 {
+                let inner = s[start..cursor]
+                cursor += 1
+                return inner
+            }
+        }
+        cursor += 1
+    }
+    fail StmtErr.Syntax
+}
+
+// Handles `WITH <cte> AS (SELECT ...) SELECT ... FROM <cte> [WHERE ...] [ORDER BY ...] [LIMIT K]`.
+func trySelectWith(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    let cteName = nextToken(s)
+    if eof || cteName.len == 0 || cteName.len > cteNameBuf.len { fail StmtErr.Syntax }
+    let cteNameLen = copyAt(cteNameBuf, 0, cteName)
+    if !take(s, b"as") || !take(s, b"(") { fail StmtErr.Syntax }
+    let inner = extractParens(s)?
+    let outerStart = cursor
+    if !take(s, b"select") { fail StmtErr.Syntax }
+
+    // Materialize inner SELECT from a base table.
+    let savedCursor = outerStart
+    cursor = 0
+    if !take(inner, b"select") { fail StmtErr.Syntax }
+    let iStar = take(inner, b"*")
+    var iColCount: usize = 0
+    var iColNames: [16]usize
+    var iColLens: [16]usize
+    var iNameBuf: [512]u8
+    var iNameUsed: usize = 0
+    if !iStar {
+        while true {
+            if iColCount >= CTE_MAX_COLS { fail StmtErr.TooLong }
+            let ct = stripQual(nextToken(inner))
+            if eof || ct.len == 0 { fail StmtErr.Syntax }
+            iColNames[iColCount] = iNameUsed
+            iColLens[iColCount] = copyAt(iNameBuf, iNameUsed, ct) - iNameUsed
+            iNameUsed += iColLens[iColCount]
+            iColCount += 1
+            if !take(inner, b",") { break }
+        }
+    }
+    if !take(inner, b"from") { fail StmtErr.Syntax }
+    let srcName = nextToken(inner)
+    let tid = storage.TblFind(srcName)
+    if tid < 0 { fail StmtErr.NoTable }
+    track(tx, 2, 0)?
+    var iCols: [16]i32
+    if iStar {
+        while iColCount < CTE_MAX_COLS && storage.TblColPgOid(tid, iColCount as i32) != 0 {
+            iCols[iColCount] = iColCount as i32
+            iColCount += 1
+        }
+    } else {
+        for c in 0..iColCount {
+            iCols[c] = storage.TblFindCol(tid, iNameBuf[iColNames[c]..iColNames[c] + iColLens[c]])
+            if iCols[c] < 0 { fail StmtErr.NoColumn }
+        }
+    }
+    var n: usize = 0
+    if take(inner, b"where") {
+        let subqN = tryWhereSubquery(inner, tid)?
+        if subqN >= 0 { n = subqN as usize }
+        else { n = whereRows(inner, tid)? }
+    } else {
+        n = storage.TblScan(tid, queryRows)
+    }
+    n = orderRows(inner, tid, -1, n)?
+    if !done(inner) { fail StmtErr.Syntax }
+    if n > CTE_MAX_ROWS { fail DbErr.ReplyTooLarge }
+
+    // Save column metadata & materialize rows into CTE buffer.
+    var nmUsed: usize = 0
+    for c in 0..iColCount {
+        let cname = storage.TblColumnName(tid, iCols[c])
+        cteColNameOff[c] = nmUsed as u16
+        cteColNameLen[c] = cname.len as u16
+        nmUsed = copyAt(cteColName, nmUsed, cname)
+        cteColOid[c] = storage.TblColPgOid(tid, iCols[c])
+    }
+    var poolUsed: usize = 0
+    for r in 0..n {
+        let rowId = queryRows[positions[r]] as i32
+        for c in 0..iColCount {
+            let slot = r * CTE_MAX_COLS + c
+            if storage.TblIsNull(rowId, iCols[c]) {
+                cteCellNull[slot] = true
+                cteCellOff[slot] = poolUsed as u32
+                cteCellLen[slot] = 0
+            } else {
+                let cv = storage.TblCellView(rowId, iCols[c])
+                if poolUsed + cv.len > CTE_POOL_CAP { fail DbErr.ReplyTooLarge }
+                cteCellNull[slot] = false
+                cteCellOff[slot] = poolUsed as u32
+                cteCellLen[slot] = cv.len as u16
+                poolUsed = copyAt(ctePool, poolUsed, cv)
+            }
+        }
+    }
+
+    // Now parse outer SELECT against materialized CTE.
+    cursor = savedCursor
+    take(s, b"select")
+    let oStar = take(s, b"*")
+    var oCount: usize = 0
+    var oCols: [16]i32
+    if oStar {
+        oCount = iColCount
+        for c in 0..oCount { oCols[c] = c as i32 }
+    } else {
+        while true {
+            if oCount >= CTE_MAX_COLS { fail StmtErr.TooLong }
+            let ct = nextToken(s)
+            let ci = cteFindCol(iColCount, ct)
+            if ci < 0 { fail StmtErr.NoColumn }
+            oCols[oCount] = ci
+            oCount += 1
+            if !take(s, b",") { break }
+        }
+    }
+    if !take(s, b"from") { fail StmtErr.Syntax }
+    let fromTbl = nextToken(s)
+    if !wire.PgwEq(fromTbl, cteNameBuf[0..cteNameLen]) { fail StmtErr.NoTable }
+
+    // Simple WHERE filters on CTE (up to 4 AND predicates).
+    var wfCol: [4]i32
+    var wfOp: [4]u8
+    var wfValOff: [4]usize
+    var wfValLen: [4]usize
+    var wfValBuf: [512]u8
+    var wfValUsed: usize = 0
+    var wfCount: usize = 0
+    if take(s, b"where") {
+        while true {
+            if wfCount >= 4 { fail StmtErr.TooLong }
+            let wc = cteFindCol(iColCount, nextToken(s))
+            if wc < 0 { fail StmtErr.NoColumn }
+            let op = nextToken(s)
+            var opc: u8 = 0
+            if storage.TblEqual(op, b"=") { opc = 1 }
+            else if storage.TblEqual(op, b"!=") || storage.TblEqual(op, b"<>") { opc = 2 }
+            else if storage.TblEqual(op, b"<") { opc = 3 }
+            else if storage.TblEqual(op, b"<=") { opc = 4 }
+            else if storage.TblEqual(op, b">") { opc = 5 }
+            else if storage.TblEqual(op, b">=") { opc = 6 }
+            else { fail StmtErr.Syntax }
+            let val = nextToken(s)
+            wfCol[wfCount] = wc
+            wfOp[wfCount] = opc
+            wfValOff[wfCount] = wfValUsed
+            wfValLen[wfCount] = val.len
+            wfValUsed = copyAt(wfValBuf, wfValUsed, val)
+            wfCount += 1
+            if !take(s, b"and") { break }
+        }
+    }
+
+    var kept: usize = 0
+    for r in 0..n {
+        var ok = true
+        for k in 0..wfCount {
+            let c = wfCol[k] as usize
+            let slot = r * CTE_MAX_COLS + c
+            if cteCellNull[slot] { ok = false; break }
+            let cmp = cteCmpCell(cteCell(r, c), wfValBuf[wfValOff[k]..wfValOff[k] + wfValLen[k]], cteColOid[c])
+            let op = wfOp[k]
+            if (op == 1 && cmp != 0) || (op == 2 && cmp == 0) ||
+                (op == 3 && cmp >= 0) || (op == 4 && cmp > 0) ||
+                (op == 5 && cmp <= 0) || (op == 6 && cmp < 0) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            cteIdx[kept] = r as u32
+            kept += 1
+        }
+    }
+
+    // Optional ORDER BY on outer CTE.
+    if take(s, b"order") {
+        if !take(s, b"by") { fail StmtErr.Syntax }
+        let oc = cteFindCol(iColCount, nextToken(s))
+        if oc < 0 { fail StmtErr.NoColumn }
+        let desc = take(s, b"desc")
+        if !desc { take(s, b"asc") }
+        let oid = cteColOid[oc as usize]
+        var i: usize = 1
+        while i < kept {
+            let cur = cteIdx[i]
+            var j = i
+            while j > 0 {
+                let prev = cteIdx[j - 1]
+                let cmp = cteCmpCell(cteCell(cur as usize, oc as usize), cteCell(prev as usize, oc as usize), oid)
+                var before = cmp < 0
+                if desc { before = cmp > 0 }
+                if !before { break }
+                cteIdx[j] = prev
+                j -= 1
+            }
+            cteIdx[j] = cur
+            i += 1
+        }
+    }
+    var lim = kept
+    if take(s, b"limit") && !take(s, b"all") {
+        let lp = number(nextToken(s))?
+        if lp < kept as u64 { lim = lp as usize }
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if explain { return single(out, b"QUERY PLAN", b"Materialized CTE Scan", true) }
+
+    var p = beginRow(out, 0, 84, oCount)
+    for c in 0..oCount {
+        let ci = oCols[c] as usize
+        let off = cteColNameOff[ci] as usize
+        let len = cteColNameLen[ci] as usize
+        p = column(out, p, cteColName[off..off + len], cteColOid[ci])
+    }
+    be(out, 1, p - 1)
+    for i in 0..lim {
+        let r = cteIdx[i] as usize
+        if p + 7 + oCount * 32 + 64 > out.len { fail DbErr.ReplyTooLarge }
+        let base = p
+        p = beginRow(out, p, 68, oCount)
+        for c in 0..oCount {
+            let ci = oCols[c] as usize
+            let slot = r * CTE_MAX_COLS + ci
+            if cteCellNull[slot] {
+                be(out, p, 0xffffffff)
+                p += 4
+            } else {
+                p = field(out, p, cteCell(r, ci))
+            }
+        }
+        be(out, base + 1, p - base - 1)
+    }
+    return selected(out, p, lim)
+}
+
+func runSubqValues(inner: []u8, outCount: &mut usize, outOid: &mut u32) -> bool ! StmtErr {
+    let saved = cursor
+    cursor = 0
+    if !take(inner, b"select") { cursor = saved; return false }
+    let isCnt = take(inner, b"count")
+    var aggKind: u8 = 0
+    var colTok: []u8 = b""
+    if isCnt {
+        if !take(inner, b"(") { fail StmtErr.Syntax }
+        if take(inner, b"*") { aggKind = 1 }
+        else { aggKind = 2; colTok = stripQual(nextToken(inner)) }
+        if !take(inner, b")") { fail StmtErr.Syntax }
+    } else if take(inner, b"min") {
+        if !take(inner, b"(") { fail StmtErr.Syntax }
+        aggKind = 3
+        colTok = stripQual(nextToken(inner))
+        if !take(inner, b")") { fail StmtErr.Syntax }
+    } else if take(inner, b"max") {
+        if !take(inner, b"(") { fail StmtErr.Syntax }
+        aggKind = 4
+        colTok = stripQual(nextToken(inner))
+        if !take(inner, b")") { fail StmtErr.Syntax }
+    } else if take(inner, b"sum") {
+        if !take(inner, b"(") { fail StmtErr.Syntax }
+        aggKind = 5
+        colTok = stripQual(nextToken(inner))
+        if !take(inner, b")") { fail StmtErr.Syntax }
+    } else if take(inner, b"avg") {
+        if !take(inner, b"(") { fail StmtErr.Syntax }
+        aggKind = 6
+        colTok = stripQual(nextToken(inner))
+        if !take(inner, b")") { fail StmtErr.Syntax }
+    } else {
+        colTok = stripQual(nextToken(inner))
+    }
+    if !take(inner, b"from") { fail StmtErr.Syntax }
+    let itid = storage.TblFind(nextToken(inner))
+    if itid < 0 { fail StmtErr.NoTable }
+    var icol: i32 = -1
+    if aggKind != 1 {
+        if storage.TblEqual(colTok, b"*") { icol = 0 }
+        else {
+            icol = storage.TblFindCol(itid, colTok)
+            if icol < 0 { fail StmtErr.NoColumn }
+        }
+        *outOid = storage.TblColPgOid(itid, icol)
+    } else {
+        *outOid = 20
+    }
+    var n: usize = 0
+    if take(inner, b"where") { n = whereRows(inner, itid)? }
+    else { n = storage.TblScan(itid, subqRows) }
+    // whereRows writes into queryRows; copy if WHERE ran.
+    if n > SUBQ_MAX_ROWS { fail StmtErr.TooLong }
+    // Re-check via cursor: simpler — always copy if we used whereRows.
+    cursor = 0
+    var usedWhere = false
+    while cursor < inner.len {
+        let t = nextToken(inner)
+        if !quoted && wire.PgwEq(t, b"where") { usedWhere = true; break }
+    }
+    if usedWhere {
+        for i in 0..n { subqRows[i] = queryRows[i] }
+    }
+    if aggKind != 0 {
+        var used: usize = 0
+        var numBuf: [64]u8
+        var outSlice: []u8 = b""
+        if aggKind == 1 {
+            outSlice = text.FormatI64(n as i64, numBuf) ?? b"0"
+            *outOid = 20
+        } else if aggKind == 2 {
+            var cnt: i64 = 0
+            for i in 0..n { if !storage.TblIsNull(subqRows[i] as i32, icol) { cnt += 1 } }
+            outSlice = text.FormatI64(cnt, numBuf) ?? b"0"
+            *outOid = 20
+        } else if aggKind == 5 {
+            var sI: i64 = 0
+            var sF: f64 = 0.0
+            let isF = *outOid == 700
+            for i in 0..n {
+                let r = subqRows[i] as i32
+                if !storage.TblIsNull(r, icol) {
+                    let cv = storage.TblCellView(r, icol)
+                    if isF { sF += (decimal(cv) ?? 0.0f32) as f64 }
+                    else { sI += text.ParseInt(cv) ?? 0i64 }
+                }
+            }
+            if isF { let e = aggFormatFloat(numBuf, 0, sF); outSlice = numBuf[0..e] }
+            else { outSlice = text.FormatI64(sI, numBuf) ?? b"0" }
+        } else if aggKind == 6 {
+            var sF: f64 = 0.0
+            var cnt: i64 = 0
+            for i in 0..n {
+                let r = subqRows[i] as i32
+                if !storage.TblIsNull(r, icol) {
+                    sF += (decimal(storage.TblCellView(r, icol)) ?? 0.0f32) as f64
+                    cnt += 1
+                }
+            }
+            var avg: f64 = 0.0
+            if cnt > 0 { avg = sF / (cnt as f64) }
+            let e = aggFormatFloat(numBuf, 0, avg)
+            outSlice = numBuf[0..e]
+            *outOid = 700
+        } else {
+            var bestSet = false
+            var bestOff: usize = 0
+            var bestLen: usize = 0
+            for i in 0..n {
+                let r = subqRows[i] as i32
+                if storage.TblIsNull(r, icol) { continue }
+                let cv = storage.TblCellView(r, icol)
+                if !bestSet {
+                    bestSet = true
+                    bestOff = used
+                    bestLen = cv.len
+                    used = copyAt(subqPool, used, cv)
+                } else {
+                    let cmp = cteCmpCell(cv, subqPool[bestOff..bestOff + bestLen], *outOid)
+                    if (aggKind == 3 && cmp < 0) || (aggKind == 4 && cmp > 0) {
+                        used = 0
+                        bestOff = 0
+                        bestLen = cv.len
+                        used = copyAt(subqPool, 0, cv)
+                    }
+                }
+            }
+            subqNull[0] = !bestSet
+            subqOff[0] = bestOff as u32
+            subqLen[0] = bestLen as u16
+            *outCount = 1
+            cursor = saved
+            return true
+        }
+        subqNull[0] = false
+        subqOff[0] = 0
+        subqLen[0] = copyAt(subqPool, 0, outSlice) as u16
+        *outCount = 1
+        cursor = saved
+        return true
+    }
+    var used: usize = 0
+    for i in 0..n {
+        let r = subqRows[i] as i32
+        if storage.TblIsNull(r, icol) {
+            subqNull[i] = true
+            subqOff[i] = used as u32
+            subqLen[i] = 0
+        } else {
+            let cv = storage.TblCellView(r, icol)
+            if used + cv.len > SUBQ_POOL_CAP { fail StmtErr.TooLong }
+            subqNull[i] = false
+            subqOff[i] = used as u32
+            subqLen[i] = cv.len as u16
+            used = copyAt(subqPool, used, cv)
+        }
+    }
+    *outCount = n
+    cursor = saved
+    return true
+}
+
+// Fast check for `WHERE ... IN (SELECT ...)`, `EXISTS (SELECT ...)`, or `col <op> (SELECT ...)`.
+// Returns -1 if not a subquery WHERE clause.
+func tryWhereSubquery(s: []u8, tid: i32) -> i32 ! StmtErr {
+    let saved = cursor
+    var found = false
+    while cursor < s.len {
+        let tok = nextToken(s)
+        if eof { break }
+        if !quoted && (wire.PgwEq(tok, b"exists") || wire.PgwEq(tok, b"in")) && take(s, b"(") {
+            if take(s, b"select") { found = true; break }
+        }
+        if !quoted && (storage.TblEqual(tok, b"=") || storage.TblEqual(tok, b"!=") || storage.TblEqual(tok, b"<>") ||
+            storage.TblEqual(tok, b"<") || storage.TblEqual(tok, b"<=") || storage.TblEqual(tok, b">") || storage.TblEqual(tok, b">=")) && take(s, b"(") {
+            if take(s, b"select") { found = true; break }
+        }
+        if !quoted && (wire.PgwEq(tok, b"order") || wire.PgwEq(tok, b"limit") || wire.PgwEq(tok, b"group")) { break }
+    }
+    cursor = saved
+    if !found { return -1 }
+
+    // Case 1: [NOT] EXISTS (SELECT ...)
+    let negExists = take(s, b"not")
+    if take(s, b"exists") {
+        if !take(s, b"(") { fail StmtErr.Syntax }
+        let inner = extractParens(s)?
+        var sc: usize = 0
+        var soid: u32 = 20
+        let _ok = runSubqValues(inner, &mut sc, &mut soid)?
+        let hit = sc > 0
+        if (negExists && hit) || (!negExists && !hit) { return 0 }
+        return storage.TblScan(tid, queryRows) as i32
+    }
+    cursor = saved
+
+    // Case 2: col [NOT] IN (SELECT ...) OR col <op> (SELECT ...)
+    let cname = stripQual(nextToken(s))
+    let col = storage.TblFindCol(tid, cname)
+    if col < 0 { fail StmtErr.NoColumn }
+    let oid = storage.TblColPgOid(tid, col)
+    let isNot = take(s, b"not")
+    if take(s, b"in") {
+        if !take(s, b"(") { fail StmtErr.Syntax }
+        let inner = extractParens(s)?
+        var sc: usize = 0
+        var soid: u32 = oid
+        let _ok = runSubqValues(inner, &mut sc, &mut soid)?
+        let n = storage.TblScan(tid, queryRows)
+        var kept: usize = 0
+        for i in 0..n {
+            let r = queryRows[i] as i32
+            if storage.TblIsNull(r, col) { continue }
+            let cv = storage.TblCellView(r, col)
+            var matched = false
+            var anyNull = false
+            for j in 0..sc {
+                if subqNull[j] { anyNull = true; continue }
+                let off = subqOff[j] as usize
+                let len = subqLen[j] as usize
+                if cteCmpCell(cv, subqPool[off..off + len], oid) == 0 { matched = true; break }
+            }
+            if isNot {
+                if !matched && !anyNull { queryRows[kept] = queryRows[i]; kept += 1 }
+            } else {
+                if matched { queryRows[kept] = queryRows[i]; kept += 1 }
+            }
+        }
+        return kept as i32
+    }
+    if isNot { fail StmtErr.Syntax }
+    let op = nextToken(s)
+    var opc: u8 = 0
+    if storage.TblEqual(op, b"=") { opc = 1 }
+    else if storage.TblEqual(op, b"!=") || storage.TblEqual(op, b"<>") { opc = 2 }
+    else if storage.TblEqual(op, b"<") { opc = 3 }
+    else if storage.TblEqual(op, b"<=") { opc = 4 }
+    else if storage.TblEqual(op, b">") { opc = 5 }
+    else if storage.TblEqual(op, b">=") { opc = 6 }
+    else { fail StmtErr.Syntax }
+    if !take(s, b"(") { fail StmtErr.Syntax }
+    let inner = extractParens(s)?
+    var sc: usize = 0
+    var soid: u32 = oid
+    let _ok = runSubqValues(inner, &mut sc, &mut soid)?
+    if sc == 0 || subqNull[0] { return 0 }
+    let sv = subqPool[subqOff[0] as usize..(subqOff[0] as usize) + (subqLen[0] as usize)]
+    let n = storage.TblScan(tid, queryRows)
+    var kept: usize = 0
+    var cmpOid = oid
+    if soid == 700 || oid == 700 { cmpOid = 700 }
+    for i in 0..n {
+        let r = queryRows[i] as i32
+        if storage.TblIsNull(r, col) { continue }
+        let cmp = cteCmpCell(storage.TblCellView(r, col), sv, cmpOid)
+        if (opc == 1 && cmp == 0) || (opc == 2 && cmp != 0) ||
+            (opc == 3 && cmp < 0) || (opc == 4 && cmp <= 0) ||
+            (opc == 5 && cmp > 0) || (opc == 6 && cmp >= 0) {
+            queryRows[kept] = queryRows[i]
+            kept += 1
+        }
+    }
+    return kept as i32
+}

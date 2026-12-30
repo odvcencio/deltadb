@@ -1,0 +1,418 @@
+// Pure-Kuda zero-GIL PGWire benchmark suite (runs identically against DeltaDB,
+// PostgreSQL 16, and single-node CockroachDB via persistent client.PgConn).
+// Usage:
+//   native_bench sql        <host:port> <user> <database> [rows]
+//   native_bench multimodel <host:port> <user> <database>
+pkg main
+
+import (
+    deltadb.client
+    std.text
+)
+
+const MAX_LAT: usize = 8192
+
+@guarded
+var (
+    g_cfg: client.Config
+    g_rows: usize = 1000000
+    g_mode: usize = 0 // 0=read, 1=write, 2=mixed
+    g_clients: usize = 1
+    g_ops_per: usize = 100
+    g_errs: i64 = 0
+    g_lat: [8192]i64
+    g_lat_n: i64 = 0
+    g_scratch: [8192]i64
+    g_frame: [655360]u8 // 100 * 65536? no, 100 * 6144 = 614400
+    g_rbuf: [655360]u8
+    g_sql_buf: [65536]u8
+    g_row_big: [262144]u8
+)
+
+const WORKER_BUF: usize = 6144
+
+func xs64(s: &mut u64) -> u64 {
+    var x = *s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *s = x
+    return x
+}
+
+func sortI64(mut a: []mut i64, n: usize) {
+    // Simple shell sort: zero extra memory, O(n log^1.2 n), plenty fast for <= 8192 samples.
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let tmp = a[i]
+            var j = i
+            while j >= gap && a[j - gap] > tmp {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = tmp
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+func printMetric(name: str, ops: usize, elapsedNs: i64, errs: i64, latCount: usize) uses /io/stdout:wo {
+    var opsPerS: i64 = 0
+    if elapsedNs > 0 {
+        opsPerS = ((ops as i64) * 1_000_000_000) / elapsedNs
+    }
+    var p50Us: i64 = 0
+    var p95Us: i64 = 0
+    var p99Us: i64 = 0
+    if latCount > 0 {
+        sortI64(g_lat[0..latCount], latCount)
+        p50Us = g_lat[latCount / 2] / 1000
+        p95Us = g_lat[(latCount * 95) / 100] / 1000
+        p99Us = g_lat[(latCount * 99) / 100] / 1000
+    }
+    println("METRIC {} ops={} elapsed_ms={} ops_per_s={} p50_us={} p95_us={} p99_us={} errs={}",
+        name, ops, elapsedNs / 1_000_000, opsPerS, p50Us, p95Us, p99Us, errs)
+}
+
+func workerRun(wid: usize) uses /net:rw, /clock:ro {
+    if wid >= g_clients { return }
+    let off = wid * WORKER_BUF
+    var rng: u64 = 0x9e3779b97f4a7c15u64 ^ ((wid as u64 + 1) * 0xbf58476d1ce4e5b9u64)
+    let pcr = client.PgOpen(&g_cfg)
+    if pcr.err != 0 {
+        atomic.add_i64(&mut g_errs, g_ops_per as i64)
+        return
+    }
+    var pc = pcr.val
+    defer pc.Close()
+    var sql: [128]u8
+    var dig: [24]u8
+    let baseId = ((wid * 1000) % g_rows) as u64
+    let span: u64 = 1000
+    for i in 0..g_ops_per {
+        let r = xs64(&mut rng)
+        let isWrite = g_mode == 1 || (g_mode == 2 && (r % 5) == 0)
+        var qlen: usize = 0
+        if isWrite {
+            let id = (baseId + ((i as u64) % span)) % (g_rows as u64)
+            qlen = text.Put(sql, 0, b"UPDATE accounts SET balance = balance + 1 WHERE id = ")
+            qlen = text.Put(sql, qlen, text.FormatU64(id, dig) ?? b"0")
+        } else {
+            let id = r % (g_rows as u64)
+            qlen = text.Put(sql, 0, b"SELECT id, bid, balance, filler FROM accounts WHERE id = ")
+            qlen = text.Put(sql, qlen, text.FormatU64(id, dig) ?? b"0")
+        }
+        let t0 = clock.mono_ns()
+        var ok = false
+        if isWrite {
+            let res = pc.ExecBuf(sql[0..qlen], g_frame[off..off + WORKER_BUF])
+            ok = res.err == 0
+        } else {
+            let res = pc.QueryBuf(sql[0..qlen], g_frame[off..off + WORKER_BUF], g_rbuf[off..off + WORKER_BUF])
+            ok = res.err == 0 && res.val > 0
+        }
+        let dt = clock.mono_ns() - t0
+        if !ok {
+            atomic.add_i64(&mut g_errs, 1)
+        }
+        let slot = atomic.add_i64(&mut g_lat_n, 1) - 1
+        if slot >= 0 && (slot as usize) < MAX_LAT {
+            g_lat[slot as usize] = dt
+        }
+    }
+}
+
+func runGroup(g: usize) uses /net:rw, /clock:ro {
+    let b = g * 10
+    par {
+        workerRun(b + 0)
+        workerRun(b + 1)
+        workerRun(b + 2)
+        workerRun(b + 3)
+        workerRun(b + 4)
+        workerRun(b + 5)
+        workerRun(b + 6)
+        workerRun(b + 7)
+        workerRun(b + 8)
+        workerRun(b + 9)
+    }
+}
+
+func benchConcurrent(name: str, mode: usize, clients: usize, totalOps: usize) uses /net:rw, /clock:ro, /io/stdout:wo {
+    g_mode = mode
+    g_clients = clients
+    g_ops_per = totalOps / clients
+    let actualOps = g_ops_per * clients
+    atomic.store_i64(&mut g_errs, 0)
+    atomic.store_i64(&mut g_lat_n, 0)
+    let t0 = clock.mono_ns()
+    if clients <= 1 {
+        workerRun(0)
+    } else if clients <= 20 {
+        par {
+            workerRun(0); workerRun(1); workerRun(2); workerRun(3)
+            workerRun(4); workerRun(5); workerRun(6); workerRun(7)
+            workerRun(8); workerRun(9); workerRun(10); workerRun(11)
+            workerRun(12); workerRun(13); workerRun(14); workerRun(15)
+            workerRun(16); workerRun(17); workerRun(18); workerRun(19)
+        }
+    } else {
+        // 10 groups x 10 workers = 100 concurrent clients (111 fibers <= 128).
+        par {
+            runGroup(0); runGroup(1); runGroup(2); runGroup(3); runGroup(4)
+            runGroup(5); runGroup(6); runGroup(7); runGroup(8); runGroup(9)
+        }
+    }
+    let elapsed = clock.mono_ns() - t0
+    var lc = atomic.load_i64(&g_lat_n) as usize
+    if lc > MAX_LAT { lc = MAX_LAT }
+    printMetric(name, actualOps, elapsed, atomic.load_i64(&g_errs), lc)
+}
+
+func benchSql() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro, /io/stdout:wo {
+    var pc = client.PgOpen(&g_cfg)?
+    defer pc.Close()
+    var dig: [24]u8
+    var sql: [160]u8
+
+    let _drop = pc.Exec(b"DROP TABLE IF EXISTS accounts")
+    pc.Exec(b"CREATE TABLE accounts (id INT PRIMARY KEY, bid INT NOT NULL, balance INT NOT NULL, filler TEXT NOT NULL)")?
+
+    // Bulk load in 500-row batches on one persistent connection.
+    let batch: usize = 500
+    let tLoad = clock.mono_ns()
+    var i: usize = 0
+    while i < g_rows {
+        let end = min(i + batch, g_rows)
+        var p = text.Put(g_sql_buf, 0, b"INSERT INTO accounts (id, bid, balance, filler) VALUES ")
+        var j = i
+        while j < end {
+            if j > i { p = text.Put(g_sql_buf, p, b",") }
+            p = text.Put(g_sql_buf, p, b"(")
+            p = text.Put(g_sql_buf, p, text.FormatU64(j as u64, dig) ?? b"0")
+            p = text.Put(g_sql_buf, p, b",")
+            p = text.Put(g_sql_buf, p, text.FormatU64((j % 100) as u64, dig) ?? b"0")
+            p = text.Put(g_sql_buf, p, b",1000,'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")
+            j += 1
+        }
+        pc.ExecBuf(g_sql_buf[0..p], g_frame[0..65536])?
+        i = end
+    }
+    let loadNs = clock.mono_ns() - tLoad
+    var loadRps: i64 = 0
+    if loadNs > 0 { loadRps = ((g_rows as i64) * 1_000_000_000) / loadNs }
+    println("METRIC bulk_load rows={} elapsed_ms={} rows_per_s={}", g_rows, loadNs / 1_000_000, loadRps)
+
+    // Single-client persistent PgConn benchmarks.
+    var rng: u64 = 42u64
+    let pkOps: usize = 2000
+    var t0 = clock.mono_ns()
+    for k in 0..pkOps {
+        let id = xs64(&mut rng) % (g_rows as u64)
+        var q = text.Put(sql, 0, b"SELECT id, bid, balance, filler FROM accounts WHERE id = ")
+        q = text.Put(sql, q, text.FormatU64(id, dig) ?? b"0")
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(sql[0..q], g_frame[0..65536], g_row_big[0..4096])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("single_point_pk", pkOps, clock.mono_ns() - t0, 0, pkOps)
+
+    let rngOps: usize = 200
+    t0 = clock.mono_ns()
+    for k in 0..rngOps {
+        let lo = xs64(&mut rng) % ((g_rows - 1000) as u64)
+        let hi = lo + 1000
+        var q = text.Put(sql, 0, b"SELECT id, balance FROM accounts WHERE id >= ")
+        q = text.Put(sql, q, text.FormatU64(lo, dig) ?? b"0")
+        q = text.Put(sql, q, b" AND id < ")
+        q = text.Put(sql, q, text.FormatU64(hi, dig) ?? b"0")
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(sql[0..q], g_frame[0..65536], g_row_big[..])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("single_range_1k", rngOps, clock.mono_ns() - t0, 0, rngOps)
+
+    let ordOps: usize = 200
+    t0 = clock.mono_ns()
+    for k in 0..ordOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(b"SELECT id, balance FROM accounts ORDER BY id DESC LIMIT 10", g_frame[0..65536], g_row_big[0..4096])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("single_order_desc_limit10", ordOps, clock.mono_ns() - t0, 0, ordOps)
+
+    let cntOps: usize = 20
+    t0 = clock.mono_ns()
+    for k in 0..cntOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(b"SELECT COUNT(*) FROM accounts", g_frame[0..65536], g_row_big[0..4096])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("single_count_star", cntOps, clock.mono_ns() - t0, 0, cntOps)
+
+    let grpOps: usize = 3
+    t0 = clock.mono_ns()
+    for k in 0..grpOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(b"SELECT bid, COUNT(*), SUM(balance), AVG(balance) FROM accounts GROUP BY bid ORDER BY bid", g_frame[0..65536], g_row_big[..])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("single_group_by_100", grpOps, clock.mono_ns() - t0, 0, grpOps)
+
+    // Concurrent persistent PgConn benchmarks (zero-GIL native fibers).
+    benchConcurrent("reads_c1", 0, 1, 4000)
+    benchConcurrent("reads_c16", 0, 16, 4000)
+    benchConcurrent("reads_c100", 0, 100, 4000)
+    benchConcurrent("writes_c1", 1, 1, 400)
+    benchConcurrent("writes_c16", 1, 16, 800)
+    benchConcurrent("writes_c100", 1, 100, 800)
+    benchConcurrent("mixed_c1", 2, 1, 1000)
+    benchConcurrent("mixed_c16", 2, 16, 2000)
+    benchConcurrent("mixed_c100", 2, 100, 2000)
+
+    // 10K x 100 unindexed text equi-Hash Join.
+    let _dh1 = pc.Exec(b"DROP TABLE IF EXISTS hj_a")
+    let _dh2 = pc.Exec(b"DROP TABLE IF EXISTS hj_b")
+    pc.Exec(b"CREATE TABLE hj_b (bid INT PRIMARY KEY, bcode TEXT NOT NULL, label TEXT NOT NULL)")?
+    pc.Exec(b"CREATE TABLE hj_a (aid INT PRIMARY KEY, acode TEXT NOT NULL, v INT NOT NULL)")?
+    var bp = text.Put(g_sql_buf, 0, b"INSERT INTO hj_b (bid, bcode, label) VALUES ")
+    for b in 0..100 {
+        if b > 0 { bp = text.Put(g_sql_buf, bp, b",") }
+        bp = text.Put(g_sql_buf, bp, b"(")
+        bp = text.Put(g_sql_buf, bp, text.FormatU64(b as u64, dig) ?? b"0")
+        bp = text.Put(g_sql_buf, bp, b",'B")
+        bp = text.Put(g_sql_buf, bp, text.FormatU64(b as u64, dig) ?? b"0")
+        bp = text.Put(g_sql_buf, bp, b"','branch_")
+        bp = text.Put(g_sql_buf, bp, text.FormatU64(b as u64, dig) ?? b"0")
+        bp = text.Put(g_sql_buf, bp, b"')")
+    }
+    pc.ExecBuf(g_sql_buf[0..bp], g_frame[0..65536])?
+    var ai: usize = 0
+    while ai < 10000 {
+        var ap = text.Put(g_sql_buf, 0, b"INSERT INTO hj_a (aid, acode, v) VALUES ")
+        for j in 0..500 {
+            let id = ai + j
+            if j > 0 { ap = text.Put(g_sql_buf, ap, b",") }
+            ap = text.Put(g_sql_buf, ap, b"(")
+            ap = text.Put(g_sql_buf, ap, text.FormatU64(id as u64, dig) ?? b"0")
+            ap = text.Put(g_sql_buf, ap, b",'B")
+            ap = text.Put(g_sql_buf, ap, text.FormatU64((id % 100) as u64, dig) ?? b"0")
+            ap = text.Put(g_sql_buf, ap, b"',")
+            ap = text.Put(g_sql_buf, ap, text.FormatU64(id as u64, dig) ?? b"0")
+            ap = text.Put(g_sql_buf, ap, b")")
+        }
+        pc.ExecBuf(g_sql_buf[0..ap], g_frame[0..65536])?
+        ai += 500
+    }
+    let hjOps: usize = 10
+    t0 = clock.mono_ns()
+    for k in 0..hjOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(b"SELECT hj_a.aid, hj_b.label FROM hj_a INNER JOIN hj_b ON hj_a.acode = hj_b.bcode LIMIT 50", g_frame[0..65536], g_row_big[0..16384])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("hash_join_10kx100", hjOps, clock.mono_ns() - t0, 0, hjOps)
+}
+
+func benchMultimodel() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro, /io/stdout:wo {
+    var pc = client.PgOpen(&g_cfg)?
+    defer pc.Close()
+    var dig: [24]u8
+    var rng: u64 = 12345u64
+    let vCount: usize = 10000
+    let tLoad = clock.mono_ns()
+    for i in 0..vCount {
+        var p = text.Put(g_sql_buf, 0, b"VEC_UPSERT(")
+        p = text.Put(g_sql_buf, p, text.FormatU64(i as u64, dig) ?? b"0")
+        p = text.Put(g_sql_buf, p, b",1.0,1,[")
+        for j in 0..32 {
+            if j > 0 { p = text.Put(g_sql_buf, p, b",") }
+            p = text.Put(g_sql_buf, p, text.FormatU64(xs64(&mut rng) % 16, dig) ?? b"0")
+        }
+        p = text.Put(g_sql_buf, p, b"])")
+        pc.ExecBuf(g_sql_buf[0..p], g_frame[0..65536])?
+    }
+    println("METRIC vec_load count={} elapsed_ms={}", vCount, (clock.mono_ns() - tLoad) / 1_000_000)
+
+    let qVec = b"0.5,-0.2,0.8,-0.7,0.1,0.9,-0.4,0.3,0.6,-0.5,0.2,0.7,-0.8,0.4,0.1,-0.9,0.3,0.6,-0.1,0.8,-0.6,0.5,-0.3,0.4,0.7,-0.2,0.9,-0.5,0.2,0.6,-0.7,0.4"
+    var qExact: [512]u8
+    var qe = text.Put(qExact, 0, b"SELECT VEC_SEARCH(0, 10, [")
+    qe = text.Put(qExact, qe, qVec)
+    qe = text.Put(qExact, qe, b"])")
+    var qFast: [512]u8
+    var qf = text.Put(qFast, 0, b"SELECT VEC_SEARCH_FAST(0, 10, 2863311530, [")
+    qf = text.Put(qFast, qf, qVec)
+    qf = text.Put(qFast, qf, b"])")
+
+    let vOps: usize = 200
+    var t0 = clock.mono_ns()
+    for k in 0..vOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(qExact[0..qe], g_frame[0..65536], g_row_big[0..4096])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("vec_search_10k", vOps, clock.mono_ns() - t0, 0, vOps)
+
+    t0 = clock.mono_ns()
+    for k in 0..vOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(qFast[0..qf], g_frame[0..65536], g_row_big[0..4096])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("vec_search_fast_10k", vOps, clock.mono_ns() - t0, 0, vOps)
+
+    // Hybrid Rel + FTS BM25 + Vector (1,000 papers).
+    pc.Exec(b"CREATE TABLE papers (id INT PRIMARY KEY, topic TEXT NOT NULL, title TEXT NOT NULL)")?
+    pc.Exec(b"CREATE FULLTEXT INDEX idx_papers_title ON papers (title)")?
+    for i in 0..1000 {
+        var tp: []u8 = b"db"
+        let tm = i % 5
+        if tm == 1 { tp = b"ml" } else if tm == 2 { tp = b"sys" } else if tm == 3 { tp = b"web" } else if tm == 4 { tp = b"sec" }
+        var p = text.Put(g_sql_buf, 0, b"INSERT INTO papers (id, topic, title) VALUES (")
+        p = text.Put(g_sql_buf, p, text.FormatU64(i as u64, dig) ?? b"0")
+        p = text.Put(g_sql_buf, p, b",'")
+        p = text.Put(g_sql_buf, p, tp)
+        p = text.Put(g_sql_buf, p, b"','")
+        if (i % 2) == 0 { p = text.Put(g_sql_buf, p, b"vector btree mvcc engine ") }
+        else { p = text.Put(g_sql_buf, p, b"kernel shader raft wal ") }
+        p = text.Put(g_sql_buf, p, text.FormatU64(i as u64, dig) ?? b"0")
+        p = text.Put(g_sql_buf, p, b"')")
+        pc.ExecBuf(g_sql_buf[0..p], g_frame[0..65536])?
+    }
+    var qHyb: [1024]u8
+    var qh = text.Put(qHyb, 0, b"SELECT id, title, VEC_SCORE(id, [")
+    qh = text.Put(qHyb, qh, qVec)
+    qh = text.Put(qHyb, qh, b"]) AS vs, FTS_SCORE(title, 'vector btree') AS fs FROM papers WHERE topic = 'db' AND MATCH(title, 'vector') ORDER BY VEC_SCORE(id, [")
+    qh = text.Put(qHyb, qh, qVec)
+    qh = text.Put(qHyb, qh, b"]) DESC LIMIT 10")
+    let hOps: usize = 200
+    t0 = clock.mono_ns()
+    for k in 0..hOps {
+        let s = clock.mono_ns()
+        let _n = pc.QueryBuf(qHyb[0..qh], g_frame[0..65536], g_row_big[0..8192])?
+        g_lat[k] = clock.mono_ns() - s
+    }
+    printMetric("hybrid_rel_fts_vec_1k", hOps, clock.mono_ns() - t0, 0, hOps)
+}
+
+func main() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro, /env:ro, /io/stdout:wo {
+    assert(os.argc() >= 5)
+    let mode = os.argv(1)
+    g_cfg.addr = str.as_bytes(os.argv(2))
+    g_cfg.user = str.as_bytes(os.argv(3))
+    g_cfg.database = str.as_bytes(os.argv(4))
+    if os.argc() >= 6 {
+        let rp = text.ParseUint(str.as_bytes(os.argv(5)))
+        if rp.err == 0 && rp.val > 0 { g_rows = rp.val as usize }
+    }
+    if str.eq(mode, "sql") {
+        benchSql()?
+    } else {
+        assert(str.eq(mode, "multimodel"))
+        benchMultimodel()?
+    }
+    println("NATIVE_BENCH_OK")
+}

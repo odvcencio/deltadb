@@ -1,0 +1,396 @@
+// Window functions (ROW_NUMBER, RANK, DENSE_RANK, SUM/COUNT/AVG OVER)
+// and CTEs (WITH name AS (SELECT ...) SELECT ...) + IN/EXISTS subqueries.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.sort
+    std.text
+)
+
+const (
+    WIN_NONE: u8 = 0
+    WIN_ROW_NUMBER: u8 = 1
+    WIN_RANK: u8 = 2
+    WIN_DENSE_RANK: u8 = 3
+    WIN_SUM: u8 = 4
+    WIN_COUNT: u8 = 5
+    WIN_AVG: u8 = 6
+)
+
+struct WinSpec {
+    kind: u8,
+    argCol: i32,
+    partCol: i32,
+    ordCol: i32,
+    ordDesc: bool,
+    aliasStart: usize,
+    aliasLen: usize,
+}
+
+struct WinOrder {
+    tid: i32,
+    partCol: i32,
+    ordCol: i32,
+    ordDesc: bool,
+}
+
+func (wo: &WinOrder) cmpCol(a: i32, b: i32, col: i32, desc: bool) -> i32 {
+    if col < 0 { return 0 }
+    let oid = storage.TblColPgOid(wo.tid, col)
+    let na = storage.TblIsNull(a, col)
+    let nb = storage.TblIsNull(b, col)
+    if na && nb { return 0 }
+    if na { return 1 }
+    if nb { return -1 }
+    let cmp = presentOrder(a, b, col, oid)
+    if desc { return -cmp }
+    return cmp
+}
+
+func (wo: &WinOrder) less(a: u32, b: u32) -> bool {
+    let ra = queryRows[a] as i32
+    let rb = queryRows[b] as i32
+    let pc = wo.cmpCol(ra, rb, wo.partCol, false)
+    if pc != 0 { return pc < 0 }
+    let oc = wo.cmpCol(ra, rb, wo.ordCol, wo.ordDesc)
+    if oc != 0 { return oc < 0 }
+    return ra < rb
+}
+
+func hasOverKeyword(s: []u8) -> bool {
+    var p: usize = 0
+    var inStr = false
+    while p < s.len {
+        let c = s[p]
+        if c == 39 { inStr = !inStr; p += 1; continue }
+        if !inStr && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            let st = p
+            while p < s.len && ((s[p] >= 65 && s[p] <= 90) || (s[p] >= 97 && s[p] <= 122) || s[p] == 95) { p += 1 }
+            if wire.PgwEq(s[st..p], b"over") { return true }
+            continue
+        }
+        p += 1
+    }
+    return false
+}
+
+func winParseFunc(tok: []u8) -> u8 {
+    if wire.PgwEq(tok, b"row_number") { return WIN_ROW_NUMBER }
+    if wire.PgwEq(tok, b"rank") { return WIN_RANK }
+    if wire.PgwEq(tok, b"dense_rank") { return WIN_DENSE_RANK }
+    if wire.PgwEq(tok, b"sum") { return WIN_SUM }
+    if wire.PgwEq(tok, b"count") { return WIN_COUNT }
+    if wire.PgwEq(tok, b"avg") { return WIN_AVG }
+    return WIN_NONE
+}
+
+@guarded
+var (
+    winOutI: [262144]i64
+    winOutF: [262144]f64
+)
+
+// Handles SELECT queries containing window functions (`... OVER (...)`).
+// Returns 0 if no window clause is present.
+func trySelectWindow(s: []u8, start: usize, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    if !hasOverKeyword(s) { return 0 }
+    let saved = cursor
+    cursor = start
+    var colBuf: [512]u8
+    var colUsed: usize = 0
+    var itemColName: [16]usize
+    var itemColLen: [16]usize
+    var itemCol: [16]i32
+    var itemIsWin: [16]bool
+    var winIdx: [16]usize
+    var specs: [4]WinSpec
+    var nItems: usize = 0
+    var nWins: usize = 0
+    var argNames: [4]usize
+    var argLens: [4]usize
+    var partNames: [4]usize
+    var partLens: [4]usize
+    var ordNames: [4]usize
+    var ordLens: [4]usize
+
+    while true {
+        if nItems >= 16 { cursor = saved; return 0 }
+        let tok = nextToken(s)
+        if eof || tok.len == 0 { cursor = saved; return 0 }
+        let wk = winParseFunc(tok)
+        if wk != WIN_NONE && take(s, b"(") {
+            if nWins >= 4 { fail StmtErr.TooLong }
+            var sp: WinSpec
+            sp.kind = wk
+            sp.argCol = -1
+            sp.partCol = -1
+            sp.ordCol = -1
+            if !take(s, b")") {
+                if wk == WIN_COUNT && take(s, b"*") {
+                    if !take(s, b")") { fail StmtErr.Syntax }
+                } else {
+                    let at = stripQual(nextToken(s))
+                    argNames[nWins] = colUsed
+                    argLens[nWins] = copyAt(colBuf, colUsed, at) - colUsed
+                    colUsed += argLens[nWins]
+                    if !take(s, b")") { fail StmtErr.Syntax }
+                }
+            }
+            if !take(s, b"over") || !take(s, b"(") { cursor = saved; return 0 }
+            if take(s, b"partition") {
+                if !take(s, b"by") { fail StmtErr.Syntax }
+                let pt = stripQual(nextToken(s))
+                partNames[nWins] = colUsed
+                partLens[nWins] = copyAt(colBuf, colUsed, pt) - colUsed
+                colUsed += partLens[nWins]
+                sp.partCol = -2
+            }
+            if take(s, b"order") {
+                if !take(s, b"by") { fail StmtErr.Syntax }
+                let ot = stripQual(nextToken(s))
+                ordNames[nWins] = colUsed
+                ordLens[nWins] = copyAt(colBuf, colUsed, ot) - colUsed
+                colUsed += ordLens[nWins]
+                sp.ordCol = -2
+                sp.ordDesc = take(s, b"desc")
+                if !sp.ordDesc { take(s, b"asc") }
+            }
+            if !take(s, b")") { fail StmtErr.Syntax }
+            if take(s, b"as") {
+                let al = nextToken(s)
+                sp.aliasStart = colUsed
+                sp.aliasLen = copyAt(colBuf, colUsed, al) - colUsed
+                colUsed += sp.aliasLen
+            }
+            specs[nWins] = sp
+            itemIsWin[nItems] = true
+            winIdx[nItems] = nWins
+            nWins += 1
+        } else {
+            let ct = stripQual(tok)
+            itemColName[nItems] = colUsed
+            itemColLen[nItems] = copyAt(colBuf, colUsed, ct) - colUsed
+            colUsed += itemColLen[nItems]
+            itemIsWin[nItems] = false
+        }
+        nItems += 1
+        if !take(s, b",") { break }
+    }
+    if nWins == 0 || !take(s, b"from") { cursor = saved; return 0 }
+    let tname = nextToken(s)
+    let tid = storage.TblFind(tname)
+    if tid < 0 { cursor = saved; return 0 }
+    track(tx, 2, 0)?
+    for i in 0..nItems {
+        if !itemIsWin[i] {
+            itemCol[i] = storage.TblFindCol(tid, colBuf[itemColName[i]..itemColName[i] + itemColLen[i]])
+            if itemCol[i] < 0 { fail StmtErr.NoColumn }
+        }
+    }
+    for w in 0..nWins {
+        if argLens[w] > 0 {
+            specs[w].argCol = storage.TblFindCol(tid, colBuf[argNames[w]..argNames[w] + argLens[w]])
+            if specs[w].argCol < 0 { fail StmtErr.NoColumn }
+        }
+        if specs[w].partCol == -2 {
+            specs[w].partCol = storage.TblFindCol(tid, colBuf[partNames[w]..partNames[w] + partLens[w]])
+            if specs[w].partCol < 0 { fail StmtErr.NoColumn }
+        }
+        if specs[w].ordCol == -2 {
+            specs[w].ordCol = storage.TblFindCol(tid, colBuf[ordNames[w]..ordNames[w] + ordLens[w]])
+            if specs[w].ordCol < 0 { fail StmtErr.NoColumn }
+        }
+    }
+    var n: usize = 0
+    if take(s, b"where") { n = whereRows(s, tid)? }
+    else { n = storage.TblScan(tid, queryRows) }
+    if n > 65536 { fail DbErr.ReplyTooLarge }
+    var lim = n
+    var outerOrdCol: i32 = -1
+    var outerOrdWin: i32 = -1
+    var outerOrdDesc: bool = false
+    if take(s, b"order") {
+        if !take(s, b"by") { fail StmtErr.Syntax }
+        let obTok = stripQual(nextToken(s))
+        outerOrdDesc = take(s, b"desc")
+        if !outerOrdDesc { take(s, b"asc") }
+        outerOrdCol = storage.TblFindCol(tid, obTok)
+        if outerOrdCol < 0 {
+            for w in 0..nWins {
+                if specs[w].aliasLen > 0 && wire.PgwEq(obTok, colBuf[specs[w].aliasStart..specs[w].aliasStart + specs[w].aliasLen]) {
+                    outerOrdWin = w as i32
+                    break
+                }
+            }
+        }
+    }
+    if take(s, b"limit") && !take(s, b"all") {
+        let lp = number(nextToken(s))?
+        if lp < n as u64 { lim = lp as usize }
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if explain { return single(out, b"QUERY PLAN", b"WindowAggregate", true) }
+
+    // Compute every window spec independently, indexed by original row slot.
+    var wo: WinOrder
+    wo.tid = tid
+    for w in 0..nWins {
+        for i in 0..n { positions[i] = i as u32 }
+        let sp = specs[w]
+        wo.partCol = sp.partCol
+        wo.ordCol = sp.ordCol
+        wo.ordDesc = sp.ordDesc
+        if n > 1 {
+            if !sort.StableSortBy(&wo, positions[0..n], sortScratch[0..n]) { fail DbErr.Full }
+        }
+        let base = w * 65536
+        var pStart: usize = 0
+        while pStart < n {
+            var pEnd = pStart + 1
+            while pEnd < n && wo.cmpCol(queryRows[positions[pStart]] as i32, queryRows[positions[pEnd]] as i32, sp.partCol, false) == 0 {
+                pEnd += 1
+            }
+            var partSum: f64 = 0.0
+            var partSumI: i64 = 0
+            var partCnt: i64 = 0
+            if sp.kind == WIN_SUM || sp.kind == WIN_COUNT || sp.kind == WIN_AVG {
+                for j in pStart..pEnd {
+                    let r = queryRows[positions[j]] as i32
+                    if sp.kind == WIN_COUNT && sp.argCol < 0 { partCnt += 1 }
+                    else if sp.argCol >= 0 && !storage.TblIsNull(r, sp.argCol) {
+                        let raw = storage.TblCellView(r, sp.argCol)
+                        partCnt += 1
+                        if storage.TblColPgOid(tid, sp.argCol) == 20 {
+                            let iv = text.ParseInt(raw) ?? 0i64
+                            partSumI += iv
+                            partSum += iv as f64
+                        } else {
+                            partSum += (decimal(raw) ?? 0.0f32) as f64
+                        }
+                    }
+                }
+            }
+            var denseRank: i64 = 1
+            var curRank: i64 = 1
+            for j in pStart..pEnd {
+                let rel = j - pStart
+                let orig = positions[j] as usize
+                if j > pStart && sp.ordCol >= 0 {
+                    let prevR = queryRows[positions[j - 1]] as i32
+                    let curR = queryRows[positions[j]] as i32
+                    if wo.cmpCol(prevR, curR, sp.ordCol, sp.ordDesc) != 0 {
+                        curRank = (rel + 1) as i64
+                        denseRank += 1
+                    }
+                }
+                if sp.kind == WIN_ROW_NUMBER { winOutI[base + orig] = (rel + 1) as i64 }
+                else if sp.kind == WIN_RANK { winOutI[base + orig] = curRank }
+                else if sp.kind == WIN_DENSE_RANK { winOutI[base + orig] = denseRank }
+                else if sp.kind == WIN_COUNT { winOutI[base + orig] = partCnt }
+                else if sp.kind == WIN_SUM { winOutI[base + orig] = partSumI; winOutF[base + orig] = partSum }
+                else if sp.kind == WIN_AVG {
+                    if partCnt > 0 { winOutF[base + orig] = partSum / (partCnt as f64) } else { winOutF[base + orig] = 0.0 }
+                }
+            }
+            pStart = pEnd
+        }
+    }
+
+    // Order final output by outer ORDER BY (or default to specs[0] order).
+    if outerOrdCol >= 0 {
+        for i in 0..n { positions[i] = i as u32 }
+        wo.partCol = -1
+        wo.ordCol = outerOrdCol
+        wo.ordDesc = outerOrdDesc
+        if n > 1 {
+            if !sort.StableSortBy(&wo, positions[0..n], sortScratch[0..n]) { fail DbErr.Full }
+        }
+    } else if outerOrdWin >= 0 {
+        let wBase = (outerOrdWin as usize) * 65536
+        let wk = specs[outerOrdWin as usize].kind
+        let wArg = specs[outerOrdWin as usize].argCol
+        let isF = wk == WIN_AVG || (wk == WIN_SUM && wArg >= 0 && storage.TblColPgOid(tid, wArg) == 700)
+        for i in 0..n { positions[i] = i as u32 }
+        var i: usize = 1
+        while i < n {
+            let cur = positions[i]
+            var j = i
+            while j > 0 {
+                let prev = positions[j - 1]
+                var swap = false
+                if isF {
+                    if outerOrdDesc { swap = winOutF[wBase + (cur as usize)] > winOutF[wBase + (prev as usize)] }
+                    else { swap = winOutF[wBase + (cur as usize)] < winOutF[wBase + (prev as usize)] }
+                } else {
+                    if outerOrdDesc { swap = winOutI[wBase + (cur as usize)] > winOutI[wBase + (prev as usize)] }
+                    else { swap = winOutI[wBase + (cur as usize)] < winOutI[wBase + (prev as usize)] }
+                }
+                if !swap { break }
+                positions[j] = prev
+                j -= 1
+            }
+            positions[j] = cur
+            i += 1
+        }
+    } else if nWins > 1 {
+        for i in 0..n { positions[i] = i as u32 }
+        wo.partCol = specs[0].partCol
+        wo.ordCol = specs[0].ordCol
+        wo.ordDesc = specs[0].ordDesc
+        if n > 1 {
+            if !sort.StableSortBy(&wo, positions[0..n], sortScratch[0..n]) { fail DbErr.Full }
+        }
+    }
+
+    // Emit PGWire result.
+    var p = beginRow(out, 0, 84, nItems)
+    for i in 0..nItems {
+        if itemIsWin[i] {
+            let sp = specs[winIdx[i]]
+            var nm: []u8 = b"window"
+            if sp.aliasLen > 0 { nm = colBuf[sp.aliasStart..sp.aliasStart + sp.aliasLen] }
+            else if sp.kind == WIN_ROW_NUMBER { nm = b"row_number" }
+            else if sp.kind == WIN_RANK { nm = b"rank" }
+            else if sp.kind == WIN_DENSE_RANK { nm = b"dense_rank" }
+            else if sp.kind == WIN_SUM { nm = b"sum" }
+            else if sp.kind == WIN_COUNT { nm = b"count" }
+            else if sp.kind == WIN_AVG { nm = b"avg" }
+            var oid: u32 = 20
+            if sp.kind == WIN_AVG { oid = 700 }
+            p = column(out, p, nm, oid)
+        } else {
+            p = column(out, p, storage.TblColumnName(tid, itemCol[i]), storage.TblColPgOid(tid, itemCol[i]))
+        }
+    }
+    be(out, 1, p - 1)
+    let emitN = min(lim, n)
+    for j in 0..emitN {
+        if p + 7 + nItems * 32 + 64 > out.len { fail DbErr.ReplyTooLarge }
+        let base = p
+        p = beginRow(out, p, 68, nItems)
+        let orig = positions[j] as usize
+        let r = queryRows[orig] as i32
+        for i in 0..nItems {
+            if itemIsWin[i] {
+                let wi = winIdx[i]
+                let sp = specs[wi]
+                let wBase = wi * 65536
+                let fstart = p + 4
+                var fend = fstart
+                if sp.kind == WIN_AVG || (sp.kind == WIN_SUM && sp.argCol >= 0 && storage.TblColPgOid(tid, sp.argCol) == 700) {
+                    fend = aggFormatFloat(out, fstart, winOutF[wBase + orig])
+                } else {
+                    fend = aggFormatSigned(out, fstart, winOutI[wBase + orig])
+                }
+                be(out, p, fend - fstart)
+                p = fend
+            } else {
+                p = cellField(out, p, r, itemCol[i])?
+            }
+        }
+        be(out, base + 1, p - base - 1)
+    }
+    return selected(out, p, emitN)
+}

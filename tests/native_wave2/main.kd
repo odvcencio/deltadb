@@ -1,0 +1,296 @@
+// Pure-Kuda Wave 2 correctness & multimodel verification suite.
+// Uses persistent client.PgConn (BEGIN/COMMIT, SQLSTATE, zero Python).
+// Usage: native_wave2 127.0.0.1:<pg_port>
+pkg main
+
+import (
+    deltadb.client
+    std.text
+)
+
+func checkErrCode(r: usize ! (client.ClientErr | Errno), want: []u8, pc: &client.PgConn, label: str) {
+    assert(r.err != 0)
+    assert(pc.sqlstate[0] == want[0] && pc.sqlstate[1] == want[1] && pc.sqlstate[2] == want[2] && pc.sqlstate[3] == want[3] && pc.sqlstate[4] == want[4])
+    let _ = label
+}
+
+func cellStr(buf: []u8, row: &client.PgRow, col: usize) -> str {
+    if row.isNull[col] { return "NULL" }
+    return buf[row.start[col]..row.end[col]].as_str()
+}
+
+func expectRows(pc: &mut client.PgConn, sql: []u8, wantCount: usize, mut out: []mut u8) -> usize ! (client.ClientErr | Errno) uses /net:rw, /clock:ro {
+    let n = pc.Query(sql, out)?
+    var pos: usize = 0
+    var count: usize = 0
+    var row: client.PgRow
+    while pos < n {
+        assert(client.PgIterRows(out[0..n], pos, &mut row))
+        pos = row.next
+        count += 1
+    }
+    assert(count == wantCount)
+    return n
+}
+
+func expectFirst(pc: &mut client.PgConn, sql: []u8, c0: str, c1: str, hasC1: bool) -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var buf: [16384]u8
+    let n = pc.Query(sql, buf[..])?
+    var row: client.PgRow
+    assert(client.PgIterRows(buf[0..n], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..n], &row, 0), c0))
+    if hasC1 {
+        assert(str.eq(cellStr(buf[0..n], &row, 1), c1))
+    }
+}
+
+func expectFloatPos(pc: &mut client.PgConn, sql: []u8, col: usize) -> f64 ! (client.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var buf: [16384]u8
+    let n = pc.Query(sql, buf[..])?
+    var row: client.PgRow
+    assert(client.PgIterRows(buf[0..n], 0, &mut row))
+    let s = buf[row.start[col]..row.end[col]]
+    let p = text.ParseF64(s)
+    assert(p.err == 0 && p.val > 0.0)
+    return p.val
+}
+
+func parseF64Simple(s: []u8) -> f64 {
+    var i: usize = 0
+    var neg = false
+    if i < s.len && s[i] == 45 { neg = true; i += 1 }
+    var v: f64 = 0.0
+    while i < s.len && s[i] >= 48 && s[i] <= 57 {
+        v = v * 10.0 + ((s[i] - 48) as f64)
+        i += 1
+    }
+    if i < s.len && s[i] == 46 {
+        i += 1
+        var scale: f64 = 0.1
+        while i < s.len && s[i] >= 48 && s[i] <= 57 {
+            v = v + ((s[i] - 48) as f64) * scale
+            scale = scale * 0.1
+            i += 1
+        }
+    }
+    if neg { return -v }
+    return v
+}
+
+func main() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro, /env:ro, /io/stdout:wo {
+    assert(os.argc() == 2)
+    var cfg: client.Config
+    cfg.addr = str.as_bytes(os.argv(1))
+    cfg.user = b"deltadb"
+    cfg.database = b"deltadb"
+
+    var pc = client.PgOpen(&cfg)?
+    defer pc.Close()
+
+    var buf: [32768]u8
+    var row: client.PgRow
+    var pos: usize = 0
+
+    // [1/8] GROUP BY / HAVING / Aggregates / ANALYZE
+    println("[1/8] GROUP BY, HAVING, Aggregates & ANALYZE")
+    pc.Exec(b"CREATE TABLE sales (id INT PRIMARY KEY, region TEXT NOT NULL, cat TEXT NOT NULL, amount INT, price FLOAT)")?
+    pc.Exec(b"INSERT INTO sales (id, region, cat, amount, price) VALUES (1,'east','a',10,1.5),(2,'east','a',20,2.5),(3,'east','b',5,3.0),(4,'west','a',40,4.0),(5,'west','b',NULL,5.0),(6,'west','b',15,2.0),(7,'north','a',30,1.0),(8,'north','a',30,1.0)")?
+    pc.Exec(b"ANALYZE sales")?
+
+    let n1 = expectRows(&mut pc, b"SELECT region, COUNT(*), COUNT(amount), SUM(amount), MIN(amount), MAX(amount) FROM sales GROUP BY region ORDER BY region", 3, buf[..])?
+    assert(client.PgIterRows(buf[0..n1], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..n1], &row, 0), "east"))
+    assert(str.eq(cellStr(buf[0..n1], &row, 1), "3"))
+    assert(str.eq(cellStr(buf[0..n1], &row, 2), "3"))
+    assert(str.eq(cellStr(buf[0..n1], &row, 3), "35"))
+    assert(str.eq(cellStr(buf[0..n1], &row, 4), "5"))
+    assert(str.eq(cellStr(buf[0..n1], &row, 5), "20"))
+    assert(client.PgIterRows(buf[0..n1], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..n1], &row, 0), "north") && str.eq(cellStr(buf[0..n1], &row, 3), "60"))
+    assert(client.PgIterRows(buf[0..n1], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..n1], &row, 0), "west") && str.eq(cellStr(buf[0..n1], &row, 2), "2") && str.eq(cellStr(buf[0..n1], &row, 3), "55"))
+
+    let _n2 = expectRows(&mut pc, b"SELECT region, cat, COUNT(*), SUM(amount) FROM sales GROUP BY region, cat ORDER BY region, cat", 5, buf[..])?
+    let n3 = expectRows(&mut pc, b"SELECT region, SUM(amount) AS total FROM sales GROUP BY region HAVING SUM(amount) > 30 ORDER BY total DESC", 3, buf[..])?
+    assert(client.PgIterRows(buf[0..n3], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..n3], &row, 0), "north") && str.eq(cellStr(buf[0..n3], &row, 1), "60"))
+    let n4 = expectRows(&mut pc, b"SELECT region, COUNT(DISTINCT amount) FROM sales GROUP BY region ORDER BY region", 3, buf[..])?
+    assert(client.PgIterRows(buf[0..n4], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..n4], &row, 1), "3"))
+    assert(client.PgIterRows(buf[0..n4], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..n4], &row, 1), "1"))
+    assert(client.PgIterRows(buf[0..n4], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..n4], &row, 1), "2"))
+    let n5 = expectRows(&mut pc, b"SELECT region, AVG(amount) AS a FROM sales GROUP BY region ORDER BY a DESC LIMIT 2 OFFSET 0", 2, buf[..])?
+    assert(client.PgIterRows(buf[0..n5], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..n5], &row, 0), "north"))
+    assert(client.PgIterRows(buf[0..n5], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..n5], &row, 0), "west"))
+    println("  OK group_by/having/distinct/avg")
+
+    // [2/8] Vectorized Hash Join (INNER & LEFT)
+    println("[2/8] Vectorized Hash Join (INNER & LEFT)")
+    pc.Exec(b"CREATE TABLE depts (did INT PRIMARY KEY, dname TEXT NOT NULL, code TEXT NOT NULL)")?
+    pc.Exec(b"CREATE TABLE emps (eid INT PRIMARY KEY, name TEXT NOT NULL, dcode TEXT NOT NULL, sal INT NOT NULL)")?
+    pc.Exec(b"INSERT INTO depts (did, dname, code) VALUES (1,'eng','E'),(2,'sales','S'),(3,'ops','O')")?
+    pc.Exec(b"INSERT INTO emps (eid, name, dcode, sal) VALUES (1,'ada','E',100),(2,'bob','E',120),(3,'cy','S',90),(4,'dan','X',80)")?
+    let nj1 = expectRows(&mut pc, b"SELECT emps.name, depts.dname FROM emps INNER JOIN depts ON emps.dcode = depts.code ORDER BY emps.name", 3, buf[..])?
+    assert(client.PgIterRows(buf[0..nj1], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nj1], &row, 0), "ada") && str.eq(cellStr(buf[0..nj1], &row, 1), "eng"))
+    let nj2 = expectRows(&mut pc, b"SELECT emps.name, depts.dname FROM emps LEFT JOIN depts ON emps.dcode = depts.code ORDER BY emps.name", 4, buf[..])?
+    pos = 0
+    for _i in 0..4 {
+        assert(client.PgIterRows(buf[0..nj2], pos, &mut row))
+        pos = row.next
+    }
+    assert(str.eq(cellStr(buf[0..nj2], &row, 0), "dan") && row.isNull[1])
+    println("  OK hash_join inner & left")
+
+    // [3/8] Composite PK, UNIQUE, CHECK, FK, SERIAL, DEFAULT, ALTER, ARITH, ON CONFLICT, RETURNING, TRUNCATE, DROP
+    println("[3/8] Constraints, DDL & DML")
+    pc.Exec(b"CREATE TABLE cpk (a INT, b INT, v TEXT, PRIMARY KEY (a, b))")?
+    pc.Exec(b"INSERT INTO cpk (a, b, v) VALUES (1, 1, 'x')")?
+    pc.Exec(b"INSERT INTO cpk (a, b, v) VALUES (1, 2, 'y')")?
+    checkErrCode(pc.Exec(b"INSERT INTO cpk (a, b, v) VALUES (1, 1, 'z')"), b"23505", &pc, "cpk_dup")
+
+    pc.Exec(b"CREATE TABLE parents (pid INT PRIMARY KEY, pname TEXT UNIQUE, age INT CHECK (age >= 0))")?
+    pc.Exec(b"CREATE TABLE children (cid SERIAL PRIMARY KEY, pid INT REFERENCES parents(pid), tag TEXT DEFAULT 'none')")?
+    pc.Exec(b"INSERT INTO parents (pid, pname, age) VALUES (1, 'p1', 30)")?
+    checkErrCode(pc.Exec(b"INSERT INTO parents (pid, pname, age) VALUES (2, 'p2', -5)"), b"23514", &pc, "check")
+    checkErrCode(pc.Exec(b"INSERT INTO parents (pid, pname, age) VALUES (2, 'p1', 10)"), b"23505", &pc, "unique")
+    checkErrCode(pc.Exec(b"INSERT INTO children (pid) VALUES (999)"), b"23503", &pc, "fk_ins")
+    let ri = pc.Query(b"INSERT INTO children (pid) VALUES (1) RETURNING cid, pid, tag", buf[..])?
+    assert(client.PgIterRows(buf[0..ri], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..ri], &row, 0), "1") && str.eq(cellStr(buf[0..ri], &row, 1), "1") && str.eq(cellStr(buf[0..ri], &row, 2), "none"))
+    checkErrCode(pc.Exec(b"DELETE FROM parents WHERE pid = 1"), b"23503", &pc, "fk_del")
+
+    pc.Exec(b"ALTER TABLE parents ADD COLUMN score INT DEFAULT 10")?
+    expectFirst(&mut pc, b"SELECT pid, score FROM parents WHERE pid = 1", "1", "10", true)?
+    pc.Exec(b"UPDATE parents SET score = score + 5 WHERE pid = 1")?
+    let ru = pc.Query(b"UPDATE parents SET score = score - 3 WHERE pid = 1 RETURNING pid, score", buf[..])?
+    assert(client.PgIterRows(buf[0..ru], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..ru], &row, 0), "1") && str.eq(cellStr(buf[0..ru], &row, 1), "12"))
+    pc.Exec(b"INSERT INTO parents (pid, pname, age, score) VALUES (1, 'dup', 1, 1) ON CONFLICT (pid) DO NOTHING")?
+    pc.Exec(b"INSERT INTO parents (pid, pname, age, score) VALUES (1, 'dup', 1, 1) ON CONFLICT (pid) DO UPDATE SET score = score + 8")?
+    expectFirst(&mut pc, b"SELECT score FROM parents WHERE pid = 1", "20", "", false)?
+    let rd = pc.Query(b"DELETE FROM children WHERE cid = 1 RETURNING cid, tag", buf[..])?
+    assert(client.PgIterRows(buf[0..rd], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..rd], &row, 0), "1") && str.eq(cellStr(buf[0..rd], &row, 1), "none"))
+    pc.Exec(b"TRUNCATE TABLE children")?
+    expectFirst(&mut pc, b"SELECT COUNT(*) FROM children", "0", "", false)?
+    pc.Exec(b"DROP TABLE children")?
+    let dr = pc.Query(b"SELECT * FROM children", buf[..])
+    assert(dr.err != 0)
+    println("  OK constraints/ddl/dml/returning/on_conflict")
+
+    // [4/8] Window Functions
+    println("[4/8] Window Functions")
+    let nw1 = expectRows(&mut pc, b"SELECT id, region, ROW_NUMBER() OVER (PARTITION BY region ORDER BY id) AS rn FROM sales ORDER BY id", 8, buf[..])?
+    assert(client.PgIterRows(buf[0..nw1], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nw1], &row, 0), "1") && str.eq(cellStr(buf[0..nw1], &row, 2), "1"))
+    let _nw2 = expectRows(&mut pc, b"SELECT id, region, RANK() OVER (PARTITION BY region ORDER BY amount DESC) AS rk, DENSE_RANK() OVER (PARTITION BY region ORDER BY amount DESC) AS drk FROM sales WHERE amount IS NOT NULL ORDER BY id", 7, buf[..])?
+    let nw3 = expectRows(&mut pc, b"SELECT id, region, SUM(amount) OVER (PARTITION BY region) AS s, COUNT(*) OVER (PARTITION BY region) AS c FROM sales ORDER BY id", 8, buf[..])?
+    assert(client.PgIterRows(buf[0..nw3], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nw3], &row, 2), "35") && str.eq(cellStr(buf[0..nw3], &row, 3), "3"))
+    println("  OK windows")
+
+    // [5/8] CTEs & Subqueries
+    println("[5/8] CTEs & Subqueries")
+    let nc = expectRows(&mut pc, b"WITH big AS (SELECT id, region, amount FROM sales WHERE amount >= 20) SELECT id, region, amount FROM big WHERE region = 'west' ORDER BY id", 1, buf[..])?
+    assert(client.PgIterRows(buf[0..nc], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nc], &row, 0), "4") && str.eq(cellStr(buf[0..nc], &row, 2), "40"))
+    let _ns1 = expectRows(&mut pc, b"SELECT id, region FROM sales WHERE region IN (SELECT region FROM sales WHERE amount >= 40) ORDER BY id", 3, buf[..])?
+    let ns2 = expectRows(&mut pc, b"SELECT id, amount FROM sales WHERE amount > (SELECT AVG(amount) FROM sales) ORDER BY id", 3, buf[..])?
+    assert(client.PgIterRows(buf[0..ns2], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..ns2], &row, 0), "4"))
+    let _ne1 = expectRows(&mut pc, b"SELECT id FROM sales WHERE EXISTS (SELECT did FROM depts WHERE did = 1) ORDER BY id", 8, buf[..])?
+    let _ne2 = expectRows(&mut pc, b"SELECT id FROM sales WHERE NOT EXISTS (SELECT did FROM depts WHERE did = 999) ORDER BY id", 8, buf[..])?
+    println("  OK ctes/subqueries")
+
+    // [6/8] PG Catalog & Session Compatibility
+    println("[6/8] PG Catalog & Session Compatibility")
+    expectFirst(&mut pc, b"SELECT 1", "1", "", false)?
+    expectFirst(&mut pc, b"SELECT current_database()", "deltadb", "", false)?
+    let ncat = expectRows(&mut pc, b"SELECT * FROM pg_catalog.pg_tables", 5, buf[..])?
+    var sawSales = false
+    var sawParents = false
+    pos = 0
+    for _i in 0..5 {
+        assert(client.PgIterRows(buf[0..ncat], pos, &mut row))
+        let tname = cellStr(buf[0..ncat], &row, 1)
+        if str.eq(tname, "sales") { sawSales = true }
+        if str.eq(tname, "parents") { sawParents = true }
+        assert(!str.eq(tname, "children"))
+        pos = row.next
+    }
+    assert(sawSales && sawParents)
+    pc.Exec(b"SET client_encoding TO 'UTF8'")?
+    pc.Exec(b"DEALLOCATE ALL")?
+    println("  OK pg_catalog")
+
+    // [7/8] Fulltext BM25 (MATCH, FTS_SCORE, rollback, update, delete)
+    println("[7/8] Fulltext BM25 Index")
+    pc.Exec(b"CREATE TABLE docs (id INT PRIMARY KEY, cat TEXT NOT NULL, body TEXT NOT NULL)")?
+    pc.Exec(b"CREATE FULLTEXT INDEX idx_docs_body ON docs (body)")?
+    pc.Exec(b"INSERT INTO docs (id, cat, body) VALUES (1,'db','kuda pure database engine btree mvcc'),(2,'db','database vector search bm25 ranking database'),(3,'ui','browser markup signals zero vdom')")?
+    let nf = expectRows(&mut pc, b"SELECT id, FTS_SCORE(body, 'database') AS s FROM docs WHERE MATCH(body, 'database') ORDER BY FTS_SCORE(body, 'database') DESC", 2, buf[..])?
+    assert(client.PgIterRows(buf[0..nf], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nf], &row, 0), "2"))
+    let f2 = parseF64Simple(buf[row.start[1]..row.end[1]])
+    assert(client.PgIterRows(buf[0..nf], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..nf], &row, 0), "1"))
+    let f1 = parseF64Simple(buf[row.start[1]..row.end[1]])
+    assert(f2 > f1 && f1 > 0.0)
+    pc.Exec(b"BEGIN")?
+    pc.Exec(b"INSERT INTO docs (id, cat, body) VALUES (4,'db','database ephemeral rollback test')")?
+    pc.Exec(b"ROLLBACK")?
+    let _nfr = expectRows(&mut pc, b"SELECT id FROM docs WHERE MATCH(body, 'ephemeral')", 0, buf[..])?
+    pc.Exec(b"UPDATE docs SET body = 'browser rendering shader' WHERE id = 1")?
+    let nfu = expectRows(&mut pc, b"SELECT id FROM docs WHERE MATCH(body, 'database')", 1, buf[..])?
+    assert(client.PgIterRows(buf[0..nfu], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nfu], &row, 0), "2"))
+    pc.Exec(b"DELETE FROM docs WHERE id = 2")?
+    let _nfd = expectRows(&mut pc, b"SELECT id FROM docs WHERE MATCH(body, 'database')", 0, buf[..])?
+    println("  OK fts_bm25_update_delete_rollback")
+
+    // [8/8] Temporal AS OF LSN & Hybrid Rel+FTS+Vector in ONE transaction
+    println("[8/8] Temporal AS OF LSN & Hybrid Rel+FTS+Vector")
+    pc.Exec(b"CREATE TABLE items (id INT PRIMARY KEY, cat TEXT NOT NULL, title TEXT NOT NULL)")?
+    pc.Exec(b"CREATE FULLTEXT INDEX idx_items_title ON items (title)")?
+    pc.Exec(b"BEGIN")?
+    pc.Exec(b"INSERT INTO items (id, cat, title) VALUES (0,'ml','fast vector database'),(1,'ml','slow image filter'),(2,'web','fast vector markup')")?
+    pc.Exec(b"VEC_UPSERT(0, 1.0, 1, [15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15])")?
+    pc.Exec(b"VEC_UPSERT(1, 1.0, 1, [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])")?
+    pc.Exec(b"VEC_UPSERT(2, 1.0, 1, [12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12])")?
+    pc.Exec(b"COMMIT")?
+
+    let nl = pc.Query(b"SELECT current_lsn()", buf[..])?
+    assert(client.PgIterRows(buf[0..nl], 0, &mut row))
+    let lsnStr = buf[row.start[0]..row.end[0]]
+    var qAsOf: [128]u8
+    var qp = text.Put(qAsOf, 0, b"SELECT id, title FROM items AS OF LSN ")
+    qp = text.Put(qAsOf, qp, lsnStr)
+    qp = text.Put(qAsOf, qp, b" ORDER BY id")
+
+    pc.Exec(b"UPDATE items SET title = 'renamed item' WHERE id = 0")?
+    pc.Exec(b"DELETE FROM items WHERE id = 1")?
+    let na = expectRows(&mut pc, qAsOf[0..qp], 3, buf[..])?
+    assert(client.PgIterRows(buf[0..na], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..na], &row, 1), "fast vector database"))
+    assert(client.PgIterRows(buf[0..na], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..na], &row, 1), "slow image filter"))
+    assert(client.PgIterRows(buf[0..na], row.next, &mut row))
+    assert(str.eq(cellStr(buf[0..na], &row, 1), "fast vector markup"))
+
+    pc.Exec(b"UPDATE items SET title = 'fast vector database' WHERE id = 0")?
+    expectFirst(&mut pc, b"EXPLAIN SELECT id, title, VEC_SCORE(id, [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]) AS vs, FTS_SCORE(title, 'vector') AS fs FROM items WHERE cat = 'ml' AND MATCH(title, 'vector') ORDER BY VEC_SCORE(id, [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]) DESC LIMIT 5", "Hybrid Rel+FTS+Vector (VecScoreRowIds)", "", false)?
+    let nh = expectRows(&mut pc, b"SELECT id, title, VEC_SCORE(id, [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]) AS vs, FTS_SCORE(title, 'vector') AS fs FROM items WHERE cat = 'ml' AND MATCH(title, 'vector') ORDER BY VEC_SCORE(id, [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]) DESC LIMIT 5", 1, buf[..])?
+    assert(client.PgIterRows(buf[0..nh], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nh], &row, 0), "0"))
+    let vs = parseF64Simple(buf[row.start[2]..row.end[2]])
+    let fs = parseF64Simple(buf[row.start[3]..row.end[3]])
+    assert(vs > 0.0 && fs > 0.0)
+    println("  OK temporal_as_of_lsn & hybrid_rel_fts_vec (vs={} fs={})", cellStr(buf[0..nh], &row, 2), cellStr(buf[0..nh], &row, 3))
+
+    println("NATIVE_WAVE2_OK")
+}

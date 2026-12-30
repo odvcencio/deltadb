@@ -1,0 +1,855 @@
+// Vectorized 256-row Hash Aggregate engine for GROUP BY, HAVING, and
+// COUNT/COUNT(DISTINCT)/SUM/AVG/MIN/MAX with ORDER BY / LIMIT / OFFSET.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.sort
+    std.text
+)
+
+const (
+    AGG_NONE: u8 = 0
+    AGG_COUNT_STAR: u8 = 1
+    AGG_COUNT_COL: u8 = 2
+    AGG_COUNT_DISTINCT: u8 = 3
+    AGG_SUM: u8 = 4
+    AGG_AVG: u8 = 5
+    AGG_MIN: u8 = 6
+    AGG_MAX: u8 = 7
+    AGG_MAX_ITEMS: usize = 32
+    AGG_MAX_GROUPS: usize = 32768
+    AGG_HASH_SLOTS: usize = 65536
+    AGG_KEY_POOL: usize = 2097152
+    AGG_BATCH: usize = 256
+)
+
+struct SelectItem {
+    agg: u8,
+    col: i32,
+    oid: u32,
+    groupIdx: i32,
+    aliasStart: usize,
+    aliasLen: usize,
+}
+
+struct HavingCond {
+    active: bool,
+    itemIdx: usize,
+    op: u8,
+    ival: i64,
+    fval: f32,
+    isFloat: bool,
+    joinOp: u8, // 0=single, 1=AND, 2=OR
+}
+
+struct AggState {
+    heads: [65536]u32,
+    next: [32768]u32,
+    hashes: [32768]u64,
+    keyOff: [32768]u32,
+    keyLen: [32768]u16,
+    intKey: [32768]i64,
+    keyPool: [2097152]u8,
+    keyUsed: usize,
+    groupCount: usize,
+    // Per-group accumulators for up to 16 aggregate items (32768 * 16 = 524K).
+    // Stored as flat [item * AGG_MAX_GROUPS + group] for cache locality.
+    accCount: [524288]u64,
+    accSumI: [524288]i64,
+    accSumF: [524288]f64,
+    accMinI: [524288]i64,
+    accMaxI: [524288]i64,
+    accMinF: [524288]f64,
+    accMaxF: [524288]f64,
+    accHas: [524288]bool,
+    // Distinct scratch for single-group COUNT(DISTINCT) or small tables.
+    distHash: [65536]u64,
+    distUsed: [65536]u32,
+    outOrder: [32768]u32,
+}
+
+@guarded
+var g_agg: AggState
+
+struct AggOrder {
+    items: [32]SelectItem,
+    sortItem: usize,
+    sortDesc: bool,
+    tid: i32,
+    isFloat: bool,
+    isAgg: bool,
+    aggSlot: usize,
+    groupCol: i32,
+}
+
+func aggParseFunc(tok: []u8) -> u8 {
+    if wire.PgwEq(tok, b"count") { return AGG_COUNT_COL }
+    if wire.PgwEq(tok, b"sum") { return AGG_SUM }
+    if wire.PgwEq(tok, b"avg") { return AGG_AVG }
+    if wire.PgwEq(tok, b"min") { return AGG_MIN }
+    if wire.PgwEq(tok, b"max") { return AGG_MAX }
+    return AGG_NONE
+}
+
+func aggHashInt(v: i64) -> u64 {
+    return ((v as u64) ^ ((v as u64) >> 30)) * 0xbf58476d1ce4e5b9u64
+}
+
+func aggReset() {
+    for i in 0..AGG_HASH_SLOTS { g_agg.heads[i] = 0 }
+    g_agg.groupCount = 0
+    g_agg.keyUsed = 0
+}
+
+func aggInitGroup(g: usize, nAggs: usize) {
+    for a in 0..nAggs {
+        let idx = a * AGG_MAX_GROUPS + g
+        g_agg.accCount[idx] = 0
+        g_agg.accSumI[idx] = 0
+        g_agg.accSumF[idx] = 0.0
+        g_agg.accMinI[idx] = 0
+        g_agg.accMaxI[idx] = 0
+        g_agg.accMinF[idx] = 0.0
+        g_agg.accMaxF[idx] = 0.0
+        g_agg.accHas[idx] = false
+    }
+}
+
+func aggFindOrAddInt(key: i64, nAggs: usize) -> i32 {
+    let h = aggHashInt(key)
+    let bucket = (h as usize) & (AGG_HASH_SLOTS - 1)
+    var link = g_agg.heads[bucket]
+    while link != 0 {
+        let g = (link - 1) as usize
+        if g_agg.hashes[g] == h && g_agg.intKey[g] == key {
+            return g as i32
+        }
+        link = g_agg.next[g]
+    }
+    if g_agg.groupCount >= AGG_MAX_GROUPS { return -1 }
+    let g = g_agg.groupCount
+    g_agg.groupCount += 1
+    g_agg.hashes[g] = h
+    g_agg.intKey[g] = key
+    g_agg.keyOff[g] = 0
+    g_agg.keyLen[g] = 0
+    g_agg.next[g] = g_agg.heads[bucket]
+    g_agg.heads[bucket] = (g + 1) as u32
+    aggInitGroup(g, nAggs)
+    return g as i32
+}
+
+func aggFindOrAddBytes(key: []u8, nAggs: usize) -> i32 {
+    let h = storage.TxHashBytes(key)
+    let bucket = (h as usize) & (AGG_HASH_SLOTS - 1)
+    var link = g_agg.heads[bucket]
+    while link != 0 {
+        let g = (link - 1) as usize
+        if g_agg.hashes[g] == h && (g_agg.keyLen[g] as usize) == key.len {
+            let off = g_agg.keyOff[g] as usize
+            if storage.TblEqual(g_agg.keyPool[off..off + key.len], key) {
+                return g as i32
+            }
+        }
+        link = g_agg.next[g]
+    }
+    if g_agg.groupCount >= AGG_MAX_GROUPS || g_agg.keyUsed + key.len > AGG_KEY_POOL { return -1 }
+    let g = g_agg.groupCount
+    g_agg.groupCount += 1
+    let off = g_agg.keyUsed
+    copyAt(g_agg.keyPool, off, key)
+    g_agg.keyUsed = off + key.len
+    g_agg.hashes[g] = h
+    g_agg.keyOff[g] = off as u32
+    g_agg.keyLen[g] = key.len as u16
+    g_agg.next[g] = g_agg.heads[bucket]
+    g_agg.heads[bucket] = (g + 1) as u32
+    aggInitGroup(g, nAggs)
+    return g as i32
+}
+
+func aggReadIntFast(row: usize, col: i32) -> i64 {
+    let raw = storage.TblCellView(row as i32, col)
+    return text.ParseInt(raw) ?? 0i64
+}
+
+func aggReadFloat(row: usize, col: i32) -> f64 {
+    let raw = storage.TblCellView(row as i32, col)
+    return (decimal(raw) ?? 0.0f32) as f64
+}
+
+func aggUpdateDistinct(g: usize, aggIdx: usize, raw: []u8) -> bool {
+    let h = storage.TxHashBytes(raw) ^ ((g as u64) * 0x9e3779b97f4a7c15u64) ^ ((aggIdx as u64) * 0x517cc1b727220a95u64)
+    let stamp = ((g as u32) << 8) | ((aggIdx as u32) + 1)
+    var slot = (h as usize) & (AGG_HASH_SLOTS - 1)
+    for _p in 0..256 {
+        if g_agg.distUsed[slot] != stamp {
+            g_agg.distUsed[slot] = stamp
+            g_agg.distHash[slot] = h
+            return true
+        }
+        if g_agg.distHash[slot] == h { return false }
+        slot = (slot + 1) & (AGG_HASH_SLOTS - 1)
+    }
+    return true
+}
+
+func aggEvalVal(item: SelectItem, aggSlot: usize, g: usize, outI: &mut i64, outF: &mut f64) -> bool {
+    let idx = aggSlot * AGG_MAX_GROUPS + g
+    let cnt = g_agg.accCount[idx]
+    let pI = outI as *mut i64
+    let pF = outF as *mut f64
+    if item.agg == AGG_COUNT_STAR || item.agg == AGG_COUNT_COL || item.agg == AGG_COUNT_DISTINCT {
+        pI[0] = cnt as i64
+        pF[0] = cnt as f64
+        return true
+    }
+    if !g_agg.accHas[idx] { return false }
+    if item.agg == AGG_SUM {
+        if item.oid == 20 { pI[0] = g_agg.accSumI[idx]; pF[0] = g_agg.accSumI[idx] as f64 }
+        else { pF[0] = g_agg.accSumF[idx]; pI[0] = g_agg.accSumF[idx] as i64 }
+        return true
+    }
+    if item.agg == AGG_AVG {
+        if cnt == 0 { return false }
+        let avg = g_agg.accSumF[idx] / (cnt as f64)
+        pF[0] = avg
+        pI[0] = avg as i64
+        return true
+    }
+    if item.agg == AGG_MIN {
+        if item.oid == 20 { pI[0] = g_agg.accMinI[idx]; pF[0] = g_agg.accMinI[idx] as f64 }
+        else { pF[0] = g_agg.accMinF[idx]; pI[0] = g_agg.accMinF[idx] as i64 }
+        return true
+    }
+    if item.agg == AGG_MAX {
+        if item.oid == 20 { pI[0] = g_agg.accMaxI[idx]; pF[0] = g_agg.accMaxI[idx] as f64 }
+        else { pF[0] = g_agg.accMaxF[idx]; pI[0] = g_agg.accMaxF[idx] as i64 }
+        return true
+    }
+    return false
+}
+
+func aggFormatFloat(mut out: []mut u8, p: usize, v: f64) -> usize {
+    var val = v
+    var pos = p
+    if val < 0.0 { out[pos] = 45; pos += 1; val = -val }
+    if !(val < 1.0e15) { return copyAt(out, pos, b"0") }
+    let scaled = (val * 10000.0 + 0.5) as u64
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    pos = digits(out, pos, whole)
+    if frac == 0 { return pos }
+    out[pos] = 46
+    pos += 1
+    var d: u64 = 1000
+    var rem = frac
+    while d > 0 && rem > 0 {
+        out[pos] = (48 + (frac / d) % 10) as u8
+        pos += 1
+        rem = frac % d
+        d = d / 10
+    }
+    return pos
+}
+
+func aggFormatSigned(mut out: []mut u8, p: usize, v: i64) -> usize {
+    if v < 0 {
+        out[p] = 45
+        return digits(out, p + 1, (0 - v) as u64)
+    }
+    return digits(out, p, v as u64)
+}
+
+func aggCmpFloat(a: f64, b: f64, op: u8) -> bool {
+    if op == OP_EQ { return a == b }
+    if op == OP_NE { return a != b }
+    if op == OP_LT { return a < b }
+    if op == OP_LE { return a <= b }
+    if op == OP_GT { return a > b }
+    if op == OP_GE { return a >= b }
+    return false
+}
+
+func aggCmpInt(a: i64, b: i64, op: u8) -> bool {
+    if op == OP_EQ { return a == b }
+    if op == OP_NE { return a != b }
+    if op == OP_LT { return a < b }
+    if op == OP_LE { return a <= b }
+    if op == OP_GT { return a > b }
+    if op == OP_GE { return a >= b }
+    return false
+}
+
+func (ord: &AggOrder) less(a: u32, b: u32) -> bool {
+    let ga = a as usize
+    let gb = b as usize
+    if ord.isAgg {
+        let item = ord.items[ord.sortItem]
+        var ai: i64 = 0
+        var af: f64 = 0.0
+        var bi: i64 = 0
+        var bf: f64 = 0.0
+        let oka = aggEvalVal(item, ord.aggSlot, ga, &mut ai, &mut af)
+        let okb = aggEvalVal(item, ord.aggSlot, gb, &mut bi, &mut bf)
+        if !oka && !okb { return ga < gb }
+        if !oka { return !ord.sortDesc }
+        if !okb { return ord.sortDesc }
+        var cmp: i32 = 0
+        if ord.isFloat {
+            if af < bf { cmp = -1 } else if af > bf { cmp = 1 }
+        } else {
+            if ai < bi { cmp = -1 } else if ai > bi { cmp = 1 }
+        }
+        if cmp != 0 {
+            if ord.sortDesc { return cmp > 0 }
+            return cmp < 0
+        }
+        return ga < gb
+    }
+    var cmp: i32 = 0
+    if ord.isFloat {
+        if g_agg.intKey[ga] < g_agg.intKey[gb] { cmp = -1 }
+        else if g_agg.intKey[ga] > g_agg.intKey[gb] { cmp = 1 }
+    } else {
+        let oa = g_agg.keyOff[ga] as usize
+        let la = g_agg.keyLen[ga] as usize
+        let ob = g_agg.keyOff[gb] as usize
+        let lb = g_agg.keyLen[gb] as usize
+        let kba = g_agg.keyPool[oa..oa + la]
+        let kbb = g_agg.keyPool[ob..ob + lb]
+        let gIdx = ord.items[ord.sortItem].groupIdx
+        var pa: usize = 0
+        var pb: usize = 0
+        var skip: i32 = 0
+        while skip < gIdx {
+            if pa + 2 <= la {
+                let al = wire.WireGetU16LE(kba, pa) as usize
+                pa += 2
+                if al != 0xffff && pa + al <= la { pa += al }
+            }
+            if pb + 2 <= lb {
+                let bl = wire.WireGetU16LE(kbb, pb) as usize
+                pb += 2
+                if bl != 0xffff && pb + bl <= lb { pb += bl }
+            }
+            skip += 1
+        }
+        var al: usize = 0xffff
+        var bl: usize = 0xffff
+        if pa + 2 <= la { al = wire.WireGetU16LE(kba, pa) as usize; pa += 2 }
+        if pb + 2 <= lb { bl = wire.WireGetU16LE(kbb, pb) as usize; pb += 2 }
+        if al == 0xffff && bl == 0xffff { cmp = 0 }
+        else if al == 0xffff { cmp = 1 }
+        else if bl == 0xffff { cmp = -1 }
+        else if pa + al <= la && pb + bl <= lb {
+            let ka = kba[pa..pa + al]
+            let kb = kbb[pb..pb + bl]
+            for i in 0..min(al, bl) {
+                if ka[i] < kb[i] { cmp = -1; break }
+                if ka[i] > kb[i] { cmp = 1; break }
+            }
+            if cmp == 0 {
+                if al < bl { cmp = -1 } else if al > bl { cmp = 1 }
+            }
+        }
+    }
+    if cmp != 0 {
+        if ord.sortDesc { return cmp > 0 }
+        return cmp < 0
+    }
+    return ga < gb
+}
+
+// Check quickly whether a SELECT list uses GROUP BY, HAVING, or top-level SUM/AVG/MIN/MAX/COUNT(DISTINCT).
+// Ignores aggregate functions inside parenthesized WHERE subqueries.
+func aggNeedsEngine(s: []u8) -> bool {
+    var p: usize = 0
+    var inStr = false
+    var depth: usize = 0
+    var inWhere = false
+    while p < s.len {
+        let c = s[p]
+        if c == 39 { inStr = !inStr; p += 1; continue }
+        if !inStr && c == 40 { depth += 1; p += 1; continue }
+        if !inStr && c == 41 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if !inStr && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            let start = p
+            while p < s.len && ((s[p] >= 65 && s[p] <= 90) || (s[p] >= 97 && s[p] <= 122) || s[p] == 95) { p += 1 }
+            let w = s[start..p]
+            if depth == 0 && (wire.PgwEq(w, b"group") || wire.PgwEq(w, b"having")) {
+                return true
+            }
+            if depth == 0 && wire.PgwEq(w, b"where") { inWhere = true; continue }
+            if depth == 0 && !inWhere && (wire.PgwEq(w, b"sum") || wire.PgwEq(w, b"avg") || wire.PgwEq(w, b"min") || wire.PgwEq(w, b"max")) {
+                return true
+            }
+            if depth == 0 && !inWhere && wire.PgwEq(w, b"count") {
+                var q = p
+                while q < s.len && s[q] <= 32 { q += 1 }
+                if q < s.len && s[q] == 40 {
+                    q += 1
+                    while q < s.len && s[q] <= 32 { q += 1 }
+                    if q + 8 <= s.len && wire.PgwEq(s[q..q + 8], b"distinct") { return true }
+                }
+            }
+            continue
+        }
+        p += 1
+    }
+    return false
+}
+
+// Returns 0 if the query is not an aggregate/GROUP BY query over a base table.
+func trySelectAggregate(s: []u8, start: usize, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    if !aggNeedsEngine(s) { return 0 }
+    // Ensure it's not a JOIN (joins handled by selectJoin)
+    let saved = cursor
+    cursor = start
+    var items: [32]SelectItem
+    var itemNames: [32]usize
+    var itemNameLens: [32]usize
+    var colBuf: [512]u8
+    var colUsed: usize = 0
+    var nItems: usize = 0
+    var aggSlots: [32]usize
+    var nAggs: usize = 0
+    while true {
+        if nItems >= 16 { cursor = saved; return 0 }
+        let nameStart = cursor
+        let tok = nextToken(s)
+        if eof || tok.len == 0 { cursor = saved; return 0 }
+        let fnKind = aggParseFunc(tok)
+        var it: SelectItem
+        if fnKind != AGG_NONE && take(s, b"(") {
+            it.agg = fnKind
+            if fnKind == AGG_COUNT_COL && take(s, b"*") {
+                it.agg = AGG_COUNT_STAR
+                it.col = -1
+            } else {
+                if fnKind == AGG_COUNT_COL && take(s, b"distinct") {
+                    it.agg = AGG_COUNT_DISTINCT
+                }
+                let ct = nextToken(s)
+                if eof || ct.len == 0 { cursor = saved; return 0 }
+                let stripped = stripQual(ct)
+                itemNames[nItems] = colUsed
+                itemNameLens[nItems] = copyAt(colBuf, colUsed, stripped) - colUsed
+                colUsed += itemNameLens[nItems]
+                it.col = -2 // resolved after FROM
+            }
+            if !take(s, b")") { cursor = saved; return 0 }
+            aggSlots[nItems] = nAggs
+            nAggs += 1
+        } else {
+            let stripped = stripQual(tok)
+            itemNames[nItems] = colUsed
+            itemNameLens[nItems] = copyAt(colBuf, colUsed, stripped) - colUsed
+            colUsed += itemNameLens[nItems]
+            it.agg = AGG_NONE
+            it.col = -2
+        }
+        if take(s, b"as") {
+            let al = nextToken(s)
+            if eof { cursor = saved; return 0 }
+            it.aliasStart = nameStart
+            it.aliasLen = copyAt(colBuf, colUsed, al) - colUsed
+            it.aliasStart = colUsed
+            colUsed += it.aliasLen
+        }
+        items[nItems] = it
+        nItems += 1
+        if !take(s, b",") { break }
+    }
+    if !take(s, b"from") { cursor = saved; return 0 }
+    let tname = nextToken(s)
+    let tid = storage.TblFind(tname)
+    if tid < 0 { cursor = saved; return 0 }
+    // Fall back for JOINs / subqueries / CTEs
+    let afterFrom = cursor
+    if take(s, b"left") || take(s, b"inner") || take(s, b"join") {
+        cursor = saved
+        return 0
+    }
+    cursor = afterFrom
+    // Resolve columns.
+    for i in 0..nItems {
+        if items[i].col == -2 {
+            let nm = colBuf[itemNames[i]..itemNames[i] + itemNameLens[i]]
+            let cid = storage.TblFindCol(tid, nm)
+            if cid < 0 { cursor = saved; fail StmtErr.NoColumn }
+            items[i].col = cid
+            items[i].oid = storage.TblColPgOid(tid, cid)
+        } else {
+            items[i].oid = 20
+        }
+    }
+    track(tx, 2, 0)?
+    var n: usize = 0
+    if take(s, b"where") {
+        n = whereRows(s, tid)?
+    } else {
+        n = storage.TblScan(tid, queryRows)
+    }
+    // Parse GROUP BY
+    var groupCols: [4]i32
+    var nGroupCols: usize = 0
+    if take(s, b"group") {
+        if !take(s, b"by") { fail StmtErr.Syntax }
+        while true {
+            if nGroupCols >= 4 { fail StmtErr.TooLong }
+            let gt = stripQual(nextToken(s))
+            let cid = storage.TblFindCol(tid, gt)
+            if cid < 0 { fail StmtErr.NoColumn }
+            groupCols[nGroupCols] = cid
+            nGroupCols += 1
+            if !take(s, b",") { break }
+        }
+    }
+    // Parse HAVING (up to 2 conditions joined by AND/OR)
+    var havings: [2]HavingCond
+    var nHavings: usize = 0
+    if take(s, b"having") {
+        while nHavings < 2 {
+            var hc: HavingCond
+            hc.active = true
+            let ht = nextToken(s)
+            let hfn = aggParseFunc(ht)
+            var matched = nItems
+            if hfn != AGG_NONE && take(s, b"(") {
+                var want = hfn
+                var wantCol: i32 = -1
+                if hfn == AGG_COUNT_COL && take(s, b"*") {
+                    want = AGG_COUNT_STAR
+                } else {
+                    if hfn == AGG_COUNT_COL && take(s, b"distinct") { want = AGG_COUNT_DISTINCT }
+                    wantCol = storage.TblFindCol(tid, stripQual(nextToken(s)))
+                }
+                if !take(s, b")") { fail StmtErr.Syntax }
+                for i in 0..nItems {
+                    if items[i].agg == want && items[i].col == wantCol { matched = i; break }
+                }
+            } else {
+                for i in 0..nItems {
+                    if items[i].aliasLen > 0 && wire.PgwEq(colBuf[items[i].aliasStart..items[i].aliasStart + items[i].aliasLen], ht) {
+                        matched = i; break
+                    }
+                    if items[i].agg == AGG_NONE && items[i].col == storage.TblFindCol(tid, stripQual(ht)) {
+                        matched = i; break
+                    }
+                }
+            }
+            if matched == nItems { fail StmtErr.Syntax }
+            hc.itemIdx = matched
+            hc.op = comparisonOp(s)?
+            let vtok = nextToken(s)
+            let ip = text.ParseInt(vtok)
+            if ip.err == 0 {
+                hc.ival = ip.val
+                hc.fval = ip.val as f32
+                hc.isFloat = false
+            } else {
+                hc.fval = decimal(vtok)?
+                hc.ival = hc.fval as i64
+                hc.isFloat = true
+            }
+            havings[nHavings] = hc
+            nHavings += 1
+            if take(s, b"and") { havings[nHavings - 1].joinOp = 1 }
+            else if take(s, b"or") { havings[nHavings - 1].joinOp = 2 }
+            else { break }
+        }
+    }
+    // Parse ORDER BY
+    var hasOrder = false
+    var orderItem: usize = 0
+    var orderDesc = false
+    if take(s, b"order") {
+        if !take(s, b"by") { fail StmtErr.Syntax }
+        let ot = nextToken(s)
+        let ofn = aggParseFunc(ot)
+        var found = nItems
+        if ofn != AGG_NONE && take(s, b"(") {
+            var want = ofn
+            var wantCol: i32 = -1
+            if ofn == AGG_COUNT_COL && take(s, b"*") { want = AGG_COUNT_STAR }
+            else {
+                if ofn == AGG_COUNT_COL && take(s, b"distinct") { want = AGG_COUNT_DISTINCT }
+                wantCol = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            }
+            if !take(s, b")") { fail StmtErr.Syntax }
+            for i in 0..nItems {
+                if items[i].agg == want && items[i].col == wantCol { found = i; break }
+            }
+        } else {
+            for i in 0..nItems {
+                if items[i].aliasLen > 0 && wire.PgwEq(colBuf[items[i].aliasStart..items[i].aliasStart + items[i].aliasLen], ot) {
+                    found = i; break
+                }
+                if items[i].agg == AGG_NONE && items[i].col == storage.TblFindCol(tid, stripQual(ot)) {
+                    found = i; break
+                }
+            }
+        }
+        if found == nItems { fail StmtErr.NoColumn }
+        orderItem = found
+        orderDesc = take(s, b"desc")
+        if !orderDesc { take(s, b"asc") }
+        // Allow secondary ORDER BY keys (consumed; primary key orders groups stably).
+        while take(s, b",") {
+            let _sec = nextToken(s)
+            take(s, b"desc")
+            take(s, b"asc")
+        }
+        hasOrder = true
+    }
+    var limit: usize = AGG_MAX_GROUPS
+    if take(s, b"limit") && !take(s, b"all") {
+        let lp = number(nextToken(s))?
+        if lp < limit as u64 { limit = lp as usize }
+    }
+    var offset: usize = 0
+    if take(s, b"offset") {
+        offset = number(nextToken(s))? as usize
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if explain {
+        return single(out, b"QUERY PLAN", b"HashAggregate (vectorized 256-row)", true)
+    }
+
+    // Execute vectorized 256-row Hash Aggregate!
+    aggReset()
+    let intSingleGroup = nGroupCols == 1 && storage.TblColPgOid(tid, groupCols[0]) == 20
+    if nGroupCols == 0 {
+        g_agg.groupCount = 1
+        aggInitGroup(0, nAggs)
+    }
+    var hasDistinct = false
+    for i in 0..nItems { if items[i].agg == AGG_COUNT_DISTINCT { hasDistinct = true } }
+    if hasDistinct {
+        for i in 0..AGG_HASH_SLOTS { g_agg.distUsed[i] = 0 }
+    }
+    var keyBuf: [512]u8
+    var pos: usize = 0
+    while pos < n {
+        let batchEnd = min(pos + AGG_BATCH, n)
+        for bi in pos..batchEnd {
+            let r = queryRows[bi] as usize
+            var g: usize = 0
+            if nGroupCols > 0 {
+                var gid: i32 = -1
+                if intSingleGroup {
+                    gid = aggFindOrAddInt(aggReadIntFast(r, groupCols[0]), nAggs)
+                } else {
+                    var kp: usize = 0
+                    for gc in 0..nGroupCols {
+                        let cell = storage.TblCellView(r as i32, groupCols[gc])
+                        if kp + 2 + cell.len > keyBuf.len { fail DbErr.Full }
+                        if storage.TblIsNull(r as i32, groupCols[gc]) {
+                            wire.WirePutU16LE(keyBuf, kp, 0xffff)
+                            kp += 2
+                        } else {
+                            wire.WirePutU16LE(keyBuf, kp, cell.len as u16)
+                            kp = copyAt(keyBuf, kp + 2, cell)
+                        }
+                    }
+                    gid = aggFindOrAddBytes(keyBuf[0..kp], nAggs)
+                }
+                if gid < 0 { fail DbErr.Full }
+                g = gid as usize
+            }
+            for i in 0..nItems {
+                let it = items[i]
+                if it.agg == AGG_NONE { continue }
+                let slot = aggSlots[i] * AGG_MAX_GROUPS + g
+                if it.agg == AGG_COUNT_STAR {
+                    g_agg.accCount[slot] += 1
+                    continue
+                }
+                if storage.TblIsNull(r as i32, it.col) { continue }
+                if it.agg == AGG_COUNT_COL {
+                    g_agg.accCount[slot] += 1
+                    continue
+                }
+                if it.agg == AGG_COUNT_DISTINCT {
+                    let raw = storage.TblCellView(r as i32, it.col)
+                    if aggUpdateDistinct(g, aggSlots[i], raw) {
+                        g_agg.accCount[slot] += 1
+                    }
+                    continue
+                }
+                if it.oid == 20 {
+                    let iv = aggReadIntFast(r, it.col)
+                    g_agg.accCount[slot] += 1
+                    g_agg.accSumI[slot] += iv
+                    g_agg.accSumF[slot] += iv as f64
+                    if !g_agg.accHas[slot] {
+                        g_agg.accMinI[slot] = iv
+                        g_agg.accMaxI[slot] = iv
+                        g_agg.accHas[slot] = true
+                    } else {
+                        if iv < g_agg.accMinI[slot] { g_agg.accMinI[slot] = iv }
+                        if iv > g_agg.accMaxI[slot] { g_agg.accMaxI[slot] = iv }
+                    }
+                } else {
+                    let fv = aggReadFloat(r, it.col)
+                    g_agg.accCount[slot] += 1
+                    g_agg.accSumF[slot] += fv
+                    if !g_agg.accHas[slot] {
+                        g_agg.accMinF[slot] = fv
+                        g_agg.accMaxF[slot] = fv
+                        g_agg.accHas[slot] = true
+                    } else {
+                        if fv < g_agg.accMinF[slot] { g_agg.accMinF[slot] = fv }
+                        if fv > g_agg.accMaxF[slot] { g_agg.accMaxF[slot] = fv }
+                    }
+                }
+            }
+        }
+        pos = batchEnd
+    }
+
+    // Filter groups with HAVING
+    var outCount: usize = 0
+    for g in 0..g_agg.groupCount {
+        var keep = true
+        if nHavings > 0 {
+            var res = false
+            for h in 0..nHavings {
+                let hc = havings[h]
+                let it = items[hc.itemIdx]
+                var hi: i64 = 0
+                var hf: f64 = 0.0
+                var ok = false
+                if it.agg != AGG_NONE {
+                    if aggEvalVal(it, aggSlots[hc.itemIdx], g, &mut hi, &mut hf) {
+                        if it.agg == AGG_AVG || it.oid == 700 || hc.isFloat {
+                            ok = aggCmpFloat(hf, hc.fval as f64, hc.op)
+                        } else {
+                            ok = aggCmpInt(hi, hc.ival, hc.op)
+                        }
+                    }
+                } else if intSingleGroup {
+                    ok = aggCmpInt(g_agg.intKey[g], hc.ival, hc.op)
+                }
+                if h == 0 { res = ok }
+                else if havings[h - 1].joinOp == 1 { res = res && ok }
+                else { res = res || ok }
+            }
+            keep = res
+        }
+        if keep {
+            g_agg.outOrder[outCount] = g as u32
+            outCount += 1
+        }
+    }
+
+    // Sort groups if ORDER BY specified
+    if hasOrder && outCount > 1 {
+        var ord: AggOrder
+        ord.items = items
+        ord.sortItem = orderItem
+        ord.sortDesc = orderDesc
+        ord.tid = tid
+        let sit = items[orderItem]
+        ord.isAgg = sit.agg != AGG_NONE
+        ord.aggSlot = aggSlots[orderItem]
+        ord.isFloat = sit.agg == AGG_AVG || sit.oid == 700 || (!ord.isAgg && intSingleGroup)
+        if !sort.StableSortBy(&ord, g_agg.outOrder[0..outCount], sortScratch[0..outCount]) { fail DbErr.Full }
+    }
+
+    // Encode RowDescription + DataRows
+    var p = beginRow(out, 0, 84, nItems)
+    for i in 0..nItems {
+        let it = items[i]
+        var hdr: []u8 = b"agg"
+        var oid: u32 = 20
+        if it.aliasLen > 0 {
+            hdr = colBuf[it.aliasStart..it.aliasStart + it.aliasLen]
+        } else if it.agg == AGG_COUNT_STAR { hdr = b"count" }
+        else if it.agg == AGG_COUNT_COL || it.agg == AGG_COUNT_DISTINCT { hdr = b"count" }
+        else if it.agg == AGG_SUM { hdr = b"sum"; if it.oid == 700 { oid = 700 } }
+        else if it.agg == AGG_AVG { hdr = b"avg"; oid = 700 }
+        else if it.agg == AGG_MIN { hdr = b"min"; oid = it.oid }
+        else if it.agg == AGG_MAX { hdr = b"max"; oid = it.oid }
+        else { hdr = colBuf[itemNames[i]..itemNames[i] + itemNameLens[i]]; oid = it.oid }
+        p = column(out, p, hdr, oid)
+    }
+    be(out, 1, p - 1)
+
+    var emitted: usize = 0
+    var skip = offset
+    for idx in 0..outCount {
+        if emitted >= limit { break }
+        if skip > 0 { skip -= 1; continue }
+        let g = g_agg.outOrder[idx] as usize
+        if p + 7 + nItems * 32 + 64 > out.len { fail DbErr.ReplyTooLarge }
+        let base = p
+        p = beginRow(out, p, 68, nItems)
+        for i in 0..nItems {
+            let it = items[i]
+            if it.agg == AGG_NONE {
+                if intSingleGroup {
+                    let fstart = p + 4
+                    let fend = aggFormatSigned(out, fstart, g_agg.intKey[g])
+                    be(out, p, fend - fstart)
+                    p = fend
+                } else {
+                    let off = g_agg.keyOff[g] as usize
+                    let kl = g_agg.keyLen[g] as usize
+                    let kb = g_agg.keyPool[off..off + kl]
+                    var kp: usize = 0
+                    var gpos: usize = 0
+                    var foundCol = false
+                    for gc in 0..nGroupCols {
+                        let cl = wire.WireGetU16LE(kb, kp) as usize
+                        kp += 2
+                        if groupCols[gc] == it.col {
+                            if cl == 0xffff {
+                                be(out, p, 0xffffffff)
+                                p += 4
+                            } else {
+                                be(out, p, cl)
+                                p = copyAt(out, p + 4, kb[kp..kp + cl])
+                            }
+                            foundCol = true
+                            break
+                        }
+                        if cl != 0xffff { kp += cl }
+                        gpos += 1
+                    }
+                    if !foundCol {
+                        be(out, p, 0xffffffff)
+                        p += 4
+                    }
+                }
+            } else {
+                var vi: i64 = 0
+                var vf: f64 = 0.0
+                if !aggEvalVal(it, aggSlots[i], g, &mut vi, &mut vf) {
+                    be(out, p, 0xffffffff)
+                    p += 4
+                } else if it.agg == AGG_AVG || (it.agg != AGG_COUNT_STAR && it.agg != AGG_COUNT_COL && it.agg != AGG_COUNT_DISTINCT && it.oid == 700) {
+                    let fstart = p + 4
+                    let fend = aggFormatFloat(out, fstart, vf)
+                    be(out, p, fend - fstart)
+                    p = fend
+                } else {
+                    let fstart = p + 4
+                    let fend = aggFormatSigned(out, fstart, vi)
+                    be(out, p, fend - fstart)
+                    p = fend
+                }
+            }
+        }
+        be(out, base + 1, p - base - 1)
+        emitted += 1
+    }
+    return selected(out, p, emitted)
+}

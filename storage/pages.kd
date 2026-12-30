@@ -71,15 +71,29 @@ func sizeClass(n: usize) -> usize {
     return c
 }
 
-func slotOffset(c: usize, ordinal: usize) -> usize {
-    let pos = ordinal * (8usize << c)
-    let page = pages.directory[c * PAGE_COUNT + pos / PAGE_SIZE] as usize
-    return page * PAGE_SIZE + pos % PAGE_SIZE
+func rowOffset(r: usize) -> usize {
+    if r >= 1048576 {
+        return 0
+    }
+    let ref = pages.refs[r] as usize
+    let c = ref >> 24
+    if c >= SIZE_CLASSES {
+        return 0
+    }
+    return slotOffset(c, ref & 0xffffff) + 4
 }
 
-func rowOffset(r: usize) -> usize {
-    let ref = pages.refs[r] as usize
-    return slotOffset(ref >> 24, ref & 0xffffff) + 4
+func slotOffset(c: usize, ordinal: usize) -> usize {
+    let pos = ordinal * (8usize << c)
+    let slot = c * PAGE_COUNT + pos / PAGE_SIZE
+    if slot >= pages.directory.len {
+        return 0
+    }
+    let page = pages.directory[slot] as usize
+    if page >= PAGE_COUNT {
+        return 0
+    }
+    return page * PAGE_SIZE + pos % PAGE_SIZE
 }
 
 func rowSlotBytes(r: usize) -> usize {
@@ -161,25 +175,40 @@ func nextCell(p: usize) -> usize {
 }
 
 func tbl_cell(r: usize, c: usize) -> []u8 {
-    if pages.sizes[r] == 0 {
+    if r >= 1048576 || pages.sizes[r] == 0 {
         return b""
     }
     var p = rowOffset(r)
-    let end = p + (pages.sizes[r] as usize)
+    let sz = pages.sizes[r] as usize
+    if p > pages.data.len || sz > pages.data.len - p {
+        return b""
+    }
+    let end = p + sz
     for i in 0..c {
-        if p == end {
+        if p >= end {
             return b""
         }
         p = nextCell(p)
     }
-    if p == end {
+    if p >= end {
         return b""
     }
     if pages.data[p] == 255 {
+        if p + 9 > end {
+            return b""
+        }
         let off = wire.WireGetU32LE(pages.data, p + 1) as usize
-        return blobSlice(off, wire.WireGetU32LE(pages.data, p + 5) as usize)
+        let len = wire.WireGetU32LE(pages.data, p + 5) as usize
+        if off > blobs.data.len || len > blobs.data.len - off {
+            return b""
+        }
+        return blobSlice(off, len)
     }
-    return tbl_slice(pages.data, p + 1, pages.data[p] as usize)
+    let len = pages.data[p] as usize
+    if p + 1 + len > end {
+        return b""
+    }
+    return tbl_slice(pages.data, p + 1, len)
 }
 
 func freeRowBlobs(r: usize) {

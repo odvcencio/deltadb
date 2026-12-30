@@ -60,8 +60,8 @@ var (
     lut: [512]f32
     scratchPath: [4096]u8
     queryRows: [1048576]u32
-    joinRight: [8193]i32
-    joinLeft: [8193]u32
+    joinRight: [65536]i32
+    joinLeft: [65536]u32
     clients: [120]Session
     // Wide TEXT rows and 32-column tables fit comfortably in 160 MiB.
     snapshot: [167772160]u8
@@ -121,6 +121,8 @@ enum StmtErr {
     Refused, // the table engine did not take the change
     InTransaction, // BEGIN or CHECKPOINT inside a transaction
     Describing, // a write under Describe
+    CheckViolation, // CHECK constraint failed (23514)
+    ForeignKeyViolation, // FOREIGN KEY constraint failed (23503)
 }
 
 // Why a good statement cannot run now. queryError and respRefused turn these
@@ -525,26 +527,110 @@ func defineTable(s: []u8, legacy: bool) -> void ! StmtErr {
                 if !skipParens(s) { fail StmtErr.Syntax }
             } else {
                 if !take(s,b"(") { fail StmtErr.Syntax }
-                let cid = storage.TblFindCol(tid,nextToken(s))
-                if !take(s,b")") || !storage.TblRequire(tid,cid,true) { fail StmtErr.Refused }
+                var pkCols: [4]i32
+                var pkN: usize = 0
+                while true {
+                    if pkN >= 4 { fail StmtErr.TooLong }
+                    let cid = storage.TblFindCol(tid,nextToken(s))
+                    if cid < 0 { fail StmtErr.NoColumn }
+                    pkCols[pkN] = cid
+                    pkN += 1
+                    if !take(s,b",") { break }
+                }
+                if !take(s,b")") { fail StmtErr.Syntax }
+                if pkN == 1 {
+                    if !storage.TblRequire(tid,pkCols[0],true) { fail StmtErr.Refused }
+                } else {
+                    if !storage.TblSetCompositePK(tid,pkCols[0..pkN]) { fail StmtErr.Refused }
+                }
             }
             if !take(s, b",") { break; }
             continue
         }
+        if take(s, b"unique") {
+            if take(s, b"(") {
+                var uCols: [4]i32
+                var uN: usize = 0
+                while true {
+                    if uN >= 4 { fail StmtErr.TooLong }
+                    let cid = storage.TblFindCol(tid,nextToken(s))
+                    if cid < 0 { fail StmtErr.NoColumn }
+                    uCols[uN] = cid
+                    uN += 1
+                    if !take(s,b",") { break }
+                }
+                if !take(s,b")") { fail StmtErr.Syntax }
+                storage.TblAddUnique(tid,uCols[0..uN])
+            }
+            if !take(s, b",") { break; }
+            continue
+        }
+        if take(s, b"foreign") {
+            if !take(s,b"key") || !take(s,b"(") { fail StmtErr.Syntax }
+            let cc = storage.TblFindCol(tid,nextToken(s))
+            if !take(s,b")") || !take(s,b"references") { fail StmtErr.Syntax }
+            let ptid = storage.TblFind(nextToken(s))
+            if ptid < 0 { fail StmtErr.NoTable }
+            if !take(s,b"(") { fail StmtErr.Syntax }
+            let pc = storage.TblFindCol(ptid,nextToken(s))
+            if !take(s,b")") { fail StmtErr.Syntax }
+            storage.TblAddForeignKey(tid,cc,ptid,pc)
+            if !take(s, b",") { break; }
+            continue
+        }
         if take(s, b"check") {
-            if !skipParens(s) { fail StmtErr.Syntax; }
+            if !take(s, b"(") { fail StmtErr.Syntax; }
+            let expr = extractParens(s)?
+            storage.TblAddCheck(tid, expr)
             if !take(s, b",") { break; }
             continue
         }
         let col = nextToken(s)
         let typ = nextToken(s)
         var code: u8 = 2
-        if wire.PgwEq(typ,b"int") || wire.PgwEq(typ,b"integer") || wire.PgwEq(typ,b"bigint") { code = 1; }
-        else if wire.PgwEq(typ,b"float") || wire.PgwEq(typ,b"real") { code = 3; }
-        else if wire.PgwEq(typ,b"bool") || wire.PgwEq(typ,b"boolean") { code = 4; }
-        else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"varchar") && !wire.PgwEq(typ,b"datetime") && !wire.PgwEq(typ,b"timestamp") && !wire.PgwEq(typ,b"json") && !wire.PgwEq(typ,b"blob") { fail StmtErr.BadType; }
+        var isSerial = false
+        if wire.PgwEq(typ,b"int") || wire.PgwEq(typ,b"integer") || wire.PgwEq(typ,b"bigint") ||
+            wire.PgwEq(typ,b"int2") || wire.PgwEq(typ,b"int4") || wire.PgwEq(typ,b"int8") || wire.PgwEq(typ,b"smallint") {
+            code = 1
+        } else if wire.PgwEq(typ,b"serial") || wire.PgwEq(typ,b"bigserial") {
+            code = 1
+            isSerial = true
+        } else if wire.PgwEq(typ,b"float") || wire.PgwEq(typ,b"float4") || wire.PgwEq(typ,b"float8") ||
+            wire.PgwEq(typ,b"real") || wire.PgwEq(typ,b"double") || wire.PgwEq(typ,b"numeric") || wire.PgwEq(typ,b"decimal") {
+            code = 3
+            if wire.PgwEq(typ,b"double") { take(s,b"precision") }
+            if wire.PgwEq(typ,b"numeric") || wire.PgwEq(typ,b"decimal") {
+                if take(s,b"(") {
+                    while cursor < s.len && s[cursor] != 41 { cursor += 1 }
+                    take(s,b")")
+                }
+            }
+        } else if wire.PgwEq(typ,b"bool") || wire.PgwEq(typ,b"boolean") { code = 4; }
+        else if wire.PgwEq(typ,b"character") {
+            take(s,b"varying")
+            if take(s,b"(") {
+                while cursor < s.len && s[cursor] != 41 { cursor += 1 }
+                take(s,b")")
+            }
+        } else if wire.PgwEq(typ,b"varchar") || wire.PgwEq(typ,b"char") {
+            if take(s,b"(") {
+                while cursor < s.len && s[cursor] != 41 { cursor += 1 }
+                take(s,b")")
+            }
+        } else if !wire.PgwEq(typ,b"text") && !wire.PgwEq(typ,b"datetime") && !wire.PgwEq(typ,b"timestamp") &&
+            !wire.PgwEq(typ,b"timestamptz") && !wire.PgwEq(typ,b"date") && !wire.PgwEq(typ,b"uuid") &&
+            !wire.PgwEq(typ,b"bytea") && !wire.PgwEq(typ,b"json") && !wire.PgwEq(typ,b"blob") { fail StmtErr.BadType; }
         var pk = false
         var required = false
+        var isUniq = false
+        var hasDef = false
+        var defBuf: [128]u8
+        var defLen: usize = 0
+        var fkTid: i32 = -1
+        var fkCol: i32 = -1
+        var hasCheck = false
+        var chkStart: usize = 0
+        var chkEnd: usize = 0
         while true {
             if take(s, b"primary") {
                 if !take(s, b"key") { fail StmtErr.Syntax; }
@@ -554,17 +640,48 @@ func defineTable(s: []u8, legacy: bool) -> void ! StmtErr {
                 if !take(s, b"null") { fail StmtErr.Syntax; }
                 required = true
             } else if take(s, b"unique") {
+                isUniq = true
+            } else if take(s, b"references") {
+                fkTid = storage.TblFind(nextToken(s))
+                if fkTid < 0 { fail StmtErr.NoTable }
+                if take(s, b"(") {
+                    fkCol = storage.TblFindCol(fkTid, nextToken(s))
+                    if !take(s, b")") { fail StmtErr.Syntax }
+                } else {
+                    fkCol = storage.TblPrimaryColumn(fkTid)
+                }
             } else if take(s, b"default") {
                 if !skipParens(s) {
-                    let _d = nextToken(s)
+                    let dtok = nextToken(s)
                     if eof { fail StmtErr.Syntax; }
+                    if dtok.len <= defBuf.len {
+                        defLen = copyAt(defBuf, 0, dtok)
+                        hasDef = true
+                    }
                 }
             } else if take(s, b"check") {
-                if !skipParens(s) { fail StmtErr.Syntax; }
+                if !take(s, b"(") { fail StmtErr.Syntax; }
+                let expr = extractParens(s)?
+                chkStart = cursor - expr.len - 1
+                chkEnd = cursor - 1
+                hasCheck = true
             } else { break; }
         }
         let added = storage.TblAddCol(tid,col,code,pk)
         if added < 0 { fail StmtErr.Refused }
+        if isSerial { storage.TblSetSerial(tid, added) }
+        if hasDef { storage.TblSetDefault(tid, added, defBuf[0..defLen]) }
+        if isUniq {
+            var uOne: [1]i32
+            uOne[0] = added
+            storage.TblAddUnique(tid, uOne)
+        }
+        if fkTid >= 0 && fkCol >= 0 {
+            storage.TblAddForeignKey(tid, added, fkTid, fkCol)
+        }
+        if hasCheck && chkEnd > chkStart {
+            storage.TblAddCheck(tid, s[chkStart..chkEnd])
+        }
         if !legacy && required && !storage.TblRequire(tid,added,false) { fail StmtErr.Refused }
         if !take(s,b",") { break; }
     }
@@ -603,12 +720,51 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
         }
     }
     if !take(s,b"values") { fail StmtErr.Syntax }
+    var updStart: usize = 0
+    let conflictMode = peekOnConflict(s, tid, &mut updStart)?
+    let hasRet = scanReturning(s, tid)?
     affected = 0
     while true {
         if !take(s,b"(") { fail StmtErr.Syntax }
-        insertTuple(s,legacy,tid,cols[0..count])?
-        affected += 1
+        let hitRow = insertTuple(s,legacy,tid,cols[0..count],conflictMode,updStart)?
+        if hitRow >= 0 {
+            affected += 1
+            if hasRet { retAppendRow(hitRow)? }
+        }
         if !take(s,b",") { break }
+    }
+    if conflictMode != 0 {
+        if !take(s,b"on") || !take(s,b"conflict") { fail StmtErr.Syntax }
+        if take(s,b"(") {
+            while !take(s,b")") {
+                if eof { fail StmtErr.Syntax }
+                let _skip = nextToken(s)
+            }
+        }
+        if !take(s,b"do") { fail StmtErr.Syntax }
+        if take(s,b"nothing") {
+            // already handled
+        } else if take(s,b"update") && take(s,b"set") {
+            while true {
+                let _c = nextToken(s)
+                if !take(s,b"=") { fail StmtErr.Syntax }
+                let _v = nextToken(s)
+                if !quoted && (storage.TblEqual(_v, b"+") || storage.TblEqual(_v, b"-")) { let _d = nextToken(s) }
+                else if take(s,b"+") || take(s,b"-") { let _d = nextToken(s) }
+                if !take(s,b",") { break }
+            }
+        } else { fail StmtErr.Syntax }
+    }
+    if hasRet {
+        if !take(s, b"returning") { fail StmtErr.Syntax }
+        if !take(s, b"*") {
+            while true {
+                let _rc = nextToken(s)
+                if eof { fail StmtErr.Syntax }
+                if !take(s, b",") { break }
+            }
+        }
+        retFinish()
     }
     if !done(s) { fail StmtErr.Syntax }
 }
@@ -624,7 +780,7 @@ func setCell(row: i32, col: i32, value: []u8) -> void ! (StmtErr | DbErr) {
 
 // The entire VALUES list shares one preview, one constraint check per
 // tuple and one WAL record. An error in any tuple rolls back all of them.
-func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtErr | DbErr) {
+func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8, updStart: usize) -> i32 ! (StmtErr | DbErr) {
     let count = cols.len
     let start = cursor
     let primary = storage.TblPrimaryColumn(tid)
@@ -649,21 +805,54 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtEr
     }
     if !legacy {
         for c in 0..32 {
-            if !storage.SqlCellAllowed(storage.TblRequired(tid,c as i32),supplied[c],false) { fail StmtErr.NotNull }
+            let cid = c as i32
+            if storage.TblColPgOid(tid,cid) == 0 { break }
+            if !supplied[c] && (storage.TblIsSerial(tid,cid) || storage.TblHasDefault(tid,cid)) {
+                continue
+            }
+            if !storage.SqlCellAllowed(storage.TblRequired(tid,cid),supplied[c],false) { fail StmtErr.NotNull }
         }
     }
-    if primary >= 0 && !found { fail StmtErr.MissingKey; }
+    if primary >= 0 && !found {
+        if !legacy && storage.TblIsSerial(tid, primary) {
+            pk = storage.TblNextSerial(tid, primary)
+            found = true
+        } else {
+            fail StmtErr.MissingKey
+        }
+    }
     if !take(s,b")") { fail StmtErr.Syntax; }
     var row: i32 = -1
     if primary < 0 { row = storage.TblInsertAuto(tid); }
     else { row = storage.TblInsert(tid,pk); }
-    if row == -storage.TBL_ERR_DUP_PK { fail DbErr.Duplicate; }
+    if row == -storage.TBL_ERR_DUP_PK {
+        if conflictMode == 1 { return -1 }
+        if conflictMode == 2 {
+            let existing = findConflictPK(tid, pk)
+            if existing >= 0 {
+                applyConflictUpdate(s, updStart, tid, existing, legacy)?
+                return existing
+            }
+        }
+        fail DbErr.Duplicate
+    }
     if row == -storage.TBL_ERR_FULL { fail DbErr.Full; }
     if row < 0 { fail StmtErr.Refused; }
     if !legacy {
         for c in 0..32 {
-            if storage.TblColPgOid(tid,c as i32) == 0 { break }
-            if !supplied[c] && storage.TblSetNull(row,c as i32) != 0 { fail StmtErr.Refused }
+            let cid = c as i32
+            if storage.TblColPgOid(tid,cid) == 0 { break }
+            if !supplied[c] {
+                if storage.TblIsSerial(tid,cid) {
+                    var sv = pk
+                    if cid != primary { sv = storage.TblNextSerial(tid,cid) }
+                    var sbuf: [24]u8
+                    let sf = text.FormatI64(sv, sbuf) ?? b"1"
+                    setCell(row,cid,sf)?
+                } else if storage.TblHasDefault(tid,cid) {
+                    setCell(row,cid,storage.TblGetDefault(tid,cid))?
+                } else if storage.TblSetNull(row,cid) != 0 { fail StmtErr.Refused }
+            }
         }
     }
     cursor = start
@@ -676,9 +865,25 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtEr
             } else if storage.TblSetNull(row,cols[i]) != 0 { fail StmtErr.Refused }
         } else {
             setCell(row,cols[i],v)?
+            if !legacy && storage.TblIsSerial(tid,cols[i]) {
+                let sv = text.ParseInt(v)
+                if sv.err == 0 { storage.TblBumpSerial(tid,cols[i],sv.val) }
+            }
         }
     }
     if !take(s,b")") { fail StmtErr.Syntax }
+    if !legacy {
+        if !storage.TblCheckUniqueRow(tid, row as usize) {
+            if conflictMode == 1 {
+                storage.TblDeleteRow(row as usize)
+                return -1
+            }
+            fail DbErr.Duplicate
+        }
+        if !storage.TblCheckChildFK(tid, row as usize) { fail StmtErr.ForeignKeyViolation }
+        checkConstraints(tid, row)?
+    }
+    return row
 }
 
 // Preserve the historical grammar for WAL kinds 7 and 13.
@@ -695,6 +900,15 @@ func filterRows(s: []u8, tid: i32, cid: i32, legacy: bool) -> usize ! StmtErr {
     return storage.TblSelectEq(tid,cid,val,queryRows) as usize
 }
 
+func applyArithCell(row: i32, col: i32, op: u8, delta: i64) -> void ! (StmtErr | DbErr) {
+    let cur = text.ParseInt(storage.TblCellView(row, col)) ?? 0i64
+    var nextV = cur + delta
+    if op == 45 { nextV = cur - delta }
+    var numBuf: [24]u8
+    let formatted = text.FormatI64(nextV, numBuf) ?? b"0"
+    setCell(row, col, formatted)?
+}
+
 // Resolve all assignments and collect matches before moving any index entry.
 func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) {
     if deleting && !take(s,b"from") { fail StmtErr.Syntax; }
@@ -704,6 +918,8 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
     var count: usize = 0
     var used: usize = 0
     var missing: [32]bool
+    var arithOp: [32]u8
+    var arithDelta: [32]i64
     var rekey = false
     var pk: i64 = 0
     if !deleting {
@@ -716,6 +932,23 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
             let v = nextToken(s)
             if eof || (!quoted && punctuation(v[0])) { fail StmtErr.Syntax; }
             if v.len > storage.TBL_VAL_CAP { fail StmtErr.TooLong; }
+            // Support pgbench-style arithmetic: SET col = col + N | col - N
+            if !quoted && storage.TblColPgOid(tid,cid) == 20 && storage.TblFindCol(tid,v) == cid {
+                let opTok = nextToken(s)
+                if storage.TblEqual(opTok, b"+") || storage.TblEqual(opTok, b"-") {
+                    let delta = signed(nextToken(s))?
+                    arithOp[count] = opTok[0]
+                    arithDelta[count] = delta
+                    cols[count] = cid
+                    editOff[count] = used
+                    editLen[count] = 0
+                    missing[count] = false
+                    count += 1
+                    if !take(s,b",") { break; }
+                    continue
+                }
+                fail StmtErr.Syntax
+            }
             let isNull = !quoted && wire.PgwEq(v, b"null")
             var integer: i64 = 0
             missing[count] = !legacy && isNull
@@ -729,6 +962,7 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
             if isNull { storeVal = b""; }
             if used + storeVal.len > editBuf.len { fail DbErr.Full; }
             cols[count] = cid
+            arithOp[count] = 0
             editOff[count] = used
             editLen[count] = storeVal.len
             used = copyAt(editBuf, used, storeVal)
@@ -744,6 +978,7 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
             affected = filterRows(s,tid,filter,legacy)?
         }
     } else { affected = storage.TblScan(tid,queryRows); }
+    let hasRet = parseReturning(s, tid)?
     if !done(s) { fail StmtErr.Syntax; }
     if affected > 0 && !legacy {
         for k in 0..count {
@@ -753,10 +988,17 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
     if rekey && affected > 1 { fail DbErr.Duplicate; }
     for j in 0..affected {
         let row = queryRows[j] as usize
-        if deleting { storage.TblDeleteRow(row); }
-        else {
+        if deleting {
+            if !legacy && !storage.TblCheckParentFKDelete(tid, row) { fail StmtErr.ForeignKeyViolation }
+            if hasRet { retAppendRow(row as i32)? }
+            storage.TblDeleteRow(row)
+        } else {
             if rekey && storage.TblRekey(row,pk) != 0 { fail DbErr.Duplicate; }
             for k in 0..count {
+                if arithOp[k] != 0 {
+                    applyArithCell(row as i32, cols[k], arithOp[k], arithDelta[k])?
+                    continue
+                }
                 if missing[k] {
                     if storage.TblSetNull(row as i32,cols[k]) != 0 { fail StmtErr.Refused }
                     continue
@@ -764,15 +1006,31 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
                 let start = editOff[k]
                 setCell(row as i32,cols[k],editBuf[start..start+editLen[k]])?
             }
+            if !legacy {
+                if !storage.TblCheckUniqueRow(tid, row) { fail DbErr.Duplicate }
+                if !storage.TblCheckChildFK(tid, row) { fail StmtErr.ForeignKeyViolation }
+                checkConstraints(tid, row as i32)?
+            }
+            if hasRet { retAppendRow(row as i32)? }
         }
     }
+    if hasRet { retFinish() }
 }
 
 func mutateTable(s: []u8, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) {
     cursor = 0
     if take(s,b"create") {
         if take(s,b"table") { defineTable(s,legacy)?; }
-        else if take(s,b"index") {
+        else if take(s,b"fulltext") {
+            if legacy || !take(s,b"index") { fail StmtErr.Syntax; }
+            let name = nextToken(s)
+            if !take(s,b"on") { fail StmtErr.Syntax; }
+            let t = storage.TblFind(nextToken(s))
+            if !take(s,b"(") { fail StmtErr.Syntax; }
+            let c = storage.TblFindCol(t,nextToken(s))
+            if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
+            if storage.FtsCreateIndex(name,t,c) < 0 { fail StmtErr.Refused; }
+        } else if take(s,b"index") {
             let name = nextToken(s)
             if !take(s,b"on") { fail StmtErr.Syntax; }
             let t = storage.TblFind(nextToken(s))
@@ -784,7 +1042,33 @@ func mutateTable(s: []u8, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) 
     } else if take(s,b"update") { editRows(s,false,legacy,rich)?; }
     else if take(s,b"delete") { editRows(s,true,legacy,rich)?; }
     else if take(s,b"insert") && take(s,b"into") { insertRow(s,legacy)?; }
-    else { fail StmtErr.Syntax; }
+    else if !legacy && take(s,b"drop") {
+        if take(s,b"table") {
+            let ife = take(s,b"if") && take(s,b"exists")
+            let tname = nextToken(s)
+            if eof || !done(s) { fail StmtErr.Syntax }
+            let tid = storage.TblFind(tname)
+            if tid < 0 {
+                if !ife { fail StmtErr.NoTable }
+            } else {
+                storage.TblDropTable(tid)
+            }
+        } else if take(s,b"index") {
+            let ife = take(s,b"if") && take(s,b"exists")
+            let iname = nextToken(s)
+            if eof || !done(s) { fail StmtErr.Syntax }
+            if storage.TblDropIndex(iname) < 0 && !ife { fail StmtErr.NoTable }
+        } else { fail StmtErr.Syntax }
+    } else if !legacy && take(s,b"truncate") {
+        take(s,b"table")
+        let tname = nextToken(s)
+        if eof || !done(s) { fail StmtErr.Syntax }
+        let tid = storage.TblFind(tname)
+        if tid < 0 { fail StmtErr.NoTable }
+        storage.TblTruncate(tid)
+    } else if !legacy && take(s,b"alter") && take(s,b"table") {
+        alterTable(s)?
+    } else { fail StmtErr.Syntax; }
 }
 
 func decimal(s: []u8) -> f32 ! StmtErr {
@@ -1205,6 +1489,55 @@ func search(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
     return selected(out,p,count as usize)
 }
 
+func searchFast(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
+    if !take(s,b"(") { fail StmtErr.Syntax; }
+    let mask = number(nextToken(s))?
+    if !take(s,b",") { fail StmtErr.Syntax; }
+    let k = number(nextToken(s))?
+    if k == 0 || k > 64 { fail StmtErr.BadValue; }
+    if !take(s,b",") { fail StmtErr.Syntax; }
+    let qsign = number(nextToken(s))?
+    if !take(s,b",") || !take(s,b"[") { fail StmtErr.Syntax; }
+    var n: usize = 0
+    while true {
+        if n >= 512 { fail StmtErr.BadValue; }
+        lut[n] = decimal(nextToken(s))?
+        n = n+1
+        if !take(s,b",") { break; }
+    }
+    if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
+    if n == 32 {
+        while n > 0 {
+            n = n-1
+            let weight = lut[n]
+            for j in 0..16 { lut[n*16+j] = weight*((j as f32)-7.5f32); }
+        }
+    } else if n != 512 { fail StmtErr.BadValue; }
+    var ids: [64]u32
+    var scores: [64]f32
+    let count = vector.VecScoreMipsFast(lut,qsign,mask,ids[0..k as usize],scores[0..k as usize])
+    var p = pairHeader(out,b"id",b"score")
+    for i in 0..count {
+        let start = p
+        p = beginRow(out,p,68,2)
+        p = numeric(out,p,ids[i] as u64)
+        var v = scores[i]
+        let offset = p
+        p = p+4
+        if v < 0.0f32 { out[p] = 45; p = p+1; v = -v; }
+        if !(v < 1.0e12f32) { fail StmtErr.BadValue; }
+        let scaled = (v*1000000.0f32+0.5f32) as u64
+        p = digits(out,p,scaled/1000000)
+        out[p] = 46
+        p = p+1
+        var d: u64 = 100000
+        while d > 0 { out[p] = (48+(scaled/d)%10) as u8; p = p+1; d = d/10; }
+        be(out,offset,p-offset-4)
+        be(out,start+1,p-start-1)
+    }
+    return selected(out,p,count as usize)
+}
+
 func track(tx: i32, kind: u8, hash: u64) -> void ! DbErr {
     if tx >= 0 && storage.TxReadTrack(tx,kind,0,hash) != 0 { fail DbErr.Full; }
 }
@@ -1270,13 +1603,15 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     if tid < 0 { fail StmtErr.NoTable; }
     track(tx,2,0)?
     let suffix = cursor
+    let tempRes = trySelectTemporal(s,start,tid,explain,out)?
+    if tempRes > 0 { return tempRes }
+    cursor = suffix
     let outer = take(s,b"left")
     if outer { take(s,b"outer"); }
     else { take(s,b"inner"); }
     if take(s,b"join") {
         return selectJoin(s,start,tid,outer,explain,star,counting,distinct,out)?
     }
-    cursor = suffix
     var cols: [32]i32
     cursor = start
     if star {
@@ -1296,8 +1631,14 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     var filter: i32 = -1
     var fastOrdered = false
     if take(s,b"where") {
-        n = whereRows(s,tid)?
-        filter = probeColumn
+        let subqN = tryWhereSubquery(s,tid)?
+        if subqN >= 0 {
+            n = subqN as usize
+            filter = -1
+        } else {
+            n = whereRows(s,tid)?
+            filter = probeColumn
+        }
     } else if !distinct && !counting && !explain && take(s,b"order") && take(s,b"by") {
         let obTok = nextToken(s)
         let obName = stripQual(obTok)
@@ -1490,7 +1831,7 @@ func refusesText(r: usize ! (StmtErr | DbErr)) -> bool {
     return match r {
         StmtErr.Syntax | StmtErr.NoTable | StmtErr.NoColumn | StmtErr.RepeatedColumn => true,
         StmtErr.MissingKey | StmtErr.BadType | StmtErr.BadValue | StmtErr.TooLong => true,
-        StmtErr.Refused | StmtErr.InTransaction | StmtErr.Describing => true,
+        StmtErr.Refused | StmtErr.InTransaction | StmtErr.Describing | StmtErr.CheckViolation | StmtErr.ForeignKeyViolation => true,
         _ => false,
     }
 }
@@ -1499,6 +1840,41 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     let tx = clients[id].tx
     cursor = 0
     if take(s,b"show") && take(s,b"deltadb.status") && done(s) { return status(out); }
+    let pgc = tryPgCompat(id,s,out)?
+    if pgc > 0 { return pgc }
+    cursor = 0
+    if take(s,b"drop") {
+        let isTbl = take(s,b"table")
+        if !isTbl && !take(s,b"index") { fail StmtErr.Syntax }
+        change(id,SQL_PREDICATES,s,2,0)?
+        if isTbl { return complete(out,0,b"DROP TABLE") }
+        return complete(out,0,b"DROP INDEX")
+    }
+    cursor = 0
+    if take(s,b"truncate") {
+        change(id,SQL_PREDICATES,s,2,0)?
+        return complete(out,0,b"TRUNCATE TABLE")
+    }
+    cursor = 0
+    if take(s,b"alter") && take(s,b"table") {
+        change(id,SQL_PREDICATES,s,2,0)?
+        return complete(out,0,b"ALTER TABLE")
+    }
+    cursor = 0
+    if take(s,b"analyze") {
+        let aStart = cursor
+        if !done(s) {
+            cursor = aStart
+            let tname = nextToken(s)
+            if eof || !done(s) { fail StmtErr.Syntax }
+            let tid = storage.TblFind(tname)
+            if tid < 0 { fail StmtErr.NoTable }
+            storage.TblAnalyze(tid)
+        } else {
+            for t in 0..storage.TblCount() { storage.TblAnalyze(t as i32) }
+        }
+        return complete(out,0,b"ANALYZE")
+    }
     cursor = 0
     if take(s,b"set") {
         let key = nextToken(s)
@@ -1516,7 +1892,13 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     let update = take(s,b"update")
     if update || take(s,b"delete") {
+        retReset()
         change(id,SQL_PREDICATES,s,2,0)?
+        if retActive {
+            let rn = copyAt(out,0,retOut[0..retLen])
+            retReset()
+            return rn
+        }
         var tag: [32]u8
         if update { copyAt(tag,0,b"UPDATE "); }
         else { copyAt(tag,0,b"DELETE "); }
@@ -1525,8 +1907,16 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     let create = take(s,b"create")
     if create || take(s,b"insert") {
-        let index = create && take(s,b"index")
+        let ftsIdx = create && take(s,b"fulltext")
+        let index = create && !ftsIdx && take(s,b"index")
+        retReset()
         change(id,SQL_VALUES,s,2,0)?
+        if retActive {
+            let rn = copyAt(out,0,retOut[0..retLen])
+            retReset()
+            return rn
+        }
+        if ftsIdx { return complete(out,0,b"CREATE FULLTEXT INDEX"); }
         if index { return complete(out,0,b"CREATE INDEX"); }
         if create { return complete(out,0,b"CREATE TABLE"); }
         var tag: [32]u8
@@ -1535,6 +1925,9 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
         return complete(out,0,tag[0..end])
     }
     let explain = take(s,b"explain")
+    if take(s,b"with") {
+        return trySelectWith(s,tx,explain,out)?
+    }
     let select = take(s,b"select")
     if take(s,b"vec_upsert") {
         change(id,8,s,3,0)?
@@ -1544,11 +1937,24 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
         track(tx,3,0)?
         return search(s,out)?
     }
+    if take(s,b"vec_search_fast") {
+        track(tx,3,0)?
+        return searchFast(s,out)?
+    }
     if select {
         if take(s,b"version") {
             if !take(s,b"(") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
             return single(out,b"version",b"DeltaDB 0.4.0 (pure Kuda)",true)
         }
+        let mmRes = trySelectMultimodelTop(s,tx,explain,out)?
+        if mmRes > 0 { return mmRes }
+        let selectStart = cursor
+        let winRes = trySelectWindow(s,selectStart,tx,explain,out)?
+        if winRes > 0 { return winRes }
+        cursor = selectStart
+        let aggRes = trySelectAggregate(s,selectStart,tx,explain,out)?
+        if aggRes > 0 { return aggRes }
+        cursor = selectStart
         let result = selectTable(s,tx,explain,out)
         if !refusesText(result) { return result; }
     }
@@ -1624,7 +2030,7 @@ func pgQuery(id: usize, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock
     if batcher.collecting || peerCount > 0 || res.err != 0 || clients[id].tx >= 0 {
         let restored = undoPreview()
         if restored.err != 0 { halted = true; return pgError(out,b"XX000",b"restore failed"); }
-    } else { storage.TblRelease(); }
+    } else { storage.TblReleaseHistory(db.commit_lsn); }
     if res.err == 0 { return res.val; }
     return queryError(id,res,out)
 }
@@ -1636,6 +2042,8 @@ func queryError(id: usize, r: usize ! (StmtErr | DbErr | storage.WalErr | Errno)
     return match r {
         Result.Ok(size) => size,
         StmtErr.NotNull => pgError(out,b"23502",b"null in required column"),
+        StmtErr.CheckViolation => pgError(out,b"23514",b"check constraint violation"),
+        StmtErr.ForeignKeyViolation => pgError(out,b"23503",b"foreign key constraint violation"),
         DbErr.Duplicate => pgError(out,b"23505",b"duplicate primary key"),
         DbErr.Conflict => pgError(out,b"40001",b"serialization failure"),
         DbErr.NoQuorum => pgError(out,b"58030",b"no quorum"),
@@ -1750,7 +2158,8 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
         }
     }
     resetPrepared(id-16)
-    send(fd,b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I")?
+    let tailLen = pgStartupTail(id, out)
+    send(fd,out[0..tailLen])?
     while true {
         let deadline = clientDeadline()
         receive(fd,buf[0..5],deadline)?
@@ -1774,17 +2183,21 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
         }
         if peerCount == 0 {
             let token = <-lock
+            beginWriteSeq()
             size = pgMessage(id,buf[0],buf[5..n+1],out)
             size = pgFinish(id,buf[0],size,out)
+            endWriteSeq()
             lock <- token
         } else {
             let permit = <-gate
             let token = <-lock
+            beginWriteSeq()
             let before = storage.WalDurableLSN()
             size = pgMessage(id,buf[0],buf[5..n+1],out)
             let done = settleProposal(lock,before)
             if done.err != 0 { size = queryError(id,done,out) }
             size = pgFinish(id,buf[0],size,out)
+            endWriteSeq()
             lock <- token
             gate <- permit
         }
@@ -1797,7 +2210,18 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
 // the permit was taken. Close the group after 16 admissions so a stream
 // of new readers cannot hold the permit indefinitely.
 @guarded
-var readers: i64
+var (
+    readers: i64
+    writeSeq: i64
+)
+
+func beginWriteSeq() {
+    atomic.add_i64(&mut writeSeq, 1)
+}
+
+func endWriteSeq() {
+    atomic.add_i64(&mut writeSeq, 1)
+}
 
 func beginRead(lock: chan<u8>) {
     while true {
@@ -1820,6 +2244,18 @@ func endRead(lock: chan<u8>) {
 }
 
 func pgTryFastRead(s: []u8, lock: chan<u8>, mut out: []mut u8) -> usize uses /clock:ro {
+    // Optimistic seqlock read: zero locks, zero channels, zero atomic RMWs.
+    let s1 = atomic.load_i64(&writeSeq)
+    if (s1 & 1) == 0 && !halted {
+        let n = pgFastRead(s,out)
+        let s2 = atomic.load_i64(&writeSeq)
+        if s1 == s2 && (s2 & 1) == 0 {
+            if n > 0 && n+6 <= out.len {
+                return copyAt(out,n,b"Z\x00\x00\x00\x05I")
+            }
+            return 0
+        }
+    }
     beginRead(lock)
     var n: usize = 0
     if !halted {
@@ -1909,17 +2345,21 @@ func respSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []
             var len: usize
             if peerCount == 0 {
                 let token = <-lock
+                beginWriteSeq()
                 if halted { len = wire.RespError(dst,b"storage failure") }
                 else { len = resp(buf[p..size],&cmd,dst) }
+                endWriteSeq()
                 lock <- token
             } else {
                 let permit = <-gate
                 let token = <-lock
+                beginWriteSeq()
                 let before = storage.WalDurableLSN()
                 if halted { len = wire.RespError(dst,b"storage failure") }
                 else { len = resp(buf[p..size],&cmd,dst) }
                 let done = settleProposal(lock,before)
                 if done.err != 0 { len = respUnconfirmed(done,dst) }
+                endWriteSeq()
                 lock <- token
                 gate <- permit
             }
@@ -2055,22 +2495,25 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
     let logTerm = wire.WireGetU64LE(h,40)
     let token = <-lock
     if halted { lock <- token; fail DbErr.Halted; }
+    beginWriteSeq()
     let oldDeadline = electionDeadline
     let res = applyRaftRequest(h[5],wire.WireGetU64LE(h,16),raft.RaftSender(h),index,logTerm,wire.WireGetU64LE(h,48),rpc[0..n as usize])
     if res.err != 0 {
         halted = true
+        endWriteSeq()
         lock <- token
         fail DbErr.Halted
     }
     let vote = res.val
     if !storage.RaftTimerStep(oldDeadline,electionDeadline,h[5] == 1,vote == 1) {
         halted = true
+        endWriteSeq()
         lock <- token
         fail DbErr.Halted
     }
     if vote == 1 && h[5] != 1 && initialVoters != 0 {
         let restored = restoreVoters()
-        if restored.err != 0 { halted = true; lock <- token; fail DbErr.Halted }
+        if restored.err != 0 { halted = true; endWriteSeq(); lock <- token; fail DbErr.Halted }
     }
     var reply: [1]u8
     reply[0] = vote
@@ -2087,7 +2530,7 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
         // snapshot behind our checkpoint. Send a hint, never a vote.
         matched = db.commit_lsn
         let saved = storage.WalTermAt(matched)
-        if saved.err != 0 { halted = true; lock <- token; fail DbErr.Halted }
+        if saved.err != 0 { halted = true; endWriteSeq(); lock <- token; fail DbErr.Halted }
         matchedTerm = saved.val
     } else if vote == 0 && (h[5] == 2 || h[5] == raft.AppendWalEntry) {
         matched = min(index,storage.WalDurableLSN())
@@ -2095,9 +2538,11 @@ func raftSession(fd: i32, lock: chan<u8>) -> void ! (raft.RpcErr | StmtErr | DbE
     let current = db.term
     let committed = db.commit_lsn
     if !observeStep(true,vote == 1 && h[5] != 1,wire.WireGetU64LE(h,48),matched) {
+        endWriteSeq()
         lock <- token
         fail DbErr.Halted
     }
+    endWriteSeq()
     lock <- token
     raft.RaftNetSendFrame(fd,4,current,node,matched,matchedTerm,committed,reply)?
 }
@@ -2358,11 +2803,13 @@ func ticker(lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw 
         }
         let permit = <-gate
         let token = <-lock
+        beginWriteSeq()
         if !halted {
             let tick = raftTick(lock)
             if fatal(tick) { halted = true; }
             let _valid = observeReplica()
         }
+        endWriteSeq()
         lock <- token
         gate <- permit
     }
@@ -2383,8 +2830,10 @@ func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/
             } else {
                 let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
                 let token = <-lock
+                beginWriteSeq()
                 rollback(id)
                 let _valid = observeReplica()
+                endWriteSeq()
                 lock <- token
             }
             net.close(fd)

@@ -1,0 +1,581 @@
+// Wave 2D unified multimodel executor:
+// - Temporal queries: `SELECT ... FROM <table> AS OF LSN <N> ...`
+// - Fulltext BM25: `MATCH(<col>, '<q>')` and `FTS_SCORE(<col>, '<q>')`
+// - Hybrid Rel + FTS + Vector: filters relationally + FTS first, then ranks
+//   surviving rows via vector.VecScoreRowIds() in one pass.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.vector
+    deltadb.wire
+    std.text
+)
+
+@guarded
+var (
+    mmFtsScores: [65536]f32
+    mmVecIds: [65536]u32
+    mmVecRowIdx: [65536]u32
+    mmHistIdx: [4096]u32
+)
+
+func mmFormatF32(mut out: []mut u8, pos: usize, val: f32) -> usize {
+    var p = pos
+    var v = val
+    if v < 0.0f32 { out[p] = 45; p += 1; v = -v }
+    if !(v < 1.0e12f32) { return copyAt(out, pos, b"0.000000") }
+    let scaled = (v * 1000000.0f32 + 0.5f32) as u64
+    p = digits(out, p, scaled / 1000000)
+    out[p] = 46
+    p += 1
+    var d: u64 = 100000
+    while d > 0 {
+        out[p] = (48 + (scaled / d) % 10) as u8
+        p += 1
+        d = d / 10
+    }
+    return p
+}
+
+func mmHasMultimodel(s: []u8) -> bool {
+    var i: usize = 0
+    var inStr = false
+    while i < s.len {
+        let c = s[i]
+        if c == 39 { inStr = !inStr; i += 1; continue }
+        if !inStr && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            let st = i
+            while i < s.len && ((s[i] >= 65 && s[i] <= 90) || (s[i] >= 97 && s[i] <= 122) || s[i] == 95) { i += 1 }
+            let w = s[st..i]
+            if wire.PgwEq(w, b"match") || wire.PgwEq(w, b"fts_score") || wire.PgwEq(w, b"vec_score") {
+                return true
+            }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
+func mmParseLut(s: []u8) -> void ! StmtErr {
+    if !take(s, b"[") { fail StmtErr.Syntax }
+    var n: usize = 0
+    while true {
+        if n >= 512 { fail StmtErr.BadValue }
+        lut[n] = decimal(nextToken(s))?
+        n += 1
+        if !take(s, b",") { break }
+    }
+    if !take(s, b"]") { fail StmtErr.Syntax }
+    if n == 32 {
+        while n > 0 {
+            n -= 1
+            let weight = lut[n]
+            for j in 0..16 { lut[n * 16 + j] = weight * ((j as f32) - 7.5f32) }
+        }
+    } else if n != 512 {
+        fail StmtErr.BadValue
+    }
+}
+
+// Handles `SELECT <cols|*> FROM <table> AS OF LSN <N> [WHERE ...] [ORDER BY ...] [LIMIT K]`.
+func trySelectTemporal(s: []u8, start: usize, tid: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    let saved = cursor
+    if !take(s, b"as") { cursor = saved; return 0 }
+    if !take(s, b"of") || !take(s, b"lsn") { fail StmtErr.Syntax }
+    let targetLsn = number(nextToken(s))?
+    let tailPos = cursor
+
+    // Resolve projection columns from `start`.
+    cursor = start
+    var cols: [32]i32
+    var count: usize = 0
+    if take(s, b"*") {
+        while count < 32 && storage.TblColPgOid(tid, count as i32) != 0 {
+            cols[count] = count as i32
+            count += 1
+        }
+    } else {
+        while true {
+            if count >= 32 { fail StmtErr.TooLong }
+            let cid = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if cid < 0 { fail StmtErr.NoColumn }
+            cols[count] = cid
+            count += 1
+            if !take(s, b",") { break }
+        }
+    }
+    cursor = tailPos
+
+    // Parse optional WHERE (up to 4 AND predicates).
+    var wfCol: [4]i32
+    var wfOp: [4]u8
+    var wfValOff: [4]usize
+    var wfValLen: [4]usize
+    var wfValBuf: [512]u8
+    var wfValUsed: usize = 0
+    var wfCount: usize = 0
+    if take(s, b"where") {
+        while true {
+            if wfCount >= 4 { fail StmtErr.TooLong }
+            let wc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if wc < 0 { fail StmtErr.NoColumn }
+            let op = nextToken(s)
+            var opc: u8 = 0
+            if storage.TblEqual(op, b"=") { opc = 1 }
+            else if storage.TblEqual(op, b"!=") || storage.TblEqual(op, b"<>") { opc = 2 }
+            else if storage.TblEqual(op, b"<") { opc = 3 }
+            else if storage.TblEqual(op, b"<=") { opc = 4 }
+            else if storage.TblEqual(op, b">") { opc = 5 }
+            else if storage.TblEqual(op, b">=") { opc = 6 }
+            else { fail StmtErr.Syntax }
+            let val = nextToken(s)
+            wfCol[wfCount] = wc
+            wfOp[wfCount] = opc
+            wfValOff[wfCount] = wfValUsed
+            wfValLen[wfCount] = val.len
+            wfValUsed = copyAt(wfValBuf, wfValUsed, val)
+            wfCount += 1
+            if !take(s, b"and") { break }
+        }
+    }
+    var ordCol: i32 = -1
+    var ordDesc = false
+    if take(s, b"order") {
+        if !take(s, b"by") { fail StmtErr.Syntax }
+        ordCol = storage.TblFindCol(tid, stripQual(nextToken(s)))
+        if ordCol < 0 { fail StmtErr.NoColumn }
+        ordDesc = take(s, b"desc")
+        if !ordDesc { take(s, b"asc") }
+    }
+    var lim: usize = 4096
+    if take(s, b"limit") && !take(s, b"all") {
+        lim = number(nextToken(s))? as usize
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if explain { return single(out, b"QUERY PLAN", b"Temporal AS OF LSN Scan", true) }
+
+    let total = storage.HistReconstruct(tid, targetLsn)
+    if total < 0 { fail DbErr.ReplyTooLarge }
+    var kept: usize = 0
+    for i in 0..(total as usize) {
+        var ok = true
+        for k in 0..wfCount {
+            if storage.HistViewIsNull(i, wfCol[k]) { ok = false; break }
+            let cmp = cteCmpCell(storage.HistViewCell(i, wfCol[k]), wfValBuf[wfValOff[k]..wfValOff[k] + wfValLen[k]], storage.TblColPgOid(tid, wfCol[k]))
+            let op = wfOp[k]
+            if (op == 1 && cmp != 0) || (op == 2 && cmp == 0) ||
+                (op == 3 && cmp >= 0) || (op == 4 && cmp > 0) ||
+                (op == 5 && cmp <= 0) || (op == 6 && cmp < 0) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            mmHistIdx[kept] = i as u32
+            kept += 1
+        }
+    }
+    if ordCol >= 0 {
+        let oid = storage.TblColPgOid(tid, ordCol)
+        var i: usize = 1
+        while i < kept {
+            let cur = mmHistIdx[i]
+            var j = i
+            while j > 0 {
+                let prev = mmHistIdx[j - 1]
+                let cmp = cteCmpCell(storage.HistViewCell(cur as usize, ordCol), storage.HistViewCell(prev as usize, ordCol), oid)
+                var before = cmp < 0
+                if ordDesc { before = cmp > 0 }
+                if !before { break }
+                mmHistIdx[j] = prev
+                j -= 1
+            }
+            mmHistIdx[j] = cur
+            i += 1
+        }
+    }
+    let emitN = min(kept, lim)
+    var p = beginRow(out, 0, 84, count)
+    for i in 0..count {
+        p = column(out, p, storage.TblColumnName(tid, cols[i]), storage.TblColPgOid(tid, cols[i]))
+    }
+    be(out, 1, p - 1)
+    for i in 0..emitN {
+        let vi = mmHistIdx[i] as usize
+        if p + 7 + count * 32 + 64 > out.len { fail DbErr.ReplyTooLarge }
+        let base = p
+        p = beginRow(out, p, 68, count)
+        for c in 0..count {
+            if storage.HistViewIsNull(vi, cols[c]) {
+                be(out, p, 0xffffffff)
+                p += 4
+            } else {
+                p = field(out, p, storage.HistViewCell(vi, cols[c]))
+            }
+        }
+        be(out, base + 1, p - base - 1)
+    }
+    return selected(out, p, emitN)
+}
+
+// Top-level entry called right after `SELECT` in statement().
+// Finds the FROM table even when the SELECT list contains FTS_SCORE(...) / VEC_SCORE(...).
+func trySelectMultimodelTop(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    if !mmHasMultimodel(s) { return 0 }
+    let start = cursor
+    var depth: usize = 0
+    var tid: i32 = -1
+    while cursor < s.len {
+        let tok = nextToken(s)
+        if eof { break }
+        if !quoted && storage.TblEqual(tok, b"(") { depth += 1; continue }
+        if !quoted && storage.TblEqual(tok, b")") {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if !quoted && depth == 0 && wire.PgwEq(tok, b"from") {
+            let tname = nextToken(s)
+            tid = storage.TblFind(tname)
+            break
+        }
+    }
+    if tid < 0 { cursor = start; return 0 }
+    track(tx, 2, 0)?
+    let res = trySelectMultimodel(s, start, tid, explain, out)?
+    if res == 0 { cursor = start }
+    return res
+}
+
+// Handles FTS BM25 (`MATCH`, `FTS_SCORE`) and Hybrid Rel+FTS+Vector (`VEC_SCORE`).
+func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out: []mut u8) -> usize ! (StmtErr | DbErr) {
+    if !mmHasMultimodel(s) { return 0 }
+    let suffix = cursor
+    cursor = start
+
+    // Item kinds: 0 = column, 1 = FTS_SCORE, 2 = VEC_SCORE
+    var itemKind: [32]u8
+    var itemCol: [32]i32
+    var itemAliasOff: [32]usize
+    var itemAliasLen: [32]usize
+    var aliasBuf: [512]u8
+    var aliasUsed: usize = 0
+    var nItems: usize = 0
+
+    var hasFtsScore = false
+    var ftsCol: i32 = -1
+    var ftsQueryBuf: [256]u8
+    var ftsQueryLen: usize = 0
+
+    var hasVecScore = false
+    var vecIdCol: i32 = -1
+
+    while true {
+        if nItems >= 32 { cursor = suffix; return 0 }
+        let tok = nextToken(s)
+        if eof { cursor = suffix; return 0 }
+        if storage.TblEqual(tok, b"*") {
+            var c: usize = 0
+            while c < 32 && storage.TblColPgOid(tid, c as i32) != 0 && nItems < 32 {
+                itemKind[nItems] = 0
+                itemCol[nItems] = c as i32
+                itemAliasLen[nItems] = 0
+                nItems += 1
+                c += 1
+            }
+        } else if wire.PgwEq(tok, b"fts_score") && take(s, b"(") {
+            let fc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if fc < 0 { fail StmtErr.NoColumn }
+            if !take(s, b",") { fail StmtErr.Syntax }
+            let qtok = nextToken(s)
+            if !take(s, b")") { fail StmtErr.Syntax }
+            if qtok.len > ftsQueryBuf.len { fail StmtErr.TooLong }
+            ftsCol = fc
+            ftsQueryLen = copyAt(ftsQueryBuf, 0, qtok)
+            hasFtsScore = true
+            itemKind[nItems] = 1
+            itemCol[nItems] = fc
+            itemAliasLen[nItems] = 0
+            if take(s, b"as") {
+                let al = nextToken(s)
+                itemAliasOff[nItems] = aliasUsed
+                itemAliasLen[nItems] = copyAt(aliasBuf, aliasUsed, al) - aliasUsed
+                aliasUsed += itemAliasLen[nItems]
+            }
+            nItems += 1
+        } else if wire.PgwEq(tok, b"vec_score") && take(s, b"(") {
+            let vc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if vc < 0 { fail StmtErr.NoColumn }
+            if !take(s, b",") { fail StmtErr.Syntax }
+            mmParseLut(s)?
+            if !take(s, b")") { fail StmtErr.Syntax }
+            vecIdCol = vc
+            hasVecScore = true
+            itemKind[nItems] = 2
+            itemCol[nItems] = vc
+            itemAliasLen[nItems] = 0
+            if take(s, b"as") {
+                let al = nextToken(s)
+                itemAliasOff[nItems] = aliasUsed
+                itemAliasLen[nItems] = copyAt(aliasBuf, aliasUsed, al) - aliasUsed
+                aliasUsed += itemAliasLen[nItems]
+            }
+            nItems += 1
+        } else {
+            let cid = storage.TblFindCol(tid, stripQual(tok))
+            if cid < 0 { cursor = suffix; return 0 }
+            itemKind[nItems] = 0
+            itemCol[nItems] = cid
+            itemAliasLen[nItems] = 0
+            if take(s, b"as") {
+                let al = nextToken(s)
+                itemAliasOff[nItems] = aliasUsed
+                itemAliasLen[nItems] = copyAt(aliasBuf, aliasUsed, al) - aliasUsed
+                aliasUsed += itemAliasLen[nItems]
+            }
+            nItems += 1
+        }
+        if !take(s, b",") { break }
+    }
+    if !take(s, b"from") { cursor = suffix; return 0 }
+    let _tbl = nextToken(s)
+
+    // Parse WHERE: extract optional MATCH(<col>, '<q>') and relational slice.
+    var hasMatch = false
+    var matchCol: i32 = -1
+    var relBuf: [1024]u8
+    var relLen: usize = 0
+    if take(s, b"where") {
+        var firstRel = true
+        while !eof {
+            let sp = cursor
+            if take(s, b"order") || take(s, b"limit") { cursor = sp; break }
+            if take(s, b"match") {
+                if !take(s, b"(") { fail StmtErr.Syntax }
+                let mc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+                if mc < 0 { fail StmtErr.NoColumn }
+                if !take(s, b",") { fail StmtErr.Syntax }
+                let mq = nextToken(s)
+                if !take(s, b")") { fail StmtErr.Syntax }
+                if mq.len > ftsQueryBuf.len { fail StmtErr.TooLong }
+                matchCol = mc
+                ftsCol = mc
+                ftsQueryLen = copyAt(ftsQueryBuf, 0, mq)
+                hasMatch = true
+                if !take(s, b"and") { break }
+                continue
+            }
+            // Accumulate relational predicate segment up to AND/ORDER/LIMIT.
+            let segStart = cursor
+            var lastEnd = cursor
+            while !eof {
+                let before = cursor
+                let t = nextToken(s)
+                if eof { break }
+                if !quoted && (wire.PgwEq(t, b"and") || wire.PgwEq(t, b"order") || wire.PgwEq(t, b"limit")) {
+                    cursor = before
+                    break
+                }
+                lastEnd = cursor
+            }
+            if lastEnd > segStart {
+                if !firstRel {
+                    if relLen + 5 > relBuf.len { fail StmtErr.TooLong }
+                    relLen = copyAt(relBuf, relLen, b" and ")
+                }
+                if relLen + (lastEnd - segStart) > relBuf.len { fail StmtErr.TooLong }
+                relLen = copyAt(relBuf, relLen, s[segStart..lastEnd])
+                firstRel = false
+            }
+            if !take(s, b"and") { break }
+        }
+    }
+
+    // Parse ORDER BY (0 = none, 1 = FTS_SCORE, 2 = VEC_SCORE).
+    var ordMode: u8 = 0
+    var ordDesc = true
+    if take(s, b"order") {
+        if !take(s, b"by") { fail StmtErr.Syntax }
+        if take(s, b"vec_score") {
+            if !take(s, b"(") { fail StmtErr.Syntax }
+            let vc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if vc < 0 { fail StmtErr.NoColumn }
+            if !take(s, b",") { fail StmtErr.Syntax }
+            mmParseLut(s)?
+            if !take(s, b")") { fail StmtErr.Syntax }
+            vecIdCol = vc
+            hasVecScore = true
+            ordMode = 2
+        } else if take(s, b"fts_score") {
+            if !take(s, b"(") { fail StmtErr.Syntax }
+            let fc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if fc < 0 { fail StmtErr.NoColumn }
+            if !take(s, b",") { fail StmtErr.Syntax }
+            let fq = nextToken(s)
+            if !take(s, b")") { fail StmtErr.Syntax }
+            if fq.len > ftsQueryBuf.len { fail StmtErr.TooLong }
+            ftsCol = fc
+            ftsQueryLen = copyAt(ftsQueryBuf, 0, fq)
+            hasFtsScore = true
+            ordMode = 1
+        } else {
+            let _col = nextToken(s)
+        }
+        ordDesc = take(s, b"desc")
+        if !ordDesc { take(s, b"asc") }
+    }
+    var lim: usize = 64
+    if !hasVecScore { lim = 65536 }
+    if take(s, b"limit") && !take(s, b"all") {
+        lim = number(nextToken(s))? as usize
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if !hasMatch && !hasFtsScore && !hasVecScore { cursor = suffix; return 0 }
+
+    if explain {
+        if hasVecScore && hasMatch && relLen > 0 { return single(out, b"QUERY PLAN", b"Hybrid Rel+FTS+Vector (VecScoreRowIds)", true) }
+        if hasVecScore && relLen > 0 { return single(out, b"QUERY PLAN", b"Hybrid Rel+Vector (VecScoreRowIds)", true) }
+        if hasVecScore { return single(out, b"QUERY PLAN", b"Vector Score Scan (VecScoreRowIds)", true) }
+        return single(out, b"QUERY PLAN", b"FTS BM25 Index Scan", true)
+    }
+
+    var fid: i32 = -1
+    if hasMatch || hasFtsScore {
+        fid = storage.FtsFindIndex(tid, ftsCol)
+        if fid < 0 { fail StmtErr.NoColumn }
+    }
+
+    // Step 1: Apply relational filter (using index/B+ tree pushdown) or FTS index directly.
+    var n: usize = 0
+    if relLen > 0 {
+        let savedCur = cursor
+        cursor = 0
+        n = whereRows(relBuf[0..relLen], tid)?
+        cursor = savedCur
+        if hasMatch || hasFtsScore {
+            var kept: usize = 0
+            for i in 0..n {
+                let r = queryRows[i] as i32
+                let sc = storage.FtsScoreRow(fid, r, ftsQueryBuf[0..ftsQueryLen])
+                if !hasMatch || sc > 0.0f32 {
+                    queryRows[kept] = queryRows[i]
+                    mmFtsScores[kept] = sc
+                    kept += 1
+                }
+            }
+            n = kept
+        }
+    } else if hasMatch {
+        n = storage.FtsSearchBm25(fid, ftsQueryBuf[0..ftsQueryLen], queryRows, mmFtsScores)
+    } else {
+        n = storage.TblScan(tid, queryRows)
+        if hasFtsScore {
+            for i in 0..n {
+                mmFtsScores[i] = storage.FtsScoreRow(fid, queryRows[i] as i32, ftsQueryBuf[0..ftsQueryLen])
+            }
+        }
+    }
+    if n > 65536 { fail DbErr.ReplyTooLarge }
+
+    // Step 2: Emit ranked results.
+    var p = beginRow(out, 0, 84, nItems)
+    for i in 0..nItems {
+        if itemKind[i] == 0 {
+            p = column(out, p, storage.TblColumnName(tid, itemCol[i]), storage.TblColPgOid(tid, itemCol[i]))
+        } else {
+            var nm: []u8 = b"fts_score"
+            if itemKind[i] == 2 { nm = b"vec_score" }
+            if itemAliasLen[i] > 0 { nm = aliasBuf[itemAliasOff[i]..itemAliasOff[i] + itemAliasLen[i]] }
+            p = column(out, p, nm, 700)
+        }
+    }
+    be(out, 1, p - 1)
+
+    if hasVecScore && (ordMode == 2 || hasVecScore) {
+        var candN: usize = 0
+        for i in 0..n {
+            let r = queryRows[i] as i32
+            if storage.TblIsNull(r, vecIdCol) { continue }
+            let pv = text.ParseInt(storage.TblCellView(r, vecIdCol))
+            if pv.err == 0 && pv.val >= 0 {
+                mmVecIds[candN] = pv.val as u32
+                mmVecRowIdx[candN] = i as u32
+                candN += 1
+            }
+        }
+        let k = min(lim, 64)
+        var topIds: [64]u32
+        var topScores: [64]f32
+        let got = vector.VecScoreRowIds(lut, 0, mmVecIds[0..candN], topIds[0..k], topScores[0..k])
+        for ti in 0..(got as usize) {
+            let vid = topIds[ti]
+            var srcIdx: usize = 0
+            for ci in 0..candN {
+                if mmVecIds[ci] == vid { srcIdx = mmVecRowIdx[ci] as usize; break }
+            }
+            let r = queryRows[srcIdx] as i32
+            if p + 7 + nItems * 32 + 64 > out.len { fail DbErr.ReplyTooLarge }
+            let base = p
+            p = beginRow(out, p, 68, nItems)
+            for i in 0..nItems {
+                if itemKind[i] == 0 {
+                    p = cellField(out, p, r, itemCol[i])?
+                } else if itemKind[i] == 1 {
+                    let fs = p + 4
+                    let fe = mmFormatF32(out, fs, mmFtsScores[srcIdx])
+                    be(out, p, fe - fs)
+                    p = fe
+                } else {
+                    let fs = p + 4
+                    let fe = mmFormatF32(out, fs, topScores[ti])
+                    be(out, p, fe - fs)
+                    p = fe
+                }
+            }
+            be(out, base + 1, p - base - 1)
+        }
+        return selected(out, p, got as usize)
+    }
+
+    // FTS-only ranking (already sorted descending by FtsSearchBm25 if relLen == 0 && hasMatch).
+    for i in 0..n { positions[i] = i as u32 }
+    if ordMode == 1 && (relLen > 0 || !hasMatch) {
+        var i: usize = 1
+        while i < n {
+            let cur = positions[i]
+            let cs = mmFtsScores[cur as usize]
+            var j = i
+            while j > 0 {
+                let ps = mmFtsScores[positions[j - 1] as usize]
+                var before = cs > ps
+                if !ordDesc { before = cs < ps }
+                if !before { break }
+                positions[j] = positions[j - 1]
+                j -= 1
+            }
+            positions[j] = cur
+            i += 1
+        }
+    }
+    let emitN = min(n, lim)
+    for j in 0..emitN {
+        let srcIdx = positions[j] as usize
+        let r = queryRows[srcIdx] as i32
+        if p + 7 + nItems * 32 + 64 > out.len { fail DbErr.ReplyTooLarge }
+        let base = p
+        p = beginRow(out, p, 68, nItems)
+        for i in 0..nItems {
+            if itemKind[i] == 0 {
+                p = cellField(out, p, r, itemCol[i])?
+            } else {
+                let fs = p + 4
+                let fe = mmFormatF32(out, fs, mmFtsScores[srcIdx])
+                be(out, p, fe - fs)
+                p = fe
+            }
+        }
+        be(out, base + 1, p - base - 1)
+    }
+    return selected(out, p, emitN)
+}

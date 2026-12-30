@@ -182,6 +182,7 @@ check main.markCommitted
 check main.pgTryFastRead
 args main.beginRead lock
 args main.endRead lock
+0 return 0
 0 call.main.beginRead 1
 1 call.main.endRead 2
 2 return 2
