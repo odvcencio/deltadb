@@ -43,7 +43,14 @@ args system.fs_rename disk.tmpPath[0..a].as_str(),disk.dstPath[0..b].as_str()
 4 set.disk.blocked=false 5
 5 return 5
 
+check storage.writeSnapshotPages
+args storage.writeAll fd,(rankasu64)*8192,page
+0 ok.storage.writeAll 0
+0 return 0
+
 check storage.publishFile
+args storage.writeSnapshotPages fd,hdr,data
+1 ok.storage.writeSnapshotPages 3
 args storage.syncFile fd
 args system.fs_sync_dir dir
 args system.fs_rename disk.tmpPath[0..a].as_str(),disk.dstPath[0..b].as_str()
@@ -181,6 +188,7 @@ check main.pgSession
 0 let.deadline=clientDeadline() 0
 0 call.main.receive(fd,buf[0..5],deadline) 0
 0 call.main.receive(fd,buf[5..n+1],deadline) 0
+0 call.main.groupRequest 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -214,6 +222,7 @@ args main.clientRemaining deadline
 args linuxrt.ReadTimeout fd,buf[size..buf.len],ms
 0 ok.main.clientRemaining 0
 0 ok.linuxrt.ReadTimeout 0
+0 call.main.groupRequest 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1
@@ -236,6 +245,67 @@ args main.settleProposal lock,before
 8 give.gate 0
 0 call.main.send 0
 0 return 0
+
+# Completion is read under the writer and database permits. A waiter
+# may skip the flush only when another worker has served its mailbox.
+check main.groupRequest
+args main.flushGroup id,lock
+0 take.gate 1
+1 take.lock 2
+2 call.main.flushGroup 3
+2 let.n=copyAt(out,0,inbox[id].output[0..inbox[id].reply]) 7
+3 let.n=copyAt(out,0,inbox[id].output[0..inbox[id].reply]) 7
+7 give.lock 4
+4 give.gate 5
+5 return 5
+
+check main.flushGroup gate lock
+args main.publishGroup lock,before
+args main.stageMember batcher.ids[j]
+0 call.storage.WalDurableLSN 1
+1 let.before=storage.WalDurableLSN() 3
+3 set.batcher.used=0 4
+4 set.batcher.collecting=batcher.count>1 5
+5 call.main.stageMember 5
+5 set.batcher.collecting=false 6
+6 call.main.publishGroup 7
+7 let.result=publishGroup(lock,before) 2
+2 call.main.pgFinish 2
+2 set.inbox[id].reply=n 2
+2 return 2
+
+check main.publishGroup gate lock
+args main.settleProposal lock,before
+0 yes.batcher.used>0 1
+0 not.batcher.used>0 2
+1 call.main.syncGroup 3
+3 let.synced=syncGroup() 4
+4 yes.peerCount>0 5
+4 not.peerCount>0 6
+2 yes.peerCount>0 5
+2 not.peerCount>0 6
+5 ok.main.settleProposal 6
+6 return 6
+
+check main.syncGroup gate lock
+args main.appendRecord 9,data
+args main.applyBatch data
+0 let.data=batcher.data[0..batcher.used] 3
+3 ok.main.appendRecord 1
+1 yes.peerCount==0 4
+4 ok.main.applyBatch 2
+1 not.peerCount==0 2
+2 return 2
+
+check main.appendRecord
+args storage.WalAppendDurable kind,db.term,payload
+0 ok.storage.WalAppendDurable 1
+1 let.seq=storage.WalAppendDurable(kind,db.term,payload)? 2
+2 yes.peerCount==0 3
+3 call.main.markCommitted(seq) 4
+2 not.peerCount==0 4
+4 ok.main.refreshLog 5
+5 return 5
 
 check main.settleProposal gate lock
 args main.confirmWrite lock
@@ -440,6 +510,9 @@ args storage.tbl_cell r,c
 args storage.tbl_copy dst,off+4,val
 0 call.wire.WirePutU32LE(dst,0,0x31534254) 1
 1 set.version=3 1
+1 call.wire.WirePutU16LE(dst,off,(r>>16)asu16) 11
+11 call.wire.WirePutU16LE(dst,off,rasu16) 2
+11 return 11
 1 call.wire.WirePutU16LE(dst,off,rasu16) 2
 2 call.wire.WirePutU64LE(dst,off+3,g_tbl.row_pk[r]asu64) 1
 1 call.storage.TblIsNull 3
@@ -449,8 +522,10 @@ args storage.tbl_copy dst,off+4,val
 5 let.val=tbl_cell(r,c) 6
 6 call.wire.WirePutU32LE(dst,off,val.lenasu32) 7
 7 call.storage.tbl_copy 1
-1 call.wire.WirePutU16LE(dst,4,version) 8
-8 call.wire.WirePutU16LE(dst,8,count) 9
+1 set.version=4 12
+12 call.wire.WirePutU32LE(dst,8,count) 8
+1 call.wire.WirePutU16LE(dst,8,countasu16) 8
+8 call.wire.WirePutU16LE(dst,4,version) 9
 9 call.wire.WirePutU32LE(dst,off,wire.WireCrc(dst[0..off])) 10
 0 return 0
 1 return 1
@@ -474,6 +549,8 @@ args storage.TblSetCell rasi32,casi32,value
 0 set.off=end 0
 0 set.off=next 0
 0 set.off=off+11 0
+0 set.off=off+2 0
+0 set.off=12 0
 0 set.off=off+1 0
 0 set.off=off+4 0
 0 guard.storage.TableCellFrame 1

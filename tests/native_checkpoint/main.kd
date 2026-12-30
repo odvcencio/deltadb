@@ -1,0 +1,111 @@
+// Use a private directory. This test deliberately damages checkpoint pages.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+)
+
+var expected: [1051609]u8
+
+var actual: [1051609]u8
+
+var page: [8192]u8
+
+func check(path: str, n: usize) -> void ! (storage.WalErr | Errno) uses /fs:rw {
+    let got = storage.WalLoadCheckpoint(path, actual)?
+    assert(got == n as i64)
+    assert(storage.TblEqual(expected[0..n], actual[0..n]))
+}
+
+func rejected(path: str) uses /fs:rw {
+    let result = storage.WalLoadCheckpoint(path, actual)
+    assert(result.err != 0)
+}
+
+func main() -> void ! (storage.WalErr | Errno) uses /fs:rw, /env:ro, /io/stdout:wo {
+    assert(os.argc() == 2)
+    let path = os.argv(1)
+    assert(!fs.exists(path))
+    var filename: [4096]u8
+    let dir = str.as_bytes(path)
+    let suffix = b"/state.snap"
+    assert(dir.len + suffix.len < filename.len)
+    for i in 0..dir.len {
+        filename[i] = dir[i]
+    }
+    for i in 0..suffix.len {
+        filename[dir.len + i] = suffix[i]
+    }
+    let name = filename[0..dir.len + suffix.len].as_str()
+    for i in 0..expected.len {
+        expected[i] = (i * 37 + i / 8192) as u8
+    }
+    let fd = storage.WalOpen(path)?
+    defer storage.WalClose()
+    assert(storage.WalAppendDurable(5, 1, b"\x01kv")? == 1)
+    // The old flat encoding, the first paged size and a full final page.
+    for i in 0..4 {
+        var n: usize = 1048575
+        if i == 1 {
+            n = 1048576
+        }
+        if i == 2 {
+            n = 129 * 8152
+        }
+        if i == 3 {
+            n = expected.len
+        }
+        storage.WalCompactCheckpoint(path, "state.snap", 1, expected[0..n])?
+        check(path, n)?
+        let reopen = storage.WalOpen(path)?
+        assert(storage.WalBaseLSN() == 1 && storage.WalDurableLSN() == 1)
+    }
+    let file = fs.open_rw(name)?
+    defer fs.close(file)
+    let length = fs.fsize(file)?
+    assert(length == 130 * 8192)
+    assert(fs.pread(file, 8192, page)? == 8192)
+    assert(wire.WireGetU32LE(page, 0) == 0x33504e53)
+    // A genuine page in another slot must fail with its original CRC intact.
+    assert(fs.pwrite(file, 16384, page)? == 8192)
+    rejected(path)
+    // Repair the ordinal and page CRC. The whole-image CRC must still fail.
+    wire.WirePutU32LE(page, 32, 2)
+    wire.WirePutU32LE(page, 8188, wire.WireCrc(page[0..8188]))
+    assert(fs.pwrite(file, 16384, page)? == 8192)
+    rejected(path)
+    storage.WalCompactCheckpoint(path, "state.snap", 1, expected)?
+    let next = fs.open_rw(name)?
+    defer fs.close(next)
+    assert(fs.pread(next, length - 8192, page)? == 8192)
+    for i in 0..4 {
+        var at: usize = 0
+        if i == 1 {
+            at = 36
+        }
+        if i == 2 {
+            at = 8187
+        }
+        if i == 3 {
+            at = 8191
+        }
+        page[at] ^= 1
+        assert(fs.pwrite(next, length - 8192, page)? == 8192)
+        rejected(path)
+        page[at] ^= 1
+    }
+    page[8187] = 1
+    wire.WirePutU32LE(page, 8188, wire.WireCrc(page[0..8188]))
+    assert(fs.pwrite(next, length - 8192, page)? == 8192)
+    rejected(path)
+    page[8187] = 0
+    wire.WirePutU32LE(page, 8188, wire.WireCrc(page[0..8188]))
+    assert(fs.pwrite(next, length - 8192, page)? == 8192)
+    check(path, expected.len)?
+    fs.truncate(next, length - 1)?
+    rejected(path)
+    let bad = storage.WalOpen(path)
+    assert(bad.err != 0)
+    println("checkpoint pages passed, {} bytes", length)
+}

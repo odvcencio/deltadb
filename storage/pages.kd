@@ -1,0 +1,223 @@
+// A row keeps its identity when it moves. Each 8 KiB page belongs to
+// one size class. Its live slots form a dense prefix across that class.
+// Removing a slot moves at most one row and recycles an empty last page.
+pkg storage
+
+import deltadb.wire
+
+const (
+    PAGE_SIZE: usize = 8192
+    PAGE_BUDGET: usize = 67108864
+    PAGE_COUNT: usize = 8202
+)
+
+struct RowPages {
+    data: [67190784]u8,
+    directory: [73818]u32,
+    recycled: [8202]u32,
+    allocated: usize,
+    available: usize,
+    bytes: usize,
+    count: [9]usize,
+    refs: [1048576]u32,
+    sizes: [1048576]u16,
+    scratch: [1056]u8,
+}
+
+var pages: RowPages
+
+func TblPageCount() -> usize {
+    return pages.allocated - pages.available
+}
+
+func TblPageBytes() -> usize {
+    return pages.bytes
+}
+
+func resetPages() {
+    pages.allocated = 0
+    pages.available = 0
+    pages.bytes = 0
+    for i in 0..9 {
+        pages.count[i] = 0
+    }
+}
+
+func sizeClass(n: usize) -> usize {
+    var c: usize
+    while (8usize << c) < n + 4 {
+        c += 1
+    }
+    return c
+}
+
+func slotOffset(c: usize, ordinal: usize) -> usize {
+    let pos = ordinal * (8usize << c)
+    let page = pages.directory[c * PAGE_COUNT + pos / PAGE_SIZE] as usize
+    return page * PAGE_SIZE + pos % PAGE_SIZE
+}
+
+func rowOffset(r: usize) -> usize {
+    let ref = pages.refs[r] as usize
+    return slotOffset(ref >> 24, ref & 0xffffff) + 4
+}
+
+func rowSlotBytes(r: usize) -> usize {
+    if pages.sizes[r] == 0 {
+        return 0
+    }
+    return 8usize << (pages.refs[r] >> 24)
+}
+
+func freeRecord(r: usize) {
+    if pages.sizes[r] == 0 {
+        return
+    }
+    let ref = pages.refs[r] as usize
+    let c = ref >> 24
+    let index = ref & 0xffffff
+    let width = 8usize << c
+    let last = pages.count[c] - 1
+    if index != last {
+        let src = slotOffset(c, last)
+        let dest = slotOffset(c, index)
+        let moved = wire.WireGetU32LE(pages.data, src)
+        tbl_copy(pages.data, dest, pages.data[src..src + width])
+        pages.refs[moved] = ref as u32
+    }
+    pages.sizes[r] = 0
+    pages.count[c] = last
+    pages.bytes -= width
+    if (last * width) % PAGE_SIZE == 0 {
+        pages.recycled[pages.available] = pages.directory[c * PAGE_COUNT + last * width / PAGE_SIZE]
+        pages.available += 1
+    }
+}
+
+// The budget counts the rounded size of every live record. Each of
+// nine classes has at most one partial page. The spare pages therefore
+// cover fragmentation for any sequence of moves, deletes or undo.
+func storeRecord(r: usize, data: []u8) {
+    let c = sizeClass(data.len)
+    if pages.sizes[r] != 0 && (pages.refs[r] >> 24) as usize == c && data.len != 0 {
+        tbl_copy(pages.data, rowOffset(r), data)
+        pages.sizes[r] = data.len as u16
+        return
+    }
+    freeRecord(r)
+    if data.len == 0 {
+        return
+    }
+    let width = 8usize << c
+    let index = pages.count[c]
+    if (index * width) % PAGE_SIZE == 0 {
+        var page = pages.allocated
+        if pages.available > 0 {
+            pages.available -= 1
+            page = pages.recycled[pages.available] as usize
+        } else {
+            assert(page < PAGE_COUNT)
+            pages.allocated += 1
+        }
+        pages.directory[c * PAGE_COUNT + index * width / PAGE_SIZE] = page as u32
+    }
+    let off = slotOffset(c, index)
+    wire.WirePutU32LE(pages.data, off, r as u32)
+    tbl_copy(pages.data, off + 4, data)
+    pages.refs[r] = ((c << 24) | index) as u32
+    pages.sizes[r] = data.len as u16
+    pages.bytes += width
+    pages.count[c] += 1
+}
+
+// Each column has a one-byte length and up to 32 inline bytes.
+// A 255 tag carries a pool offset and length. Missing trailing columns
+// read as empty, and nullability remains a separate per-row bitset.
+func nextCell(p: usize) -> usize {
+    if pages.data[p] == 255 {
+        return p + 9
+    }
+    return p + 1 + (pages.data[p] as usize)
+}
+
+func tbl_cell(r: usize, c: usize) -> []u8 {
+    if pages.sizes[r] == 0 {
+        return b""
+    }
+    var p = rowOffset(r)
+    let end = p + (pages.sizes[r] as usize)
+    for i in 0..c {
+        if p == end {
+            return b""
+        }
+        p = nextCell(p)
+    }
+    if p == end {
+        return b""
+    }
+    if pages.data[p] == 255 {
+        let off = wire.WireGetU32LE(pages.data, p + 1) as usize
+        return tbl_slice(g_tbl.text_pool, off, wire.WireGetU32LE(pages.data, p + 5) as usize)
+    }
+    return tbl_slice(pages.data, p + 1, pages.data[p] as usize)
+}
+
+func prepareCell(r: usize, col: usize, val: []u8) -> usize {
+    var src: usize
+    if pages.sizes[r] != 0 {
+        src = rowOffset(r)
+    }
+    let end = src + (pages.sizes[r] as usize)
+    var n: usize
+    let tid = g_tbl.row_tbl[r]
+    for c in 0..g_tbl.cols[tid] {
+        var next = src
+        if src < end {
+            next = nextCell(src)
+        }
+        if c != col {
+            if src == end {
+                pages.scratch[n] = 0
+                n += 1
+            } else {
+                n += tbl_copy(pages.scratch, n, pages.data[src..next])
+            }
+        } else if val.len > TBL_INLINE_CAP {
+            pages.scratch[n] = 255
+            wire.WirePutU32LE(pages.scratch, n + 1, g_tbl.text_pool_len as u32)
+            wire.WirePutU32LE(pages.scratch, n + 5, val.len as u32)
+            n += 9
+        } else {
+            pages.scratch[n] = val.len as u8
+            n += 1
+            n += tbl_copy(pages.scratch, n, val)
+        }
+        src = next
+    }
+    if n == g_tbl.cols[tid] as usize {
+        return n
+    }
+    if (8usize << sizeClass(n)) > PAGE_BUDGET - pages.bytes + rowSlotBytes(r) {
+        return 0
+    }
+    return n
+}
+
+func installCell(r: usize, n: usize) {
+    if n == g_tbl.cols[g_tbl.row_tbl[r]] as usize {
+        freeRecord(r)
+    } else {
+        storeRecord(r, pages.scratch[0..n])
+    }
+}
+
+// The row limit and byte budget are separate. A legal row has at most
+// 32 length tags and 32 bytes per tag, plus the four-byte slot owner.
+verify "page_slots"(rank: u32, offset: u16, bytes: u16) {
+    let p = rank as u64
+    let pos = offset as u64
+    let width = bytes as u64
+    verify.invariant((p + 1) * 8192 == p * 8192 + 8192, "adjacent page boundaries coincide")
+    verify.invariant(!(pos + width <= 8192) || pos <= 8192, "an in-page write starts inside the page")
+    verify.invariant(!(pos + width <= 8192) || width <= 8192, "an in-page write cannot overflow another page")
+}

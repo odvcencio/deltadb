@@ -1,0 +1,82 @@
+// Large checkpoints use 8 KiB file pages. Each page repeats the common
+// header, followed by its ordinal, up to 8152 data bytes, zero padding
+// and a CRC over all preceding bytes. The logical image still carries
+// its own CRC, independent of padding and page boundaries.
+pkg storage
+
+import deltadb.wire
+
+const (
+    SNAP_PAGED: u32 = 0x33504e53
+    SNAP_THRESHOLD: usize = 1048576
+    SNAP_DATA: usize = 8152
+)
+
+func snapshotBytes(n: usize) -> u64 {
+    return (((n as u64) + 8151) / 8152) * 8192
+}
+
+func writeSnapshotPages(fd: i32, header: []u8, data: []u8) -> void ! (WalErr | Errno) uses /fs:rw {
+    if header.len != 32 || data.len == 0 {
+        fail WalErr.Damaged
+    }
+    var page: [8192]u8
+    tbl_copy(page, 0, header)
+    var p: usize
+    var rank: usize
+    while p < data.len {
+        let n = min(SNAP_DATA, data.len - p)
+        wire.WirePutU32LE(page, 32, rank as u32)
+        tbl_copy(page, 36, data[p..p + n])
+        for i in n..SNAP_DATA {
+            page[36 + i] = 0
+        }
+        wire.WirePutU32LE(page, 8188, wire.WireCrc(page[0..8188]))
+        writeAll(fd, (rank as u64) * 8192, page)?
+        rank += 1
+        p += n
+    }
+}
+
+func readSnapshotPages(fd: i32, header: []u8, bytes: usize, mut dst: []mut u8, scan: bool) -> void ! (WalErr | Errno) uses /fs:rw {
+    if header.len != 32 || bytes == 0 {
+        fail WalErr.Damaged
+    }
+    if !scan && bytes > dst.len {
+        fail WalErr.TooLarge
+    }
+    var page: [8192]u8
+    var crc: u32
+    var p: usize
+    var rank: usize
+    while p < bytes {
+        let n = min(SNAP_DATA, bytes - p)
+        readAll(fd, (rank as u64) * 8192, page)?
+        if !TblEqual(page[0..32], header) || wire.WireGetU32LE(page, 32) != rank as u32 || wire.WireGetU32LE(page, 8188) != wire.WireCrc(page[0..8188]) {
+            fail WalErr.Damaged
+        }
+        for i in n..SNAP_DATA {
+            if page[36 + i] != 0 {
+                fail WalErr.Damaged
+            }
+        }
+        let payload = page[36..36 + n]
+        crc = wire.WireCrcExtend(crc, payload)
+        if !scan {
+            tbl_copy(dst, p, payload)
+        }
+        rank += 1
+        p += n
+    }
+    if crc != wire.WireGetU32LE(header, 16) {
+        fail WalErr.Damaged
+    }
+}
+
+verify "checkpoint_page_bounds"(ordinal: u32, used: u16) {
+    let i = ordinal as u64
+    let n = used as u64
+    verify.invariant(!(n <= 8152) || 36 + n <= 8188, "data cannot reach the page CRC")
+    verify.invariant(i * 8192 + 8188 + 4 == (i + 1) * 8192, "the page CRC ends at the next header")
+    verify.invariant(i * 8152 + 8152 == (i + 1) * 8152, "full pages cover a contiguous logical image")
+}

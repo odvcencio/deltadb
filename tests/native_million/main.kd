@@ -1,0 +1,79 @@
+// Run against a dedicated loopback instance. "load" requires a fresh
+// table name. Reuse "check" after each WAL or checkpoint restart.
+pkg main
+
+import (
+    deltadb.client
+    std.text
+)
+
+func writeShard(cfg: &client.Config, shard: usize) uses /net:rw, /clock:ro {
+    var sql: [32762]u8
+    var digits: [22]u8
+    for batch in 0..50 {
+        var p = text.Put(sql, 0, b"INSERT INTO ledger VALUES ")
+        for j in 0..2000 {
+            let id = (shard * 50 + batch) * 2000 + j
+            if j > 0 {
+                p = text.Put(sql, p, b",")
+            }
+            p = text.Put(sql, p, b"(")
+            p = text.Put(sql, p, text.FormatU64(id as u64, digits) ?? b"")
+            p = text.Put(sql, p, b",")
+            p = text.Put(sql, p, text.FormatU64((id % 91) as u64, digits) ?? b"")
+            p = text.Put(sql, p, b")")
+        }
+        assert(p <= sql.len)
+        let result = client.PgExec(cfg, sql[0..p])
+        assert(result.err == 0 && result.val == 2000)
+    }
+}
+
+func scalar(cfg: &client.Config, sql: []u8, want: str) -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro {
+    var buf: [128]u8
+    var row: client.PgRow
+    let n = client.PgQuery(cfg, sql, buf)?
+    assert(client.PgIterRows(buf[0..n], 0, &mut row))
+    assert(row.count == 1 && row.next == n && !row.isNull[0])
+    assert(str.eq(buf[row.start[0]..row.end[0]].as_str(), want))
+}
+
+func main() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro, /env:ro, /io/stdout:wo {
+    assert(os.argc() == 3)
+    let mode = os.argv(1)
+    var cfg: client.Config
+    cfg.addr = str.as_bytes(os.argv(2))
+    assert(cfg.addr.len > 10 && str.eq(cfg.addr[0..10].as_str(), "127.0.0.1:"))
+    cfg.user = b"load"
+    cfg.database = b"test"
+    if str.eq(mode, "load") {
+        let table = client.PgExec(&cfg, b"CREATE TABLE ledger (id INT PRIMARY KEY,k INT NOT NULL)")?
+        let pk = client.PgExec(&cfg, b"CREATE INDEX lx ON ledger (id)")?
+        let ix = client.PgExec(&cfg, b"CREATE INDEX lk ON ledger (k)")?
+        let start = clock.mono_ns()
+        par {
+            writeShard(&cfg, 0)
+            writeShard(&cfg, 1)
+            writeShard(&cfg, 2)
+            writeShard(&cfg, 3)
+            writeShard(&cfg, 4)
+            writeShard(&cfg, 5)
+            writeShard(&cfg, 6)
+            writeShard(&cfg, 7)
+            writeShard(&cfg, 8)
+            writeShard(&cfg, 9)
+        }
+        println("500 inserts from ten writers in {} ms", (clock.mono_ns() - start) / 1000000)
+    } else {
+        assert(str.eq(mode, "check") || str.eq(mode, "checkpoint"))
+    }
+    scalar(&cfg, b"SELECT COUNT(*) FROM ledger", "1000000")?
+    scalar(&cfg, b"SELECT COUNT(*) FROM ledger WHERE k=0", "10990")?
+    scalar(&cfg, b"SELECT COUNT(*) FROM ledger WHERE id >= 65534 AND id < 65538", "4")?
+    scalar(&cfg, b"SELECT k FROM ledger WHERE id=999999", "0")?
+    scalar(&cfg, b"SELECT id FROM ledger ORDER BY id DESC LIMIT 1", "999999")?
+    if str.eq(mode, "checkpoint") {
+        let saved = client.PgExec(&cfg, b"CHECKPOINT")?
+    }
+    println("verified one million rows")
+}

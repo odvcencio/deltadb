@@ -8,7 +8,7 @@ import (
 const (
     TBL_MAX_TABLES: usize = 16
     TBL_MAX_COLS: usize = 32
-    TBL_MAX_ROWS: usize = 8192
+    TBL_MAX_ROWS: usize = 1048576
     TBL_NAME_CAP: usize = 32
     TBL_INLINE_CAP: usize = 32
     TBL_VAL_CAP: usize = 32768
@@ -30,14 +30,16 @@ const (
 
 struct TableStorage {
     // Free slots form a stack. Save its popped prefix during SQL previews.
-    free_rows: [8192]u16,
+    free_rows: [1048576]u32,
     free_count: usize,
-    pk_head: [16384]u16,
-    pk_next: [8192]u16,
+    limit: usize,
+    saved_limit: usize,
+    pk_head: [262144]u32,
+    pk_next: [1048576]u32,
     saved_free: usize,
     saved_tables: usize,
     saved_indexes: usize,
-    scratch_rows: [8192]u32,
+    scratch_rows: [1048576]u32,
     tables: usize,
     indexes: usize,
     // Name slots 0..15 hold tables, 16..527 columns and 528..543 indexes.
@@ -46,20 +48,15 @@ struct TableStorage {
     cols: [16]u8,
     types: [512]u8,
     required: [512]bool,
-    nulls: [8192]u32,
+    nulls: [1048576]u32,
     pk_col: [16]u8,
     counts: [16]u32,
-    row_used: [8192]bool,
-    row_tbl: [8192]u8,
-    row_pk: [8192]i64,
-    // Inline storage for cells <= 32 B; larger cells append to text_pool
-    // with row_big_off holding offset + 1 (0 marks inline).
-    row_vals: [8388608]u8,
-    row_val_len: [262144]u32,
-    row_big_off: [262144]u32,
-    // Derived on writes and undo. Snapshots omit this cache.
-    row_number: [262144]i64,
-    decoded: [8192]u32,
+    row_used: [1048576]bool,
+    row_tbl: [1048576]u8,
+    row_pk: [1048576]i64,
+    // Cache the first four integer columns. Later columns decode from pages.
+    row_number: [4194304]i64,
+    decoded: [1048576]u32,
     text_pool: [8388608]u8,
     text_pool_len: usize,
     idx_tbl: [16]u8,
@@ -69,8 +66,8 @@ struct TableStorage {
     last_used_index: bool,
     explain_buf: [256]u8,
     explain_len: usize,
-    // Zero is never a row offset. Snapshots fit in 16 MiB.
-    restore_records: [16384]u32,
+    // Zero is never a row offset. Wide snapshots have 32-bit offsets.
+    restore_records: [2097152]u32,
 }
 
 var g_tbl: TableStorage
@@ -80,16 +77,17 @@ struct RowUndo {
     active: bool,
     count: usize,
     saved_pool_len: usize,
-    seen: [8192]bool,
-    rows: [8192]u16,
-    live: [8192]bool,
-    table: [8192]u8,
-    key: [8192]i64,
-    nulls: [8192]u32,
-    lengths: [262144]u32,
-    big_off: [262144]u32,
-    values: [8388608]u8,
-    popped: [8192]u16,
+    seen: [1048576]bool,
+    rows: [1048576]u32,
+    live: [1048576]bool,
+    table: [1048576]u8,
+    key: [1048576]i64,
+    nulls: [1048576]u32,
+    offsets: [1048576]u32,
+    sizes: [1048576]u16,
+    values: [67108864]u8,
+    bytes: usize,
+    popped: [1048576]u32,
     low: usize,
 }
 
@@ -102,18 +100,24 @@ func TblReset() {
     g_tbl.text_pool_len = 0
     g_tbl.last_used_index = false
     g_tbl.explain_len = 0
-    for r in 0..8192 { g_tbl.row_used[r] = false }
-    for i in 0..16384 { g_tbl.pk_head[i] = 0 }
-    tbl_free_list()
+    for r in 0..g_tbl.limit {
+        if g_tbl.row_used[r] {
+            g_tbl.pk_head[pk_bucket(g_tbl.row_tbl[r],g_tbl.row_pk[r])] = 0
+            g_tbl.row_used[r] = false
+        }
+    }
+    g_tbl.limit = 0
+    g_tbl.free_count = 0
+    resetPages()
 }
 
 func tbl_free_list() {
     g_tbl.free_count = 0
-    for i in 0..8192 {
-        let r: usize = 8191 - i
+    for i in 0..g_tbl.limit {
+        let r = g_tbl.limit-1-i
         if !g_tbl.row_used[r] {
-            g_tbl.free_rows[g_tbl.free_count] = r as u16
-            g_tbl.free_count = g_tbl.free_count + 1
+            g_tbl.free_rows[g_tbl.free_count] = r as u32
+            g_tbl.free_count += 1
         }
     }
 }
@@ -222,21 +226,20 @@ func TblRequired(tid: i32, cid: i32) -> bool {
 }
 
 func TblIsNull(row: i32, cid: i32) -> bool {
-    return row >= 0 && row < 8192 && g_tbl.row_used[row] && cid >= 0 && cid < 32 &&
+    return row >= 0 && row < 1048576 && g_tbl.row_used[row] && cid >= 0 && cid < 32 &&
         (g_tbl.nulls[row] & (1u32 << (cid as u32))) != 0
 }
 
 func TblSetNull(row: i32, cid: i32) -> i32 {
-    if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
+    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
     let tid = g_tbl.row_tbl[row] as i32
     if !tbl_column(tid,cid) || TblRequired(tid,cid) { return -TBL_ERR_COL }
     if TblIsNull(row,cid) { return 0 }
+    let n = prepareCell(row as usize,cid as usize,b"")
+    if n == 0 { return -TBL_ERR_FULL }
     rememberRow(row as usize)
     tbl_reindex(row as usize,cid,true)
-    let p = row*32+cid
-    g_tbl.row_big_off[p] = 0
-    g_tbl.row_val_len[p] = 0
-    g_tbl.row_number[p] = 0
+    installCell(row as usize,n)
     g_tbl.decoded[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     g_tbl.nulls[row] |= 1u32 << (cid as u32)
     return 0
@@ -246,7 +249,7 @@ func TblSelectNull(tid: i32, cid: i32, negated: bool, mut out: []mut u32) -> u32
     g_tbl.last_used_index = false
     if !tbl_column(tid,cid) { return 0 }
     var n: usize
-    for r in 0..8192 {
+    for r in 0..g_tbl.limit {
         if n == out.len { break }
         if tbl_live(r,tid) && SqlNullHit(TblIsNull(r as i32,cid),negated) {
             out[n] = r as u32
@@ -263,17 +266,6 @@ func TblColPgOid(tid: i32, cid: i32) -> u32 {
     if ty == COL_TEXT { return 25 }
     if ty == COL_FLOAT { return 700 }
     return 16
-}
-
-func tbl_cell(r: usize, c: usize) -> []u8 {
-    let p: usize = r * 32 + c
-    let size: usize = g_tbl.row_val_len[p] as usize
-    let boff: u32 = g_tbl.row_big_off[p]
-    if boff != 0 {
-        let off: usize = (boff - 1) as usize
-        return tbl_slice(g_tbl.text_pool, off, size)
-    }
-    return tbl_slice(g_tbl.row_vals, p * 32, size)
 }
 
 func tbl_live(r: usize, t: i32) -> bool {
@@ -296,6 +288,7 @@ func IdxStart(val: []u8) -> usize {
 // for a new row, even if every unused slot is a tombstone.
 func idx_change(i: usize, r: usize, remove: bool) {
     if TblIsNull(r as i32,g_tbl.idx_col[i] as i32) { return }
+    if wideIndex.wide[i] { wideChange(i,r,remove); return }
     let start: usize = IdxStart(tbl_cell(r, g_tbl.idx_col[i] as usize))
     let entry: u16 = (r + 1) as u16
     for j in 0..16384 {
@@ -317,6 +310,7 @@ func idx_change(i: usize, r: usize, remove: bool) {
 // Without a vacancy every probe traverses the whole ring. A tombstone
 // keeps a chain open but cannot stand for a live row.
 func indexComplete(i: usize) -> bool {
+    if wideIndex.wide[i] { return wideComplete(i) }
     let tid = g_tbl.idx_tbl[i] as i32
     let col = g_tbl.idx_col[i] as i32
     if !tbl_column(tid,col) { return false }
@@ -333,14 +327,14 @@ func indexComplete(i: usize) -> bool {
         }
         if entry == 65535 { continue }
         let r = (entry as usize)-1
-        if r >= TBL_MAX_ROWS || seen[r] || !tbl_live(r,tid) || TblIsNull(r as i32,col) { return false }
+        if r >= g_tbl.limit || r >= seen.len || seen[r] || !tbl_live(r,tid) || TblIsNull(r as i32,col) { return false }
         if origin < TBL_IDX_SLOTS {
             let start = (IdxStart(tbl_cell(r,col as usize))+TBL_IDX_SLOTS-origin)&16383
             if !SqlProbeReachable(first as u32,start as u32,offset as u32) { return false }
         }
         seen[r] = true
     }
-    for r in 0..TBL_MAX_ROWS {
+    for r in 0..g_tbl.limit {
         if seen[r] != (tbl_live(r,tid) && !TblIsNull(r as i32,col)) { return false }
     }
     return true
@@ -359,9 +353,12 @@ func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> 
     tbl_save_name(528 + i, idx_name)
     g_tbl.idx_tbl[i] = tid as u8
     g_tbl.idx_col[i] = cid as u8
-    for j in 0..16384 { g_tbl.slots[i * 16384 + j] = 0 }
-    for r in 0..8192 {
-        if tbl_live(r, tid) { idx_change(i, r, false) }
+    wideIndex.wide[i] = false
+    if g_tbl.limit > 8192 { wideBuild(i) } else {
+        for j in 0..16384 { g_tbl.slots[i * 16384 + j] = 0 }
+        for r in 0..g_tbl.limit {
+            if tbl_live(r, tid) { idx_change(i, r, false) }
+        }
     }
     if !indexComplete(i) { return -TBL_ERR_CORRUPT }
     g_tbl.indexes = i + 1
@@ -372,6 +369,7 @@ func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
     if iid < 0 || (iid as usize) >= g_tbl.indexes || val.len > TBL_VAL_CAP { return 0 }
     var scratch: [20]u8
     let key = cellKey(g_tbl.idx_tbl[iid] as i32,g_tbl.idx_col[iid] as i32,val,scratch)
+    if wideIndex.wide[iid] { return wideLookup(iid as usize,key,out_rows) }
     let start: usize = IdxStart(key)
     var n: usize = 0
     for j in 0..16384 {
@@ -400,20 +398,20 @@ func tbl_reindex(r: usize, cid: i32, remove: bool) {
 // Chains use row + 1 so zero terminates a bucket.
 func pk_bucket(t: u8, key: i64) -> usize {
     let x = ((key as u64) ^ ((t as u64) * 0x9e3779b9u64)) * 0x9e3779b97f4a7c15u64
-    return (x >> 50) as usize
+    return (x >> 46) as usize
 }
 
 func pk_link(r: usize) {
     let b = pk_bucket(g_tbl.row_tbl[r],g_tbl.row_pk[r])
     g_tbl.pk_next[r] = g_tbl.pk_head[b]
-    g_tbl.pk_head[b] = (r+1) as u16
+    g_tbl.pk_head[b] = (r+1) as u32
 }
 
 func pk_unlink(r: usize) {
     let t = g_tbl.row_tbl[r]
     let b = pk_bucket(t,g_tbl.row_pk[r])
     var link = g_tbl.pk_head[b]
-    var prev: u16 = 0
+    var prev: u32 = 0
     while link != 0 {
         let row = (link as usize)-1
         if row == r {
@@ -429,6 +427,7 @@ func pk_unlink(r: usize) {
 func detach(r: usize) {
     tbl_reindex(r,-1,true)
     pk_unlink(r)
+    freeRecord(r)
     let t = g_tbl.row_tbl[r]
     g_tbl.row_used[r] = false
     g_tbl.counts[t] = g_tbl.counts[t]-1
@@ -438,27 +437,28 @@ func TblDeleteRow(r: usize) {
     if r >= TBL_MAX_ROWS || !g_tbl.row_used[r] { return; }
     rememberRow(r)
     detach(r)
-    g_tbl.free_rows[g_tbl.free_count] = r as u16
+    g_tbl.free_rows[g_tbl.free_count] = r as u32
     g_tbl.free_count = g_tbl.free_count+1
 }
 
 func rememberRow(r: usize) {
     if !undo.active || undo.seen[r] { return; }
     undo.seen[r] = true
-    undo.rows[undo.count] = r as u16
+    undo.rows[undo.count] = r as u32
     undo.count = undo.count+1
     undo.live[r] = g_tbl.row_used[r]
     if !undo.live[r] { return; }
     undo.table[r] = g_tbl.row_tbl[r]
     undo.key[r] = g_tbl.row_pk[r]
     undo.nulls[r] = g_tbl.nulls[r]
-    for c in 0..32 {
-        let p = r*32+c
-        undo.lengths[p] = g_tbl.row_val_len[p]
-        undo.big_off[p] = g_tbl.row_big_off[p]
-        if undo.big_off[p] == 0 && undo.lengths[p] > 0 {
-            tbl_copy(undo.values, p*32, tbl_slice(g_tbl.row_vals, p*32, undo.lengths[p] as usize))
-        }
+    undo.offsets[r] = undo.bytes as u32
+    undo.sizes[r] = pages.sizes[r]
+    if pages.sizes[r] != 0 {
+        let at = rowOffset(r)
+        let n = pages.sizes[r] as usize
+        assert(undo.bytes+n <= undo.values.len)
+        tbl_copy(undo.values,undo.bytes,pages.data[at..at+n])
+        undo.bytes += n
     }
 }
 
@@ -469,11 +469,13 @@ func TblSavepoint() {
     g_tbl.saved_tables = g_tbl.tables
     g_tbl.saved_indexes = g_tbl.indexes
     g_tbl.saved_free = g_tbl.free_count
+    g_tbl.saved_limit = g_tbl.limit
 }
 
 func TblRelease() {
     for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
     undo.count = 0
+    undo.bytes = 0
     undo.active = false
 }
 
@@ -483,6 +485,10 @@ func TblUndo() {
     for i in 0..undo.count {
         let r = undo.rows[i] as usize
         if g_tbl.row_used[r] { detach(r); }
+    }
+    // Release all replacement slots before allocating any original.
+    for i in 0..undo.count {
+        let r = undo.rows[i] as usize
         if undo.live[r] {
             let t = undo.table[r]
             g_tbl.row_used[r] = true
@@ -490,17 +496,11 @@ func TblUndo() {
             g_tbl.row_pk[r] = undo.key[r]
             g_tbl.nulls[r] = undo.nulls[r]
             g_tbl.counts[t] = g_tbl.counts[t]+1
-            for c in 0..32 {
-                let p = r*32+c
-                g_tbl.row_val_len[p] = undo.lengths[p]
-                g_tbl.row_big_off[p] = undo.big_off[p]
-                if g_tbl.row_big_off[p] == 0 {
-                    let saved = tbl_slice(undo.values, p*32, undo.lengths[p] as usize)
-                    tbl_copy(g_tbl.row_vals, p*32, saved)
-                    refreshNumber(p, t as i32, c as i32, saved)
-                } else {
-                    refreshNumber(p, t as i32, c as i32, tbl_cell(r, c))
-                }
+            let at = undo.offsets[r] as usize
+            storeRecord(r,undo.values[at..at+(undo.sizes[r] as usize)])
+            g_tbl.decoded[r] = 0
+            for c in 0..min(4,g_tbl.cols[t] as usize) {
+                refreshNumber(r*32+c,t as i32,c as i32,tbl_cell(r,c))
             }
             pk_link(r)
             tbl_reindex(r,-1,false)
@@ -508,6 +508,7 @@ func TblUndo() {
     }
     for j in undo.low..g_tbl.saved_free { g_tbl.free_rows[j] = undo.popped[j]; }
     g_tbl.free_count = g_tbl.saved_free
+    g_tbl.limit = g_tbl.saved_limit
     g_tbl.tables = g_tbl.saved_tables
     TblRelease()
 }
@@ -542,12 +543,22 @@ func TblInsertAuto(tid: i32) -> i32 {
 func TblInsert(tid: i32, pk: i64) -> i32 {
     if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
     if pk_exists(tid,pk) { return -TBL_ERR_DUP_PK; }
-    if g_tbl.free_count == 0 { return -TBL_ERR_FULL }
-    g_tbl.free_count = g_tbl.free_count-1
-    let free = g_tbl.free_rows[g_tbl.free_count] as usize
-    if undo.active && g_tbl.free_count < undo.low {
-        undo.low = g_tbl.free_count
-        undo.popped[undo.low] = free as u16
+    var free = g_tbl.limit
+    if g_tbl.free_count > 0 {
+        g_tbl.free_count -= 1
+        free = g_tbl.free_rows[g_tbl.free_count] as usize
+        if undo.active && g_tbl.free_count < undo.low {
+            undo.low = g_tbl.free_count
+            undo.popped[undo.low] = free as u32
+        }
+    } else {
+        if free == TBL_MAX_ROWS { return -TBL_ERR_FULL }
+        if free == 8192 {
+            for i in 0..g_tbl.indexes {
+                if !wideIndex.wide[i] { wideBuild(i); assert(indexComplete(i)) }
+            }
+        }
+        g_tbl.limit += 1
     }
     rememberRow(free)
     g_tbl.row_used[free] = true
@@ -557,11 +568,7 @@ func TblInsert(tid: i32, pk: i64) -> i32 {
     g_tbl.decoded[free] = 0
     pk_link(free)
     g_tbl.counts[tid] = g_tbl.counts[tid] + 1
-    for c in 0..32 {
-        let p = free * 32 + c
-        g_tbl.row_val_len[p] = 0
-        g_tbl.row_big_off[p] = 0
-    }
+    pages.sizes[free] = 0
     tbl_reindex(free, -1, false)
     return free as i32
 }
@@ -587,9 +594,9 @@ func integerKey(val: []u8, mut scratch: []mut u8) -> []u8 {
 func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
     let bit = 1u32 << (cid as u32)
     g_tbl.decoded[p/32] &= 0xffffffffu32 ^ bit
-    if value.len > 0 && TblColPgOid(tid,cid) == 20 {
+    if cid < 4 && value.len > 0 && TblColPgOid(tid,cid) == 20 {
         let parsed = text.ParseInt(value)
-        g_tbl.row_number[p] = parsed ?? 0i64
+        g_tbl.row_number[(p/32)*4+(cid as usize)] = parsed ?? 0i64
         if parsed.err == 0 && value[0] != 43 { g_tbl.decoded[p/32] |= bit }
     }
 }
@@ -598,15 +605,15 @@ func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
 // cell using the same signed parser as the SQL evaluator. Legacy or
 // malformed values require the ordinary path, including its errors.
 func TblSelectIntRange(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
-    if TblColPgOid(tid,cid) != 20 || out.len < TBL_MAX_ROWS { return -1 }
+    if TblColPgOid(tid,cid) != 20 || out.len < g_tbl.limit || cid >= 4 { return -1 }
     g_tbl.last_used_index = false
     let bit = 1u32 << (cid as u32)
     var kept: usize
-    for r in 0..TBL_MAX_ROWS {
+    for r in 0..g_tbl.limit {
         if !tbl_live(r,tid) { continue }
         let missing = (g_tbl.nulls[r] & bit) != 0
         if !missing && (g_tbl.decoded[r] & bit) == 0 { return -1 }
-        let v = g_tbl.row_number[r*32+(cid as usize)]
+        let v = g_tbl.row_number[r*4+(cid as usize)]
         let hit = SqlRangeHit(missing,v < low,v == low,v > high,v == high,openLow,openHigh)
         if hit {
             out[kept] = r as u32
@@ -617,26 +624,35 @@ func TblSelectIntRange(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, o
 }
 
 func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
-    if a < 0 || b < 0 || a >= 8192 || b >= 8192 || col < 0 || col >= 32 { return 0 }
+    if a < 0 || b < 0 || a >= 1048576 || b >= 1048576 || col < 0 || col >= 32 { return 0 }
     if TblIsNull(a,col) {
         if TblIsNull(b,col) { return 0 }
         return 1
     }
     if TblIsNull(b,col) { return -1 }
-    let x = (a*32+col) as usize
-    let y = (b*32+col) as usize
-    if g_tbl.row_val_len[x] == 0 {
-        if g_tbl.row_val_len[y] == 0 { return 0 }
+    let x = tbl_cell(a as usize,col as usize)
+    let y = tbl_cell(b as usize,col as usize)
+    if x.len == 0 {
+        if y.len == 0 { return 0 }
         return -1
     }
-    if g_tbl.row_val_len[y] == 0 { return 1 }
-    if g_tbl.row_number[x] < g_tbl.row_number[y] { return -1 }
-    if g_tbl.row_number[x] > g_tbl.row_number[y] { return 1 }
+    if y.len == 0 { return 1 }
+    var lhs: i64
+    var rhs: i64
+    if col < 4 {
+        lhs = g_tbl.row_number[a*4+col]
+        rhs = g_tbl.row_number[b*4+col]
+    } else {
+        lhs = text.ParseInt(x) ?? 0i64
+        rhs = text.ParseInt(y) ?? 0i64
+    }
+    if lhs < rhs { return -1 }
+    if lhs > rhs { return 1 }
     return 0
 }
 
 func TblCompareText(a: i32, b: i32, col: i32) -> i32 {
-    if a < 0 || b < 0 || a >= 8192 || b >= 8192 || col < 0 || col >= 32 { return 0 }
+    if a < 0 || b < 0 || a >= 1048576 || b >= 1048576 || col < 0 || col >= 32 { return 0 }
     if TblIsNull(a,col) {
         if TblIsNull(b,col) { return 0 }
         return 1
@@ -653,7 +669,7 @@ func TblCompareText(a: i32, b: i32, col: i32) -> i32 {
 }
 
 func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
-    if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
+    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
     if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return -TBL_ERR_COL }
     if val.len > TBL_VAL_CAP { return -TBL_ERR_FULL }
     let p: usize = (row * 32 + cid) as usize
@@ -662,20 +678,17 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     if key.len > TBL_INLINE_CAP && key.len > TBL_TEXT_POOL_CAP - g_tbl.text_pool_len {
         return -TBL_ERR_FULL
     }
+    let n = prepareCell(row as usize,cid as usize,key)
+    if n == 0 { return -TBL_ERR_FULL }
     rememberRow(row as usize)
     tbl_reindex(row as usize, cid, true)
     g_tbl.nulls[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     refreshNumber(p,g_tbl.row_tbl[row] as i32,cid,key)
-    if key.len <= TBL_INLINE_CAP {
-        g_tbl.row_big_off[p] = 0
-        g_tbl.row_val_len[p] = tbl_copy(g_tbl.row_vals, p * 32, key) as u32
-    } else {
-        let off = g_tbl.text_pool_len
-        tbl_copy(g_tbl.text_pool, off, key)
-        g_tbl.text_pool_len = off + key.len
-        g_tbl.row_big_off[p] = (off + 1) as u32
-        g_tbl.row_val_len[p] = key.len as u32
+    if key.len > TBL_INLINE_CAP {
+        tbl_copy(g_tbl.text_pool,g_tbl.text_pool_len,key)
+        g_tbl.text_pool_len += key.len
     }
+    installCell(row as usize,n)
     tbl_reindex(row as usize, cid, false)
     return 0
 }
@@ -683,13 +696,13 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
 // Borrow a read-only cell until the next table mutation. Call TblIsNull
 // separately because null and empty cells both have zero payload bytes.
 func TblCellView(row: i32, cid: i32) -> []u8 {
-    if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return b"" }
+    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return b"" }
     if !tbl_column(g_tbl.row_tbl[row] as i32,cid) { return b"" }
     return tbl_cell(row as usize,cid as usize)
 }
 
 func TblGetCell(row: i32, cid: i32, mut dst: []mut u8) -> usize {
-    if row < 0 || row >= 8192 || !g_tbl.row_used[row] { return 0 }
+    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return 0 }
     if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return 0 }
     return tbl_copy(dst, 0, tbl_cell(row as usize, cid as usize))
 }
@@ -704,7 +717,7 @@ func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut 
     var scratch: [20]u8
     let key = cellKey(tid,where_cid,where_val,scratch)
     var n: usize = 0
-    for r in 0..8192 {
+    for r in 0..g_tbl.limit {
         if n == out_rows.len { break }
         if tbl_live(r, tid) && SqlEqualHit(TblIsNull(r as i32,where_cid),false,TblEqual(tbl_cell(r, where_cid as usize), key)) {
             out_rows[n] = r as u32
@@ -726,10 +739,16 @@ func TblUpdateWhere(tid: i32, where_cid: i32, where_val: []u8, set_cid: i32, set
     if key.len > TBL_INLINE_CAP && (n as usize) > (TBL_TEXT_POOL_CAP - g_tbl.text_pool_len) / key.len {
         return -TBL_ERR_FULL
     }
+    let owned = !undo.active
+    if owned { TblSavepoint() }
     for i in 0..n {
         let rc = TblSetCell(g_tbl.scratch_rows[i] as i32, set_cid, set_val)
-        if rc != 0 { return rc }
+        if rc != 0 {
+            if owned { TblUndo() }
+            return rc
+        }
     }
+    if owned { TblRelease() }
     return n as i32
 }
 
@@ -746,7 +765,7 @@ func TblSelectJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32,
     if !tbl_column(left_tid, left_cid) || !tbl_column(right_tid, right_cid) { return 0 }
     g_tbl.last_used_index = TblFindIndex(right_tid, right_cid) >= 0
     var n: usize = 0
-    for r in 0..8192 {
+    for r in 0..g_tbl.limit {
         if n == out_left.len || n == out_right.len { break }
         if tbl_live(r, left_tid) {
             var hits: u32
@@ -822,7 +841,9 @@ func TblSnapshotEncode(mut dst: []mut u8) -> usize {
     var version: u16 = 2
     dst[6] = g_tbl.tables as u8
     dst[7] = g_tbl.indexes as u8
+    let wide = g_tbl.limit > 8192
     var off: usize = 10
+    if wide { off = 12 }
     for t in 0..g_tbl.tables {
         off = tbl_schema_write(dst, off, g_tbl.cols[t], g_tbl.pk_col[t], tbl_name(t))
         if off == 0 { return 0 }
@@ -841,9 +862,14 @@ func TblSnapshotEncode(mut dst: []mut u8) -> usize {
         off = tbl_schema_write(dst, off, g_tbl.idx_tbl[i], g_tbl.idx_col[i], tbl_name(528 + i))
         if off == 0 { return 0 }
     }
-    var count: u16 = 0
-    for r in 0..8192 {
+    var count: u32 = 0
+    for r in 0..g_tbl.limit {
         if g_tbl.row_used[r] {
+            if wide {
+                if off+13 > dst.len { return 0 }
+                wire.WirePutU16LE(dst,off,(r>>16) as u16)
+                off += 2
+            }
             if off + 11 > dst.len { return 0 }
             count = count + 1
             wire.WirePutU16LE(dst, off, r as u16)
@@ -867,8 +893,11 @@ func TblSnapshotEncode(mut dst: []mut u8) -> usize {
         }
     }
     if off + 4 > dst.len { return 0 }
+    if wide {
+        version = 4
+        wire.WirePutU32LE(dst,8,count)
+    } else { wire.WirePutU16LE(dst,8,count as u16) }
     wire.WirePutU16LE(dst, 4, version)
-    wire.WirePutU16LE(dst, 8, count)
     wire.WirePutU32LE(dst, off, wire.WireCrc(dst[0..off]))
     return off + 4
 }
@@ -890,14 +919,20 @@ func tbl_schema_end(src: []u8, off: usize, prev: []usize, n: usize) -> usize {
 // Supports both TBS1 v1 (u8 lengths, <=8 cols) and v2 (u32 LE lengths, <=32 cols).
 func tbl_restore(src: []u8, apply: bool) -> bool {
     if src.len < 10 { return false }
-    let ver: u16 = wire.WireGetU16LE(src, 4)
+    var ver: u16 = wire.WireGetU16LE(src, 4)
+    let wide = ver == 4
+    if wide { ver = 3 }
     var max_cols: u8 = 32
     var max_val: usize = TBL_VAL_CAP
     if ver == 1 { max_cols = 8; max_val = 64 }
     let tables: usize = src[6] as usize
     let indexes: usize = src[7] as usize
-    let rows: usize = wire.WireGetU16LE(src, 8) as usize
-    if tables > 16 || indexes > 16 || rows > 8192 { return false }
+    var rows: usize = wire.WireGetU16LE(src, 8) as usize
+    if wide {
+        if src.len < 12 { return false }
+        rows = wire.WireGetU32LE(src,8) as usize
+    } else if rows > 8192 { return false }
+    if tables > 16 || indexes > 16 || rows > TBL_MAX_ROWS { return false }
     var schema: [16]usize
     var columns: [32]usize
     var integer: [512]bool
@@ -905,6 +940,8 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
     var pool: usize = 0
     var names: [16]usize
     var off: usize = 10
+    if wide { off = 12 }
+    var budget: usize
     for t in 0..tables {
         let end: usize = tbl_schema_end(src, off, schema, t)
         if end == 0 { return false }
@@ -937,16 +974,24 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         if t >= tables || src[off + 1] >= src[schema[t]] { return false }
         off = end
     }
+    var slots: usize = TBL_IDX_SLOTS
+    if wide { slots = 2097152 }
     if !apply {
-        for i in 0..TBL_IDX_SLOTS { g_tbl.restore_records[i] = 0 }
+        for i in 0..slots { g_tbl.restore_records[i] = 0 }
     }
     var lower: usize = 0
     for j in 0..rows {
+        var upper: usize
+        if wide {
+            if off+13 > src.len { return false }
+            upper = (wire.WireGetU16LE(src,off) as usize)<<16
+            off = off+2
+        }
         if off + 11 > src.len { return false }
-        let r: usize = wire.WireGetU16LE(src, off) as usize
+        let r: usize = upper+(wire.WireGetU16LE(src, off) as usize)
         let t: usize = src[off + 2] as usize
         let key: u64 = wire.WireGetU64LE(src, off + 3)
-        if r < lower || r >= 8192 || t >= tables { return false }
+        if r < lower || r >= TBL_MAX_ROWS || (!wide && r >= 8192) || t >= tables { return false }
         lower = r + 1
         if apply {
             g_tbl.row_used[r] = true
@@ -956,17 +1001,14 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             g_tbl.decoded[r] = 0
             pk_link(r)
             g_tbl.counts[t] = g_tbl.counts[t] + 1
-            for c in 0..32 {
-                let p = r * 32 + c
-                g_tbl.row_val_len[p] = 0
-                g_tbl.row_big_off[p] = 0
-            }
+            pages.sizes[r] = 0
+            g_tbl.limit = r+1
         } else {
             // Validate in scratch space without touching the live index.
             // At most j slots are occupied, so j+1 probes always suffice.
-            let start = pk_bucket(t as u8,key as i64)
+            let start = ((((key ^ ((t as u64)*0x9e3779b9u64))*0x9e3779b97f4a7c15u64)>>43) as usize)
             for k in 0..j+1 {
-                let slot = (start+k) & (TBL_IDX_SLOTS-1)
+                let slot = (start+k) & (slots-1)
                 let p = g_tbl.restore_records[slot] as usize
                 if p == 0 {
                     g_tbl.restore_records[slot] = off as u32
@@ -976,6 +1018,8 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             }
         }
         off = off + 11
+        var packed = src[schema[t]] as usize
+        var material = false
         for c in 0..src[schema[t]] {
             var size: usize = 0
             if ver == 1 {
@@ -995,7 +1039,8 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             let value = src[off..off+size]
             if apply {
                 if TblSetCell(r as i32, c as i32, value) != 0 { return false }
-            } else if size > TBL_INLINE_CAP {
+            } else {
+                if size != 0 { material = true }
                 // Validate the whole snapshot before TblReset. Legacy integer
                 // spellings may shrink to inline keys when installed.
                 var stored = size
@@ -1004,11 +1049,16 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
                     stored = integerKey(value,scratch).len
                 }
                 if stored > TBL_INLINE_CAP {
+                    packed += 8
                     if stored > TBL_TEXT_POOL_CAP - pool { return false }
                     pool = pool + stored
-                }
+                } else { packed += stored }
             }
             off = off + size
+        }
+        if !apply && material {
+            budget += 8usize << sizeClass(packed)
+            if budget > PAGE_BUDGET { return false }
         }
     }
     if off != src.len { return false }
@@ -1027,7 +1077,7 @@ func TblSnapshotDecode(src: []u8) -> i32 {
         return -TBL_ERR_CORRUPT
     }
     let ver: u16 = wire.WireGetU16LE(src, 4)
-    if ver != 1 && ver != 2 && ver != 3 {
+    if ver != 1 && ver != 2 && ver != 3 && ver != 4 {
         return -TBL_ERR_CORRUPT
     }
     let end: usize = src.len - 4
@@ -1051,7 +1101,7 @@ func TblPrimaryColumn(tid: i32) -> i32 {
 
 func TblScan(tid: i32, mut rows: []mut u32) -> usize {
     var n: usize = 0
-    for r in 0..8192 {
+    for r in 0..g_tbl.limit {
         if n == rows.len { break }
         if tbl_live(r, tid) { rows[n] = r as u32; n = n + 1 }
     }

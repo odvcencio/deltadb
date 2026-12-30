@@ -213,7 +213,7 @@ func typedJoin(left: i32, lc: i32, right: i32, rc: i32, outer: bool, oid: u32) -
             while lo < m {
                 let b = queryRows[lo] as i32
                 if compareTyped(storage.TblCellView(a,lc),storage.TblCellView(b,rc),oid) != 0 { break }
-                if count >= positions.len { fail DbErr.ReplyTooLarge }
+                if count+1 >= joinLeft.len { fail DbErr.ReplyTooLarge }
                 joinLeft[count] = a as u32
                 joinRight[count] = b
                 count += 1
@@ -221,7 +221,7 @@ func typedJoin(left: i32, lc: i32, right: i32, rc: i32, outer: bool, oid: u32) -
             }
         }
         if count == first && outer {
-            if count >= positions.len { fail DbErr.ReplyTooLarge }
+            if count+1 >= joinLeft.len { fail DbErr.ReplyTooLarge }
             joinLeft[count] = a as u32
             joinRight[count] = -1
             count += 1
@@ -252,7 +252,7 @@ func selectJoin(s: []u8, start: usize, left: i32, outer: bool, explain: bool, st
         } else {
             // Ask for one extra pair so a full result never gets truncated.
             n = storage.TblSelectJoin(left,lc,right,rc,outer,joinLeft,joinRight) as usize
-            if n > positions.len { fail DbErr.ReplyTooLarge }
+            if n >= joinLeft.len { fail DbErr.ReplyTooLarge }
         }
     }
     if take(s,b"where") { n = filterJoin(s,left,right,n)? }

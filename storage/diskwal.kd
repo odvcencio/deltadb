@@ -129,13 +129,20 @@ func loadSnapshot(dir: str, mut dst: []mut u8, scan: bool) -> i64 ! (WalErr | Er
     var h: [32]u8
     readAll(fd, 0, h[0..24])?
     var header: u64 = 24
-    if wire.WireGetU32LE(h, 0) == 0x32504e53 {
+    let paged = wire.WireGetU32LE(h,0) == SNAP_PAGED
+    if paged || wire.WireGetU32LE(h, 0) == 0x32504e53 {
         readAll(fd, 24, h[24..32])?
         if wire.WireGetU32LE(h, 28) != wire.WireCrc(h[0..28]) { fail WalErr.Damaged; }
         if scan { disk.baseTerm = wire.WireGetU64LE(h, 20); }
         header = 32
     } else if wire.WireGetU32LE(h, 0) != 0x31504e53 || wire.WireGetU32LE(h, 20) != wire.WireCrc(h[0..20]) { fail WalErr.Damaged; }
     let bytes = wire.WireGetU32LE(h, 12) as usize
+    if paged {
+        if size != snapshotBytes(bytes) { fail WalErr.Damaged }
+        readSnapshotPages(fd,h,bytes,dst,scan)?
+        if scan { disk.base = wire.WireGetU64LE(h,4) }
+        return bytes as i64
+    }
     if size != (bytes as u64) + header { fail WalErr.Damaged; }
     if !scan && bytes > dst.len { fail WalErr.TooLarge; }
     var crc: u32 = 0
@@ -165,8 +172,12 @@ func publishFile(dir: str, name: []u8, hdr: []u8, data: []u8) -> void ! (WalErr 
     let fd = fs.open_rw(disk.tmpPath[0..a].as_str())?
     defer fs.close(fd)
     fs.truncate(fd, 0)?
-    writeAll(fd, 0, hdr)?
-    writeAll(fd, hdr.len as u64, data)?
+    if hdr.len == 32 && wire.WireGetU32LE(hdr,0) == SNAP_PAGED {
+        writeSnapshotPages(fd,hdr,data)?
+    } else {
+        writeAll(fd, 0, hdr)?
+        writeAll(fd, hdr.len as u64, data)?
+    }
     syncFile(fd)?
     fs.rename(disk.tmpPath[0..a].as_str(), disk.dstPath[0..b].as_str())?
     fs.sync_dir(dir)?
@@ -209,6 +220,7 @@ func install(dir: str, snap_path: str, snap_lsn: u64, term: u64, snap_bytes: []u
        TblEqual(name,b"raft_meta.tmp") || TblEqual(name,b"raft_commit.tmp") { fail WalErr.BadPath }
     var h: [32]u8
     wire.WirePutU32LE(h, 0, 0x32504e53)
+    if snap_bytes.len >= SNAP_THRESHOLD { wire.WirePutU32LE(h,0,SNAP_PAGED) }
     wire.WirePutU64LE(h, 4, snap_lsn)
     wire.WirePutU32LE(h, 12, snap_bytes.len as u32)
     wire.WirePutU32LE(h, 16, wire.WireCrc(snap_bytes))

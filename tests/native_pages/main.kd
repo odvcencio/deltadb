@@ -1,0 +1,111 @@
+// Exercise the same paged row and index APIs used by the wire server.
+// Every decoded cell is compared to its source, including high row IDs.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.text
+)
+
+var snapshot: [41943040]u8
+
+var rows: [1048576]u32
+
+var seen: [1048576]bool
+
+func checkValues() {
+    var buf: [32]u8
+    let n = storage.TBL_MAX_ROWS
+    assert(storage.TblRowCount(0) == n as u32)
+    assert(storage.TblScan(0, rows) == n)
+    for r in 0..n {
+        assert(rows[r] == r as u32)
+        let v = text.FormatU64(r as u64, buf) ?? b""
+        assert(storage.TblEqual(storage.TblCellView(r as i32, 0), v))
+        assert(storage.TblIsNull(r as i32, 1) == (r % 7 == 0))
+        seen[r] = false
+    }
+    let count = storage.IdxLookup(0, b"hot", rows)
+    assert(count == (n - (n + 6) / 7) as u32)
+    for i in 0..count {
+        let r = rows[i] as usize
+        assert(r < n && !seen[r] && r % 7 != 0)
+        seen[r] = true
+    }
+    assert(storage.TblSelectIntRange(0, 0, 65534, 65537, false, true, rows) == 3)
+    assert(rows[0] == 65534 && rows[1] == 65535 && rows[2] == 65536)
+}
+
+func main() uses /io/stdout:wo {
+    storage.TblReset()
+    assert(storage.TblCreate(b"t", false) == 0)
+    assert(storage.TblAddCol(0, b"p", 1, true) == 0 && storage.TblAddCol(0, b"v", 2, false) == 1)
+    assert(storage.TblCreateIndex(b"x", 0, 1, false) == 0)
+    let n = storage.TBL_MAX_ROWS
+    var buf: [32]u8
+    for i in 0..n {
+        let r = storage.TblInsert(0, i as i64)
+        assert(r == i as i32)
+        let key = text.FormatU64(i as u64, buf) ?? b""
+        assert(storage.TblSetCell(r, 0, key) == 0)
+        if i % 7 == 0 {
+            assert(storage.TblSetNull(r, 1) == 0)
+        } else {
+            assert(storage.TblSetCell(r, 1, b"hot") == 0)
+        }
+    }
+    assert(storage.TblInsert(0, n as i64) == -53100)
+    assert(storage.TblInsert(0, 1000000) == -23505)
+    checkValues()
+    let used = storage.TblPageCount()
+    let bytes = storage.TblPageBytes()
+    storage.TblSavepoint()
+    for i in 0..32768 {
+        let r = i * 31
+        storage.TblDeleteRow(r)
+        assert(storage.TblInsert(0, (n + i) as i64) == r as i32)
+        assert(storage.TblSetCell(r as i32, 1, b"larger cell to force relocation") == 0)
+    }
+    storage.TblUndo()
+    assert(storage.TblPageCount() == used && storage.TblPageBytes() == bytes)
+    checkValues()
+    let size = storage.TblSnapshotEncode(snapshot)
+    assert(size != 0 && wire.WireGetU16LE(snapshot, 4) == 4 && wire.WireGetU32LE(snapshot, 8) == n as u32)
+    storage.TblReset()
+    assert(storage.TblPageCount() == 0 && storage.TblPageBytes() == 0)
+    assert(storage.TblSnapshotDecode(snapshot[0..size]) == 0)
+    checkValues()
+    // Corrupt the first upper word but keep the checksum valid.
+    let first = 12 + 4 * 4
+    wire.WirePutU16LE(snapshot, first, 16)
+    wire.WirePutU32LE(snapshot, size - 4, wire.WireCrc(snapshot[0..size - 4]))
+    assert(storage.TblSnapshotDecode(snapshot[0..size]) == -58030)
+    checkValues()
+    checkBudget()
+    println("rows={} pages={} live_bytes={} snapshot_bytes={}", n, used, bytes, size)
+}
+
+func checkBudget() {
+    storage.TblReset()
+    assert(storage.TblCreate(b"full", false) == 0)
+    assert(storage.TblAddCol(0, b"a", 2, false) == 0)
+    assert(storage.TblAddCol(0, b"b", 2, false) == 1)
+    let value = b"12345678901234567890123456789012"
+    for i in 0..storage.TBL_MAX_ROWS {
+        let r = storage.TblInsert(0, i as i64)
+        assert(r == i as i32 && storage.TblSetCell(r, 0, value) == 0)
+    }
+    assert(storage.TblPageBytes() == storage.PAGE_BUDGET && storage.TblPageCount() == 8192)
+    assert(storage.TblSetCell(0, 1, value) == -53100)
+    storage.TblDeleteRow(17)
+    // The first change fits after the deletion but the second cannot.
+    assert(storage.TblUpdateWhere(0, 1, b"", 1, value) == -53100)
+    assert(storage.TblCellView(0, 1).len == 0 && storage.TblPageBytes() == storage.PAGE_BUDGET - 64)
+    assert(storage.TblSetCell(0, 1, value) == 0)
+    assert(storage.TblPageBytes() == storage.PAGE_BUDGET)
+    for i in 0..storage.TBL_MAX_ROWS {
+        storage.TblDeleteRow(i)
+    }
+    assert(storage.TblPageBytes() == 0 && storage.TblPageCount() == 0)
+}

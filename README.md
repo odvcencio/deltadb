@@ -4,12 +4,12 @@ DeltaDB combines a key-value cache, SQL transactions, quantized vector search, a
 
 The native Linux server uses five OS threads for its connection handlers and background work. Kuda schedules the fibers with `ppoll` and `eventfd`.
 
-## Highlights (`v0.3.0`)
+## Highlights
 
 - **Concurrency & Protocol Surface**: `36` simultaneous client workers (`16` RESP3 + `20` PGWire v3) backed by `40` SSI transaction slots; SQL `UPDATE`/`DELETE` with targeted undo and primary-key rekeying (`23505`), `LEFT JOIN` with SQL `NULL`, numeric/text `ORDER BY [ASC|DESC]`, and `LIMIT`; PGWire v3 extended-query prepared statements (`Parse`, `Bind`, `Describe`, `Execute` with `PortalSuspended`, `Close`, `Sync`) with `$1`..`$16` parameter substitution and bounded per-connection slots; persistent Redis key expiry (`SET ... EX|PX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`) and `MGET` (up to `16` keys).
 
 - **Consensus & Durability**: majority-quorum write confirmation (`>= N/2 + 1`), strict `(index, term)` conflict matching and uncommitted suffix truncation, atomic CRC-32C `raft_meta.dat` (`currentTerm`, `votedFor`), mid-log WAL corruption resync (`wal_corrupt_skipped` in standalone; fail-closed refusal in cluster mode), and fail-closed rejection of incompatible `v0.1.0` `checkpoint.snap` data directories.
-- **Capacity & O(1) Writes**: open-addressing KV tombstone slot reclamation (`8,192` keys), `8,192` indexed SQL rows with free-list allocation and hashed primary-key lookup, and targeted undo replacing per-statement full-database snapshot copies.
+- **Capacity and durability**. DeltaDB holds up to 1,048,576 SQL rows across all tables, subject to the [page and text limits](#table-storage-limits), and 8,192 separate key-value entries. Concurrent writers can share one durable log entry.
 - **Authentication**: optional `--password` / `DELTADB_PASSWORD` (`AUTH` / `-NOAUTH` / `-WRONGPASS` on RESP3, `AuthenticationCleartextPassword` / `28P01` on PGWire v3) and HMAC-SHA256 Raft RPC authentication (`--raft-secret`, falling back to `--password`) with constant-time comparison.
 
 ## Package Layout (Flat Kuda Packages)
@@ -17,11 +17,11 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | Package | Files | Responsibility |
 | --- | --- | --- |
 | `wire/` | `wire.kd`, `pgwire.kd`, `resp3.kd` | `@wire` framing (`PageHeader`, `WalHeader`, `RpcFrame`, `ManifestMeta`), CRC-32C Castagnoli via `std.crypto`, PGWire v3 `@fsm` framing & virtual `pg_catalog`, RESP3/RESP2 parser & encoder |
-| `storage/` | `cache.kd`, `mvcc.kd`, `tables.kd`, `tx.kd`, `diskwal.kd` | 4-shard CLOCK/S3-FIFO cache, MVCC + Cahill SSI (`40001`), multi-table SQL slabs (`8,192` rows, open-addressed FNV-1a secondary indexes, inner/left joins, `EXPLAIN`, CRC-32C `TBS1` snapshots), and durable native `fs.*` WAL with mid-log resync, truncation, atomic checkpoint compaction, and snapshot installation |
+| `storage/` | `cache.kd`, `mvcc.kd`, `tables.kd`, `pages.kd`, `wide_index.kd`, `tx.kd`, `diskwal.kd`, `checkpoint_pages.kd` | 4-shard CLOCK/S3-FIFO cache, MVCC + Cahill SSI (`40001`), 8 KiB row pages (adaptive hash indexes, inner/left joins, `EXPLAIN`, CRC-32C `TBS1` snapshots), and durable native `fs.*` WAL with mid-log resync, truncation, atomic checkpoint compaction, and snapshot installation |
 | `sql/` | `qir.kd`, `deltaql.kd`, `deltasql.kd` | Shared typed query IR, cost-based join planner, `DeltaQL` pipelines, forgiving multi-dialect `DeltaSQL` with safety guardrails (`4001`–`4004`) |
 | `vector/` | `vector.kd` | Packed 4-bit quantized true-MIPS vector slab (`std.turboquant`) with bitmap metadata pre-filtering and QJL sign dot |
 | `raft/` | `repl.kd`, `net.kd` | 4-stage LSN replication invariants (`published_lsn <= replicated_lsn <= durable_lsn <= append_lsn`), stale-term fencing, and authenticated binary TCP RPC codec/handler over native `net.*` (`RequestVote`, `AppendEntries`, `AppendWalEntry`, `InstallSnapshot`) |
-| `cmd/deltadbd/` | `main.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
+| `cmd/deltadbd/` | `main.kd`, `group.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`36` client workers: `16` RESP3 + `20` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (`v0.3.0`, ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `tests/` | `e2e_live_test.py`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Zero-Go live TCP E2E/crash/3-node Raft/benchmark suite, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
 
@@ -71,8 +71,9 @@ counts toward quorum. A timeout leaves the cursor unchanged.
 
 Connections and individual write waits have a 200 ms limit. The whole
 request has a single deadline, starting at 200 ms with an additional
-100 ms per MB beyond 64 KiB. The allowance stops growing at 16 MiB,
-so even a full snapshot has less than two seconds. After a lost reply
+100 ms per MB beyond 64 KiB. The sender caps this allowance at
+224 MiB (23.68 seconds). The receiving server allows five seconds to
+receive a frame. A slow link can still time out. After a lost reply
 the leader probes the checkpoint index and term before resending it.
 A successful probe confirms the prefix without counting a second
 snapshot installation.
@@ -86,10 +87,16 @@ position to wait for replication, since elections and voter changes
 can advance it without adding a key.
 
 Read `INFO` over RESP or run `SHOW deltadb.status` over PostgreSQL.
-These counters cover all peers since server startup.
+The Raft counters cover all peers since server startup. Group counters
+are local to the serving process and reset on restart.
 
 | Metric | Meaning |
 |---|---|
+| `group_commits` | Successful commits shared by at least two requests |
+| `group_writes` | Successful requests in those groups, counting one transaction as one request |
+| `group_peak` | Largest number of successful requests in one shared commit |
+| `table_pages` | Active 8 KiB row pages across all tables |
+| `table_bytes` | Rounded live record bytes in those pages |
 | `raft_batch_limit` | Maximum entries per peer per round |
 | `raft_batch_peak` | Largest acknowledged entry count in one RPC |
 | `raft_batch_yields` | Acknowledged entry batches that ended before the round target |
@@ -248,12 +255,15 @@ kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 60 functions against
+The [protocol file](tests/server.protocol) checks 66 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
 the permits. A new write needs a quorum for this term and a published
-prefix covering the proposal. A failed confirmation takes the error
+prefix covering the proposal. Grouped requests finish staging before
+publication and copy the reply before releasing the permits. The
+protocol checks control flow. The native self-check exercises the
+mailbox contents and error replies. A failed confirmation takes the error
 path. During peer I/O the caller releases the database lock and checks
 the replica again on reacquisition.
 
@@ -602,7 +612,7 @@ constraints. The whole dump is not a single transaction.
 
 An old snapshot cannot distinguish empty text
 from a null it already stored as empty text. Recreate any previously
-ignored constraints when migrating an old schema. Table images use
+ignored constraints when migrating an old schema. Small table images use
 TBS1 version 3 when they contain a null or an explicit required
 non-key column. Other images retain version 2. The reader also accepts
 version 1. Older servers cannot read the new records and images.
@@ -611,15 +621,62 @@ Use `TblIsNull` before interpreting a zero-length result from
 `TblGetCell`. In version 3 the little-endian length `0xffffffff`
 means null. A length of zero means a present empty value.
 
+## Durable group commit
+
+Simple PostgreSQL INSERT, UPDATE, DELETE and SET commands in autocommit
+mode, pending COMMITs and RESP SET, DEL, INCR, EXPIRE and PEXPIRE can
+share a sync. The first worker holding the writer and database permits
+takes a bounded pass over the 36 worker slots. It never sleeps to fill
+a group. A single request keeps its original log encoding. Extended
+queries and schema changes keep their existing commit path.
+
+A group fits one checksummed WAL frame with up to 65,400 payload bytes.
+The server evaluates each request against the accepted prefix in order.
+A rejected statement cannot leave a partial insert or change a later
+increment. The server syncs the frame and publishes its effects before
+returning success. Replicated writes also require a majority and a
+published commit position. A failed sync returns errors to the group.
+If a client loses the connection before receiving a reply, the request
+may already have committed. Check the result before retrying an increment.
+
+One log position can cover several client requests. A single INSERT
+can also carry many rows. For example, this statement inserts three
+rows atomically and returns `INSERT 0 3`.
+
+```sql
+CREATE TABLE readings (id INT PRIMARY KEY, value INT);
+INSERT INTO readings VALUES (1,10),(2,20),(3,30);
+```
+
 ## Table storage limits
+
+The process holds up to 1,048,576 live row IDs, 16 tables and 16 secondary
+indexes. Each row uses a slot of 8 to 2,048 bytes in an 8 KiB page.
+The total live slot budget is 64 MiB. Rows with no stored bytes can omit
+the slot. Deleting a row can move one slot and recycle an empty page.
+The engine keeps the active tables in memory and restores them from a
+checkpoint and the WAL. There is no eviction of cold rows to disk.
+The 64 MiB limit excludes the row directory, indexes, undo records,
+long text, query buffers and snapshot buffers. Each of the three
+snapshot and replication buffers reserves 224 MiB of virtual memory.
+
+When the row ID range exceeds 8,192, secondary indexes switch to linked
+hash buckets. TBS1 version 4 stores a 32-bit count and two 16-bit words
+per row ID, high word first. The reader accepts versions 1 through 4.
+Checkpoint images of at least 1 MiB use SNP3 on disk. Each 8 KiB page
+holds a 32-byte identity header, a 4-byte ordinal, up to 8,152 payload
+bytes and a 4-byte CRC. Readers check page order, zero padding, page
+checksums and the full image. They still read SNP1 and SNP2. Upgrade
+all replicas together before using the new formats. Keep a backup of
+the earlier data directory for rollback.
 
 The table API stores up to 32,768 bytes per cell. Values up to 32 bytes
 fit inline. Longer values append to a shared 8 MiB pool. Overwriting or
 deleting a cell does not reclaim its previous allocation. Restoring a
 snapshot rebuilds the pool from the live values.
 
-`TblUpdateWhere` returns `-53100` before changing any matching row if
-the update cannot fit. `TblSnapshotDecode` rejects oversized snapshots
+`TblUpdateWhere` returns `-53100` if an update cannot fit. It rolls back
+its own changes. If the caller owns a savepoint, the caller must undo it. `TblSnapshotDecode` rejects oversized snapshots
 with `-58030` and keeps the current tables and indexes. These limits
 apply to the storage API. The transaction staging buffer still accepts
 at most 64 bytes per value.
@@ -684,9 +741,26 @@ SELECT * FROM jobs WHERE id = 1;
 ```
 
 Inserting `1` again returns SQLSTATE `23505` for a duplicate key. Filling
-all 8,192 row slots and inserting a new key returns `53100`.
+all 1,048,576 row slots or exhausting the storage budget returns `53100`.
 
 ## Reproduce the stress tests
+
+Run `kuda run tests/native_pages` to check all row IDs and exhaust the
+page budget. Run `kuda run tests/native_checkpoint -- "$(mktemp -d)/db"`
+to test checkpoint framing and corruption in a new directory.
+
+For a live load, start a dedicated empty server on loopback. In another
+terminal, run the Kuda client below. The client uses ten writers and
+checks affected rows, counts, indexed values and order. It creates the
+`ledger` table and leaves its data in place.
+
+```sh
+kuda run tests/native_million -- load 127.0.0.1:5432
+# Restart the server on the same directory to exercise WAL recovery.
+kuda run tests/native_million -- checkpoint 127.0.0.1:5432
+# Restart once more to exercise checkpoint recovery.
+kuda run tests/native_million -- check 127.0.0.1:5432
+```
 
 [The Python client](tests/stress_live_test.py) starts private servers on
 loopback using temporary data directories. It kills only those servers.

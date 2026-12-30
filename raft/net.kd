@@ -329,7 +329,7 @@ const RpcBudgetNs: u64 = 200000000
 // capped at the largest legal snapshot. A short write cannot reset it.
 func RaftTransferNs(bytes: usize) -> u64 {
     if bytes <= 65536 { return RpcBudgetNs }
-    return RpcBudgetNs+((min(bytes,16777216)-65536) as u64)*100
+    return RpcBudgetNs+((min(bytes,234881024)-65536) as u64)*100
 }
 
 // Use one monotonic budget across the connect, header, body, tag and
