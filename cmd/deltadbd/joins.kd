@@ -242,41 +242,87 @@ var (
 )
 
 func hjKeyHash(tid: i32, cid: i32, r: i32, oid: u32) -> u64 {
-    let raw = storage.TblCellView(r, cid)
     if oid == 20 {
-        let v = text.ParseInt(raw) ?? 0i64
+        var v: i64 = 0
+        if storage.TblIntCached(r as usize, cid) { v = storage.TblFastInt(r as usize, cid) }
+        else { v = text.ParseInt(storage.TblCellView(r, cid)) ?? 0i64 }
         return ((v as u64) ^ ((v as u64) >> 30)) * 0xbf58476d1ce4e5b9u64
     }
-    return storage.TxHashBytes(raw)
+    return storage.TxHashBytes(storage.TblCellView(r, cid))
 }
 
 func hjKeysEqual(lt: i32, lc: i32, lr: i32, rt: i32, rc: i32, rr: i32, oid: u32) -> bool {
-    let a = storage.TblCellView(lr, lc)
-    let b = storage.TblCellView(rr, rc)
     if oid == 20 {
-        return (text.ParseInt(a) ?? 0i64) == (text.ParseInt(b) ?? 0i64)
+        var av: i64 = 0
+        var bv: i64 = 0
+        if storage.TblIntCached(lr as usize, lc) { av = storage.TblFastInt(lr as usize, lc) }
+        else { av = text.ParseInt(storage.TblCellView(lr, lc)) ?? 0i64 }
+        if storage.TblIntCached(rr as usize, rc) { bv = storage.TblFastInt(rr as usize, rc) }
+        else { bv = text.ParseInt(storage.TblCellView(rr, rc)) ?? 0i64 }
+        return av == bv
     }
-    return storage.TblEqual(a, b)
+    return storage.TblEqual(storage.TblCellView(lr, lc), storage.TblCellView(rr, rc))
 }
 
-func hashJoin(left: i32, lc: i32, right: i32, rc: i32, outer: bool, oid: u32) -> usize ! DbErr {
+func hashJoin(left: i32, lc: i32, right: i32, rc: i32, outer: bool, oid: u32, maxPairs: usize) -> usize ! DbErr {
     let m = storage.TblScan(right, queryRows)
     if m >= 65536 { fail DbErr.ReplyTooLarge }
-    for i in 0..65536 { hjHead[i] = 0 }
+    var mask: usize = 255
+    while mask + 1 < m * 2 && mask < 65535 {
+        mask = (mask << 1) | 1
+    }
+    let slots = mask + 1
+    for i in 0..slots { hjHead[i] = 0 }
     var buildCount: usize = 0
     for j in 0..m {
         let br = queryRows[j] as i32
         if storage.TblIsNull(br, rc) { continue }
         let h = hjKeyHash(right, rc, br, oid)
-        let bucket = (h as usize) & 65535
+        let bucket = (h as usize) & mask
         hjRow[buildCount] = br as u32
         hjHash[buildCount] = h
         hjNext[buildCount] = hjHead[bucket]
         hjHead[bucket] = (buildCount + 1) as u32
         buildCount += 1
     }
-    let n = storage.TblScan(left, positions)
     var count: usize = 0
+    if maxPairs > 0 {
+        // Early-LIMIT pushdown: stream left table directly and stop once maxPairs satisfied.
+        var r = storage.TblRowLo(left)
+        let limRows = storage.TblRowHi(left)
+        while r < limRows && count < maxPairs {
+            if storage.TblRowLive(r, left) {
+                let a = r as i32
+                let first = count
+                if !storage.TblIsNull(a, lc) {
+                    let h = hjKeyHash(left, lc, a, oid)
+                    var link = hjHead[(h as usize) & mask]
+                    while link != 0 && count < maxPairs {
+                        let bi = (link - 1) as usize
+                        if hjHash[bi] == h {
+                            let b = hjRow[bi] as i32
+                            if hjKeysEqual(left, lc, a, right, rc, b, oid) {
+                                if count + 1 >= joinLeft.len { fail DbErr.ReplyTooLarge }
+                                joinLeft[count] = a as u32
+                                joinRight[count] = b
+                                count += 1
+                            }
+                        }
+                        link = hjNext[bi]
+                    }
+                }
+                if count == first && outer && count < maxPairs {
+                    if count + 1 >= joinLeft.len { fail DbErr.ReplyTooLarge }
+                    joinLeft[count] = a as u32
+                    joinRight[count] = -1
+                    count += 1
+                }
+            }
+            r += 1
+        }
+        return count
+    }
+    let n = storage.TblScan(left, positions)
     var pos: usize = 0
     while pos < n {
         let batchEnd = min(pos + 256, n)
@@ -285,7 +331,7 @@ func hashJoin(left: i32, lc: i32, right: i32, rc: i32, outer: bool, oid: u32) ->
             let first = count
             if !storage.TblIsNull(a, lc) {
                 let h = hjKeyHash(left, lc, a, oid)
-                var link = hjHead[(h as usize) & 65535]
+                var link = hjHead[(h as usize) & mask]
                 while link != 0 {
                     let bi = (link - 1) as usize
                     if hjHash[bi] == h {
@@ -327,13 +373,32 @@ func selectJoin(s: []u8, start: usize, left: i32, outer: bool, explain: bool, st
     if oid != storage.TblColPgOid(right,rc) { fail StmtErr.BadType }
     var cols: Projection
     projectJoin(s,start,left,right,star,counting,&mut cols)?
-    let useHash = (oid == 20 || oid == 25) && storage.TblFindIndex(right, rc) < 0 && storage.TblPrimaryColumn(right) != rc && storage.TblStatsRowCount(right) > 32 && storage.TblStatsRowCount(right) < 65536
+    let useHash = (oid == 20 || oid == 25) && storage.TblFindIndex(right, rc) < 0 && storage.TblPrimaryColumn(right) != rc && storage.TblRowCount(right) > 32 && storage.TblRowCount(right) < 65536
     var n: usize
     if !explain && !describing {
         if oid == 16 || oid == 700 {
             n = typedJoin(left,lc,right,rc,outer,oid)?
         } else if useHash {
-            n = hashJoin(left,lc,right,rc,outer,oid)?
+            var earlyLimit: usize = 0
+            if !distinct && !counting {
+                let afterOn = cursor
+                if take(s, b"limit") && !take(s, b"all") {
+                    let lt = text.ParseInt(nextToken(s))
+                    var offVal: usize = 0
+                    var okOff = true
+                    if take(s, b"offset") {
+                        let ot = text.ParseInt(nextToken(s))
+                        if ot.err != 0 || ot.val < 0 { okOff = false }
+                        else { offVal = ot.val as usize }
+                    }
+                    if okOff && lt.err == 0 && lt.val >= 0 && done(s) {
+                        let want = offVal + (lt.val as usize)
+                        if want > 0 && want < joinLeft.len { earlyLimit = want }
+                    }
+                }
+                cursor = afterOn
+            }
+            n = hashJoin(left,lc,right,rc,outer,oid,earlyLimit)?
         } else {
             // Ask for one extra pair so a full result never gets truncated.
             n = storage.TblSelectJoin(left,lc,right,rc,outer,joinLeft,joinRight) as usize

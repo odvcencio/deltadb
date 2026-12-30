@@ -68,6 +68,24 @@ func fastTake(s: []u8, cur: &mut FastCur, word: []u8, mut lit: []mut u8) -> bool
     return false
 }
 
+// punctuation() treats '=' as a separate token, so recognize >= and <= as two tokens.
+func fastRelOp(s: []u8, cur: &mut FastCur, mut lit: []mut u8) -> u8 {
+    let saved = cur.pos
+    let tok = fastNext(s, cur, lit)
+    if !cur.eof && !cur.quoted {
+        if storage.TblEqual(tok, b">") {
+            if fastTake(s, cur, b"=", lit) { return 1 }
+            return 2
+        }
+        if storage.TblEqual(tok, b"<") {
+            if fastTake(s, cur, b"=", lit) { return 3 }
+            return 4
+        }
+    }
+    cur.pos = saved
+    return 0
+}
+
 func fastDone(s: []u8, cur: &mut FastCur, mut lit: []mut u8) -> bool {
     fastTake(s, cur, b";", lit)
     fastNext(s, cur, lit)
@@ -91,6 +109,9 @@ func pgLooksLikeSelect(raw: []u8) -> bool {
 }
 
 func fastWriteRow(tid: i32, row: i32, cols: []i32, mut out: []mut u8, pos: usize) -> usize {
+    if row < 0 || (row as usize) >= storage.TBL_MAX_ROWS {
+        return 0
+    }
     if pos + 7 + cols.len * 4 + 64 > out.len {
         return 0
     }
@@ -103,6 +124,14 @@ func fastWriteRow(tid: i32, row: i32, cols: []i32, mut out: []mut u8, pos: usize
         if storage.TblIsNull(row, cols[j]) {
             be(out, p, 0xffffffff)
             p += 4
+        } else if storage.TblColPgOid(tid, cols[j]) == 20 && storage.TblIntCached(row as usize, cols[j]) {
+            if p + 28 + 64 > out.len {
+                return 0
+            }
+            let fstart = p + 4
+            let fend = aggFormatSigned(out, fstart, storage.TblFastInt(row as usize, cols[j]))
+            be(out, p, fend - fstart)
+            p = fend
         } else {
             let cell = storage.TblCellView(row, cols[j])
             if p + 4 + cell.len + 64 > out.len {
@@ -132,6 +161,14 @@ func fastEmitRows(tid: i32, cols: []i32, rows: []u32, mut out: []mut u8) -> usiz
         }
     }
     return selected(out, p, rows.len)
+}
+
+func fastEmitIntRange(tid: i32, wcid: i32, lo: i64, hi: i64, isGt: bool, isLt: bool, ask: usize, hasRlim: bool, cols: []i32, mut out: []mut u8) -> usize {
+    var rrows: [1024]u32
+    let got = storage.TblSelectIntRangeReadOnly(tid, wcid, lo, hi, isGt, isLt, rrows[0..ask])
+    if got < 0 { return 0 }
+    if !hasRlim && got >= 1024 { return 0 }
+    return fastEmitRows(tid, cols, rrows[0..got as usize], out)
 }
 
 func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
@@ -175,12 +212,8 @@ func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
             var hasHi = false
             var termsParsed: usize = 0
             while termsParsed < 2 {
-                var op: u8 = 0
-                if fastTake(s, &mut cur, b">=", lit) { op = 1 }
-                else if fastTake(s, &mut cur, b">", lit) { op = 2 }
-                else if fastTake(s, &mut cur, b"<=", lit) { op = 3 }
-                else if fastTake(s, &mut cur, b"<", lit) { op = 4 }
-                else { return 0 }
+                let op = fastRelOp(s, &mut cur, lit)
+                if op == 0 { return 0 }
                 let vtok = fastNext(s, &mut cur, lit)
                 let vp = text.ParseInt(vtok)
                 if cur.eof || cur.quoted || vp.err != 0 { return 0 }
@@ -332,8 +365,58 @@ func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
     if wcid < 0 {
         return 0
     }
-    if !fastTake(s, &mut cur, b"=", lit) {
-        return 0
+    let isEq = fastTake(s, &mut cur, b"=", lit)
+    if !isEq {
+        // 6. Lock-free seqlock integer B+ tree range scan:
+        //    WHERE <col> (>|>=) <lo> AND <col> (<|<=) <hi> [LIMIT K]
+        let op1 = fastRelOp(s, &mut cur, lit)
+        if (op1 != 1 && op1 != 2) || storage.TblColPgOid(tid, wcid) != 20 || !storage.TblRequired(tid, wcid) || storage.TblFindIntTree(tid, wcid) < 0 {
+            return 0
+        }
+        let isGt = op1 == 2
+        let loTok = fastNext(s, &mut cur, lit)
+        let loP = text.ParseInt(loTok)
+        if cur.eof || cur.quoted || loP.err != 0 { return 0 }
+        if !fastTake(s, &mut cur, b"and", lit) { return 0 }
+        let c2Tok = fastNext(s, &mut cur, lit)
+        if cur.eof || cur.quoted || storage.TblFindColReadOnly(tid, c2Tok) != wcid { return 0 }
+        let op2 = fastRelOp(s, &mut cur, lit)
+        if op2 != 3 && op2 != 4 { return 0 }
+        let isLt = op2 == 4
+        let hiTok = fastNext(s, &mut cur, lit)
+        let hiP = text.ParseInt(hiTok)
+        if cur.eof || cur.quoted || hiP.err != 0 { return 0 }
+        var rlim: usize = 1024
+        var hasRlim = false
+        if fastTake(s, &mut cur, b"limit", lit) {
+            let ltok = fastNext(s, &mut cur, lit)
+            let lp = text.ParseInt(ltok)
+            if cur.eof || cur.quoted || lp.err != 0 || lp.val < 0 || lp.val > 1024 { return 0 }
+            rlim = lp.val as usize
+            hasRlim = true
+        }
+        if !fastDone(s, &mut cur, lit) { return 0 }
+        var cols: [32]i32
+        var pcur: FastCur
+        pcur.pos = projStart
+        if star {
+            count = 0
+            while count < 32 && storage.TblColPgOid(tid, count as i32) != 0 {
+                cols[count] = count as i32
+                count += 1
+            }
+        } else {
+            for i in 0..count {
+                if i > 0 { fastTake(s, &mut pcur, b",", lit) }
+                let cname = fastNext(s, &mut pcur, lit)
+                cols[i] = storage.TblFindColReadOnly(tid, cname)
+                if cols[i] < 0 { return 0 }
+            }
+        }
+        if count == 0 { return 0 }
+        var ask = rlim
+        if !hasRlim && ask == 1024 { ask = 1024 }
+        return fastEmitIntRange(tid, wcid, loP.val, hiP.val, isGt, isLt, ask, hasRlim, cols[0..count], out)
     }
     let wval = fastNext(s, &mut cur, lit)
     if cur.eof || (!cur.quoted && (punctuation(wval[0]) || wire.PgwEq(wval, b"null"))) {

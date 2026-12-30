@@ -787,6 +787,13 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8,
     var supplied: [32]bool
     var pk: i64 = storage.TblRowCount(tid) as i64
     var found: bool = false
+    var vBuf: [4096]u8
+    var vOff: [32]usize
+    var vLen: [32]usize
+    var vInt: [32]i64
+    var vNull: [32]bool
+    var vUsed: usize = 0
+    var canFastRow = !legacy && storage.FtsCount() == 0
     for i in 0..count {
         if i > 0 && !take(s,b",") { fail StmtErr.Syntax; }
         let v = nextToken(s)
@@ -794,19 +801,38 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8,
         if v.len > storage.TBL_VAL_CAP { fail StmtErr.TooLong; }
         let isNull = !quoted && wire.PgwEq(v, b"null")
         var integer: i64 = 0
-        supplied[cols[i]] = true
-        if !legacy && !storage.SqlCellAllowed(storage.TblRequired(tid,cols[i]),true,isNull) { fail StmtErr.NotNull }
-        if !isNull { integer = checkValue(tid,cols[i],v)?; }
-        if cols[i] == primary {
+        let cid = cols[i]
+        supplied[cid] = true
+        if !legacy && !storage.SqlCellAllowed(storage.TblRequired(tid,cid),true,isNull) { fail StmtErr.NotNull }
+        if !isNull { integer = checkValue(tid,cid,v)?; }
+        if cid == primary {
             found = true
-            if storage.TblColPgOid(tid,cols[i]) == 20 { pk = integer; }
+            if storage.TblColPgOid(tid,cid) == 20 { pk = integer; }
             else { pk = storage.TxHashBytes(v) as i64; }
         }
+        if canFastRow {
+            if isNull {
+                vNull[cid] = true
+                vOff[cid] = vUsed
+                vLen[cid] = 0
+            } else if v.len <= storage.TBL_INLINE_CAP && vUsed + v.len <= vBuf.len {
+                vNull[cid] = false
+                vOff[cid] = vUsed
+                vLen[cid] = v.len
+                vInt[cid] = integer
+                vUsed = copyAt(vBuf, vUsed, v)
+                if storage.TblIsSerial(tid, cid) {
+                    storage.TblBumpSerial(tid, cid, integer)
+                }
+            } else {
+                canFastRow = false
+            }
+        }
     }
+    let totalCols = storage.TblColCount(tid)
     if !legacy {
-        for c in 0..32 {
+        for c in 0..totalCols {
             let cid = c as i32
-            if storage.TblColPgOid(tid,cid) == 0 { break }
             if !supplied[c] && (storage.TblIsSerial(tid,cid) || storage.TblHasDefault(tid,cid)) {
                 continue
             }
@@ -838,40 +864,88 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32, conflictMode: u8,
     }
     if row == -storage.TBL_ERR_FULL { fail DbErr.Full; }
     if row < 0 { fail StmtErr.Refused; }
-    if !legacy {
-        for c in 0..32 {
-            let cid = c as i32
-            if storage.TblColPgOid(tid,cid) == 0 { break }
+    if canFastRow {
+        for c in 0..totalCols {
             if !supplied[c] {
-                if storage.TblIsSerial(tid,cid) {
+                let cid = c as i32
+                if storage.TblIsSerial(tid, cid) {
                     var sv = pk
-                    if cid != primary { sv = storage.TblNextSerial(tid,cid) }
+                    if cid != primary { sv = storage.TblNextSerial(tid, cid) }
                     var sbuf: [24]u8
                     let sf = text.FormatI64(sv, sbuf) ?? b"1"
-                    setCell(row,cid,sf)?
-                } else if storage.TblHasDefault(tid,cid) {
-                    setCell(row,cid,storage.TblGetDefault(tid,cid))?
-                } else if storage.TblSetNull(row,cid) != 0 { fail StmtErr.Refused }
+                    if vUsed + sf.len <= vBuf.len && sf.len <= storage.TBL_INLINE_CAP {
+                        vNull[c] = false
+                        vOff[c] = vUsed
+                        vLen[c] = sf.len
+                        vInt[c] = sv
+                        vUsed = copyAt(vBuf, vUsed, sf)
+                    } else { canFastRow = false; break }
+                } else if storage.TblHasDefault(tid, cid) {
+                    let dv = storage.TblGetDefault(tid, cid)
+                    if vUsed + dv.len <= vBuf.len && dv.len <= storage.TBL_INLINE_CAP {
+                        if storage.TblColPgOid(tid, cid) == 20 {
+                            let dp = text.ParseInt(dv)
+                            if dp.err != 0 { canFastRow = false; break }
+                            vInt[c] = dp.val
+                        }
+                        vNull[c] = false
+                        vOff[c] = vUsed
+                        vLen[c] = dv.len
+                        vUsed = copyAt(vBuf, vUsed, dv)
+                    } else { canFastRow = false; break }
+                } else {
+                    vNull[c] = true
+                    vOff[c] = vUsed
+                    vLen[c] = 0
+                }
             }
         }
     }
-    cursor = start
-    for i in 0..count {
-        if i > 0 { take(s,b","); }
-        let v = nextToken(s)
-        if !quoted && wire.PgwEq(v, b"null") {
-            if legacy {
-                if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused }
-            } else if storage.TblSetNull(row,cols[i]) != 0 { fail StmtErr.Refused }
-        } else {
-            setCell(row,cols[i],v)?
-            if !legacy && storage.TblIsSerial(tid,cols[i]) {
-                let sv = text.ParseInt(v)
-                if sv.err == 0 { storage.TblBumpSerial(tid,cols[i],sv.val) }
-            }
+    var wroteFast = false
+    if canFastRow {
+        let rc = storage.TblSetRowInline(row, tid, totalCols, vBuf[0..vUsed], vOff[0..totalCols], vLen[0..totalCols], vInt[0..totalCols], vNull[0..totalCols])
+        if rc == 0 {
+            wroteFast = true
+        } else if rc == -storage.TBL_ERR_FULL {
+            fail DbErr.Full
         }
     }
-    if !take(s,b")") { fail StmtErr.Syntax }
+    if !wroteFast {
+        if !legacy {
+            for c in 0..32 {
+                let cid = c as i32
+                if storage.TblColPgOid(tid,cid) == 0 { break }
+                if !supplied[c] {
+                    if storage.TblIsSerial(tid,cid) {
+                        var sv = pk
+                        if cid != primary { sv = storage.TblNextSerial(tid,cid) }
+                        var sbuf: [24]u8
+                        let sf = text.FormatI64(sv, sbuf) ?? b"1"
+                        setCell(row,cid,sf)?
+                    } else if storage.TblHasDefault(tid,cid) {
+                        setCell(row,cid,storage.TblGetDefault(tid,cid))?
+                    } else if storage.TblSetNull(row,cid) != 0 { fail StmtErr.Refused }
+                }
+            }
+        }
+        cursor = start
+        for i in 0..count {
+            if i > 0 { take(s,b","); }
+            let v = nextToken(s)
+            if !quoted && wire.PgwEq(v, b"null") {
+                if legacy {
+                    if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused }
+                } else if storage.TblSetNull(row,cols[i]) != 0 { fail StmtErr.Refused }
+            } else {
+                setCell(row,cols[i],v)?
+                if !legacy && storage.TblIsSerial(tid,cols[i]) {
+                    let sv = text.ParseInt(v)
+                    if sv.err == 0 { storage.TblBumpSerial(tid,cols[i],sv.val) }
+                }
+            }
+        }
+        if !take(s,b")") { fail StmtErr.Syntax }
+    }
     if !legacy {
         if !storage.TblCheckUniqueRow(tid, row as usize) {
             if conflictMode == 1 {
@@ -1496,7 +1570,7 @@ func searchFast(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
     let k = number(nextToken(s))?
     if k == 0 || k > 64 { fail StmtErr.BadValue; }
     if !take(s,b",") { fail StmtErr.Syntax; }
-    let qsign = number(nextToken(s))?
+    var qsign = number(nextToken(s))?
     if !take(s,b",") || !take(s,b"[") { fail StmtErr.Syntax; }
     var n: usize = 0
     while true {
@@ -1507,6 +1581,13 @@ func searchFast(s: []u8, mut out: []mut u8) -> usize ! StmtErr {
     }
     if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
     if n == 32 {
+        if qsign == 0 {
+            var bits: u64 = 0
+            for i in 0..32 {
+                if lut[i] >= 0.0f32 { bits = bits | (1u64 << (i as u32)) }
+            }
+            qsign = bits
+        }
         while n > 0 {
             n = n-1
             let weight = lut[n]
