@@ -2061,7 +2061,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     if select {
         if take(s,b"version") {
             if !take(s,b"(") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
-            return single(out,b"version",b"DeltaDB 0.8.0 (pure Kuda)",true)
+            return single(out,b"version",b"DeltaDB 0.8.1 (pure Kuda)",true)
         }
         let mmRes = trySelectMultimodelTop(s,tx,explain,out)?
         if mmRes > 0 { return mmRes }
@@ -3029,7 +3029,7 @@ func serve(pg_addr: str, resp_addr: str, raft_addr: str) -> !void uses /net/tcp:
     let peer = listen(raft_addr)?
     let _lsn = db.commit_lsn
     let _data_dir = dataDir
-    println("DeltaDB 0.8.0 (pure Kuda) listening pg={pg_addr} resp={resp_addr} data={_data_dir} lsn={_lsn}")
+    println("DeltaDB 0.8.1 (pure Kuda) listening pg={pg_addr} resp={resp_addr} data={_data_dir} lsn={_lsn}")
     let lock = chan<u8>(1)
     lock <- 1
     let gate = chan<u8>(1)
