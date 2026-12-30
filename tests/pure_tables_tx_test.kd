@@ -367,5 +367,47 @@ func main() -> i32 {
     if wire.PgwEq(b"[",b"{") || !wire.PgwEq(b"pInG",b"Ping") { return 122 }
     let frames = verify_frames()
     if frames != 0 { return frames }
+    let bt = verify_btree()
+    if bt != 0 { return bt }
     return verify_pool()
+}
+
+func verify_btree() -> i32 {
+    storage.BTreeReset()
+    let t = storage.BTreeCreate()
+    if t < 0 { return 144 }
+    // Insert 20,000 keys in pseudo-random scrambled order.
+    var k: i64 = 1
+    for i in 0..20000 {
+        let key = ((i as i64) * 7919) % 20000
+        if !storage.BTreeInsert(t, key, i as u32) { return 145 }
+    }
+    if storage.BTreeCount(t) != 20000 { return 146 }
+    if storage.BTreeGetUnique(t, 0) != 0 || storage.BTreeGetUnique(t, 7919) != 1 || storage.BTreeGetUnique(t, 20001) != -1 { return 147 }
+    // Verify ASC & DESC range scans with skip/limit.
+    var out: [32]u32
+    let asc = storage.BTreeRange(t, 100, false, 110, true, true, true, false, 2, 5, out)
+    if asc != 5 { return 148 }
+    let desc = storage.BTreeRange(t, 0, false, 0, false, false, false, true, 0, 10, out)
+    if desc != 10 || out[0] != storage.BTreeGetUnique(t, 19999) as u32 { return 149 }
+    if storage.BTreeCountRange(t, 5000, false, 6000, true, true, true) != 1000 { return 150 }
+    // Delete every even key and verify count & lookup consistency.
+    for i in 0..20000 {
+        let key = ((i as i64) * 7919) % 20000
+        if (key & 1) == 0 {
+            if !storage.BTreeDelete(t, key, i as u32) { return 151 }
+        }
+    }
+    if storage.BTreeCount(t) != 10000 || storage.BTreeGetUnique(t, 0) != -1 || storage.BTreeGetUnique(t, 1) < 0 { return 152 }
+    if storage.BTreeCountRange(t, 5000, false, 6000, true, true, true) != 500 { return 153 }
+    // Delete remaining keys to verify leaf recycling & empty root collapse.
+    for i in 0..20000 {
+        let key = ((i as i64) * 7919) % 20000
+        if (key & 1) == 1 {
+            if !storage.BTreeDelete(t, key, i as u32) { return 154 }
+        }
+    }
+    if storage.BTreeCount(t) != 0 || storage.BTreeRange(t, 0, false, 0, false, false, false, false, 0, 10, out) != 0 { return 155 }
+    k = 0
+    return k as i32
 }

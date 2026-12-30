@@ -1293,10 +1293,45 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     cursor = suffix
     var n: usize = 0
     var filter: i32 = -1
+    var fastOrdered = false
     if take(s,b"where") {
         n = whereRows(s,tid)?
         filter = probeColumn
-    } else { n = storage.TblScan(tid,queryRows); }
+    } else if !distinct && !counting && !explain && take(s,b"order") && take(s,b"by") {
+        let obTok = nextToken(s)
+        let obName = stripQual(obTok)
+        let obCol = storage.TblFindCol(tid, obName)
+        let desc = take(s,b"desc")
+        if !desc { take(s,b"asc") }
+        let okNulls = !take(s,b"nulls")
+        if okNulls && obCol >= 0 && (obTok.len == obName.len || storage.TblFind(obTok[0..obTok.len-obName.len-1]) == tid) &&
+            storage.TblRequired(tid,obCol) && storage.TblFindIntTree(tid,obCol) >= 0 && take(s,b"limit") && !take(s,b"all") {
+            let limTok = nextToken(s)
+            let limParsed = text.ParseInt(limTok)
+            var skip: usize = 0
+            var okOff = true
+            if take(s,b"offset") {
+                let offParsed = text.ParseInt(nextToken(s))
+                if offParsed.err != 0 || offParsed.val < 0 { okOff = false }
+                else { skip = offParsed.val as usize }
+            }
+            if okOff && limParsed.err == 0 && limParsed.val >= 0 && limParsed.val <= (queryRows.len as i64) && done(s) {
+                let got = storage.TblSelectOrderedLimit(tid,obCol,desc,skip,limParsed.val as usize,queryRows)
+                if got >= 0 {
+                    n = got as usize
+                    for i in 0..n { positions[i] = i as u32 }
+                    fastOrdered = true
+                }
+            }
+        }
+        if !fastOrdered {
+            cursor = suffix
+            n = storage.TblScan(tid,queryRows)
+        }
+    } else {
+        cursor = suffix
+        n = storage.TblScan(tid,queryRows)
+    }
     if distinct { n = distinctRows(tid,cols[0..count],n)? }
     if counting {
         if take(s,b"order") { fail StmtErr.Syntax }
@@ -1304,7 +1339,9 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
         if !explain { return countReply(out,star,cols[0],n,visible != 0)? }
         return single(out,b"QUERY PLAN",b"Aggregate",true)
     }
-    n = orderRows(s,tid,-1,n)?
+    if !fastOrdered {
+        n = orderRows(s,tid,-1,n)?
+    }
     if explain {
         var plan: [256]u8
         if filter == -2 { return single(out,b"QUERY PLAN",b"Integer Range Scan",true) }

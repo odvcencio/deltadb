@@ -144,7 +144,7 @@ func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
     if !fastTake(s, &mut cur, b"select", lit) {
         return 0
     }
-    // 1. SELECT COUNT(*) FROM <table> [;]
+    // 1. SELECT COUNT(*) FROM <table> [WHERE <int_idx_col> (>|>=|<|<=) A [AND <col> (<|<=|>|>=) B]] [;]
     let afterSelect = cur.pos
     if fastTake(s, &mut cur, b"count", lit) {
         if !fastTake(s, &mut cur, b"(", lit) || !fastTake(s, &mut cur, b"*", lit) || !fastTake(s, &mut cur, b")", lit) {
@@ -158,10 +158,58 @@ func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
             return 0
         }
         let tid = storage.TblFindReadOnly(tname)
-        if tid < 0 || !fastDone(s, &mut cur, lit) {
+        if tid < 0 {
             return 0
         }
-        let cnt = storage.TblRowCount(tid) as u64
+        var cnt: u64 = 0
+        if fastTake(s, &mut cur, b"where", lit) {
+            let colTok = fastNext(s, &mut cur, lit)
+            if cur.eof || cur.quoted || punctuation(colTok[0]) { return 0 }
+            let cid = storage.TblFindColReadOnly(tid, colTok)
+            if cid < 0 || storage.TblFindIntTree(tid, cid) < 0 || !storage.TblRequired(tid, cid) { return 0 }
+            var lo: i64 = -9223372036854775807i64 - 1
+            var hi: i64 = 9223372036854775807i64
+            var openLo = false
+            var openHi = false
+            var hasLo = false
+            var hasHi = false
+            var termsParsed: usize = 0
+            while termsParsed < 2 {
+                var op: u8 = 0
+                if fastTake(s, &mut cur, b">=", lit) { op = 1 }
+                else if fastTake(s, &mut cur, b">", lit) { op = 2 }
+                else if fastTake(s, &mut cur, b"<=", lit) { op = 3 }
+                else if fastTake(s, &mut cur, b"<", lit) { op = 4 }
+                else { return 0 }
+                let vtok = fastNext(s, &mut cur, lit)
+                let vp = text.ParseInt(vtok)
+                if cur.eof || cur.quoted || vp.err != 0 { return 0 }
+                if op == 1 || op == 2 {
+                    if hasLo { return 0 }
+                    lo = vp.val
+                    openLo = op == 2
+                    hasLo = true
+                } else {
+                    if hasHi { return 0 }
+                    hi = vp.val
+                    openHi = op == 4
+                    hasHi = true
+                }
+                termsParsed += 1
+                if !fastTake(s, &mut cur, b"and", lit) { break }
+                let colTok2 = fastNext(s, &mut cur, lit)
+                if cur.eof || cur.quoted || storage.TblFindColReadOnly(tid, colTok2) != cid { return 0 }
+            }
+            if !fastDone(s, &mut cur, lit) { return 0 }
+            let counted = storage.TblCountIntRange(tid, cid, lo, openLo, hi, openHi)
+            if counted < 0 { return 0 }
+            cnt = counted as u64
+        } else {
+            if !fastDone(s, &mut cur, lit) {
+                return 0
+            }
+            cnt = storage.TblRowCount(tid) as u64
+        }
         if out.len < 128 {
             return 0
         }
@@ -228,6 +276,50 @@ func pgFastRead(raw: []u8, mut out: []mut u8) -> usize uses /clock:ro {
     let tid = storage.TblFindReadOnly(tname)
     if tid < 0 {
         return 0
+    }
+    // 5. SELECT <cols | *> FROM <table> ORDER BY <int_idx_not_null_col> [ASC|DESC] LIMIT K [OFFSET O] [;]
+    if fastTake(s, &mut cur, b"order", lit) {
+        if !fastTake(s, &mut cur, b"by", lit) { return 0 }
+        let obTok = fastNext(s, &mut cur, lit)
+        if cur.eof || cur.quoted || punctuation(obTok[0]) { return 0 }
+        let obCid = storage.TblFindColReadOnly(tid, obTok)
+        if obCid < 0 || !storage.TblRequired(tid, obCid) || storage.TblFindIntTree(tid, obCid) < 0 { return 0 }
+        let desc = fastTake(s, &mut cur, b"desc", lit)
+        if !desc { fastTake(s, &mut cur, b"asc", lit) }
+        if !fastTake(s, &mut cur, b"limit", lit) { return 0 }
+        let ltok = fastNext(s, &mut cur, lit)
+        let lp = text.ParseInt(ltok)
+        if cur.eof || cur.quoted || lp.err != 0 || lp.val < 0 || lp.val > 64 { return 0 }
+        var skip: usize = 0
+        if fastTake(s, &mut cur, b"offset", lit) {
+            let otok = fastNext(s, &mut cur, lit)
+            let op = text.ParseInt(otok)
+            if cur.eof || cur.quoted || op.err != 0 || op.val < 0 { return 0 }
+            skip = op.val as usize
+        }
+        if !fastDone(s, &mut cur, lit) { return 0 }
+        var cols: [32]i32
+        var pcur: FastCur
+        pcur.pos = projStart
+        if star {
+            count = 0
+            while count < 32 && storage.TblColPgOid(tid, count as i32) != 0 {
+                cols[count] = count as i32
+                count += 1
+            }
+        } else {
+            for i in 0..count {
+                if i > 0 { fastTake(s, &mut pcur, b",", lit) }
+                let cname = fastNext(s, &mut pcur, lit)
+                cols[i] = storage.TblFindColReadOnly(tid, cname)
+                if cols[i] < 0 { return 0 }
+            }
+        }
+        if count == 0 { return 0 }
+        var rows: [64]u32
+        let got = storage.TblSelectOrderedLimit(tid, obCid, desc, skip, lp.val as usize, rows[0..64])
+        if got < 0 { return 0 }
+        return fastEmitRows(tid, cols[0..count], rows[0..got as usize], out)
     }
     if !fastTake(s, &mut cur, b"where", lit) {
         return 0

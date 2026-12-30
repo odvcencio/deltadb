@@ -1,0 +1,658 @@
+// Cache-friendly order-64 doubly-linked B+ tree keyed by unique (i64, u32).
+// Handles both unique INT primary keys and duplicate INT secondary indexes.
+// All read functions (BTreeGetUnique, BTreeRange, BTreeCountRange) touch zero
+// mutable globals and are safe to execute concurrently under beginRead.
+pkg storage
+
+const (
+    BT_MAX_TREES: usize = 32
+    BT_ORDER: usize = 64
+    BT_CHILD_CAP: usize = 65
+    BT_MAX_LEAVES: usize = 56000
+    BT_MAX_INTERNALS: usize = 2048
+)
+
+struct BTreePool {
+    // Leaf nodes (1-based IDs; 0 means none).
+    l_keys: [3584000]i64,
+    l_rows: [3584000]u32,
+    l_count: [56000]u16,
+    l_next: [56000]u32,
+    l_prev: [56000]u32,
+    l_free: [56000]u32,
+    l_used: usize,
+    l_free_count: usize,
+
+    // Internal nodes (1-based IDs; 0 means none).
+    i_keys: [131072]i64,
+    i_rows: [131072]u32,
+    i_child: [133120]u32,
+    i_count: [2048]u16,
+    i_leaf_parent: [2048]bool,
+    i_free: [2048]u32,
+    i_used: usize,
+    i_free_count: usize,
+
+    // Per-tree metadata.
+    used: [32]bool,
+    root: [32]u32,
+    root_is_leaf: [32]bool,
+    first_leaf: [32]u32,
+    last_leaf: [32]u32,
+    count: [32]u32,
+}
+
+var btrees: BTreePool
+
+func BTreeReset() {
+    btrees.l_used = 0
+    btrees.l_free_count = 0
+    btrees.i_used = 0
+    btrees.i_free_count = 0
+    for t in 0..BT_MAX_TREES {
+        btrees.used[t] = false
+        btrees.root[t] = 0
+        btrees.root_is_leaf[t] = true
+        btrees.first_leaf[t] = 0
+        btrees.last_leaf[t] = 0
+        btrees.count[t] = 0
+    }
+}
+
+func BTreeCreate() -> i32 {
+    for t in 0..BT_MAX_TREES {
+        if !btrees.used[t] {
+            btrees.used[t] = true
+            btrees.root[t] = 0
+            btrees.root_is_leaf[t] = true
+            btrees.first_leaf[t] = 0
+            btrees.last_leaf[t] = 0
+            btrees.count[t] = 0
+            return t as i32
+        }
+    }
+    return -1
+}
+
+func btAllocLeaf() -> u32 {
+    var idx: usize = 0
+    if btrees.l_free_count > 0 {
+        btrees.l_free_count -= 1
+        idx = btrees.l_free[btrees.l_free_count] as usize
+    } else {
+        if btrees.l_used >= BT_MAX_LEAVES {
+            return 0
+        }
+        idx = btrees.l_used
+        btrees.l_used += 1
+    }
+    btrees.l_count[idx] = 0
+    btrees.l_next[idx] = 0
+    btrees.l_prev[idx] = 0
+    return (idx + 1) as u32
+}
+
+func btFreeLeaf(id: u32) {
+    if id == 0 { return }
+    btrees.l_free[btrees.l_free_count] = id - 1
+    btrees.l_free_count += 1
+}
+
+func btAllocInternal(leafParent: bool) -> u32 {
+    var idx: usize = 0
+    if btrees.i_free_count > 0 {
+        btrees.i_free_count -= 1
+        idx = btrees.i_free[btrees.i_free_count] as usize
+    } else {
+        if btrees.i_used >= BT_MAX_INTERNALS {
+            return 0
+        }
+        idx = btrees.i_used
+        btrees.i_used += 1
+    }
+    btrees.i_count[idx] = 0
+    btrees.i_leaf_parent[idx] = leafParent
+    return (idx + 1) as u32
+}
+
+func btFreeInternal(id: u32) {
+    if id == 0 { return }
+    btrees.i_free[btrees.i_free_count] = id - 1
+    btrees.i_free_count += 1
+}
+
+func BTreeDrop(tree: i32) {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return }
+    let t = tree as usize
+    // Free all leaves via the doubly-linked list.
+    var lf = btrees.first_leaf[t]
+    while lf != 0 {
+        let next = btrees.l_next[lf - 1]
+        btFreeLeaf(lf)
+        lf = next
+    }
+    // Free all internal nodes via iterative DFS stack.
+    if btrees.root[t] != 0 && !btrees.root_is_leaf[t] {
+        var stack: [2048]u32
+        var sp: usize = 0
+        stack[sp] = btrees.root[t]
+        sp += 1
+        while sp > 0 {
+            sp -= 1
+            let nid = stack[sp]
+            let idx = (nid - 1) as usize
+            if !btrees.i_leaf_parent[idx] {
+                let n = btrees.i_count[idx] as usize
+                let cbase = idx * BT_CHILD_CAP
+                for j in 0..n + 1 {
+                    if sp < stack.len {
+                        stack[sp] = btrees.i_child[cbase + j]
+                        sp += 1
+                    }
+                }
+            }
+            btFreeInternal(nid)
+        }
+    }
+    btrees.used[t] = false
+    btrees.root[t] = 0
+    btrees.root_is_leaf[t] = true
+    btrees.first_leaf[t] = 0
+    btrees.last_leaf[t] = 0
+    btrees.count[t] = 0
+}
+
+func btClear(tree: i32) {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return }
+    let t = tree as usize
+    BTreeDrop(tree)
+    btrees.used[t] = true
+}
+
+func btLess(k1: i64, r1: u32, k2: i64, r2: u32) -> bool {
+    return k1 < k2 || (k1 == k2 && r1 < r2)
+}
+
+// First index j in 0..n where (keys[j], rows[j]) >= (key, row).
+func btLeafLowerBound(leafIdx: usize, key: i64, row: u32) -> usize {
+    let base = leafIdx * BT_ORDER
+    var lo: usize = 0
+    var hi: usize = btrees.l_count[leafIdx] as usize
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let mk = btrees.l_keys[base + mid]
+        let mr = btrees.l_rows[base + mid]
+        if btLess(mk, mr, key, row) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// First child slot j in 0..n where (key, row) < (sep_k[j], sep_r[j]), else n.
+func btInternalChildIdx(intIdx: usize, key: i64, row: u32) -> usize {
+    let base = intIdx * BT_ORDER
+    var lo: usize = 0
+    var hi: usize = btrees.i_count[intIdx] as usize
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let mk = btrees.i_keys[base + mid]
+        let mr = btrees.i_rows[base + mid]
+        if btLess(key, row, mk, mr) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    return lo
+}
+
+// Pure read-only descent returning 1-based leaf ID (or 0 if tree empty).
+func btFindLeaf(t: usize, key: i64, row: u32) -> u32 {
+    var cur = btrees.root[t]
+    if cur == 0 { return 0 }
+    if btrees.root_is_leaf[t] { return cur }
+    while true {
+        let idx = (cur - 1) as usize
+        let slot = btInternalChildIdx(idx, key, row)
+        let child = btrees.i_child[idx * BT_CHILD_CAP + slot]
+        if btrees.i_leaf_parent[idx] {
+            return child
+        }
+        cur = child
+    }
+    return 0
+}
+
+func BTreeCount(tree: i32) -> u32 {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return 0 }
+    return btrees.count[tree]
+}
+
+// Insert unique (key, row). Returns false only if node pool exhausted.
+func BTreeInsert(tree: i32, key: i64, row: u32) -> bool {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return false }
+    let t = tree as usize
+    if btrees.root[t] == 0 {
+        let lf = btAllocLeaf()
+        if lf == 0 { return false }
+        let idx = (lf - 1) as usize
+        let base = idx * BT_ORDER
+        btrees.l_keys[base] = key
+        btrees.l_rows[base] = row
+        btrees.l_count[idx] = 1
+        btrees.root[t] = lf
+        btrees.root_is_leaf[t] = true
+        btrees.first_leaf[t] = lf
+        btrees.last_leaf[t] = lf
+        btrees.count[t] = 1
+        return true
+    }
+
+    var pathNode: [16]u32
+    var pathSlot: [16]usize
+    var depth: usize = 0
+    var cur = btrees.root[t]
+    if !btrees.root_is_leaf[t] {
+        while true {
+            let idx = (cur - 1) as usize
+            let slot = btInternalChildIdx(idx, key, row)
+            pathNode[depth] = cur
+            pathSlot[depth] = slot
+            depth += 1
+            let child = btrees.i_child[idx * BT_CHILD_CAP + slot]
+            if btrees.i_leaf_parent[idx] {
+                cur = child
+                break
+            }
+            cur = child
+        }
+    }
+
+    let lidx = (cur - 1) as usize
+    let lbase = lidx * BT_ORDER
+    let n = btrees.l_count[lidx] as usize
+    let pos = btLeafLowerBound(lidx, key, row)
+    if pos < n && btrees.l_keys[lbase + pos] == key && btrees.l_rows[lbase + pos] == row {
+        return true
+    }
+
+    if n < BT_ORDER {
+        var j = n
+        while j > pos {
+            btrees.l_keys[lbase + j] = btrees.l_keys[lbase + j - 1]
+            btrees.l_rows[lbase + j] = btrees.l_rows[lbase + j - 1]
+            j -= 1
+        }
+        btrees.l_keys[lbase + pos] = key
+        btrees.l_rows[lbase + pos] = row
+        btrees.l_count[lidx] = (n + 1) as u16
+        btrees.count[t] += 1
+        return true
+    }
+
+    // Split full leaf via 65-element stack buffer.
+    let rightId = btAllocLeaf()
+    if rightId == 0 { return false }
+    let ridx = (rightId - 1) as usize
+    let rbase = ridx * BT_ORDER
+    var tmpK: [65]i64
+    var tmpR: [65]u32
+    for j in 0..pos {
+        tmpK[j] = btrees.l_keys[lbase + j]
+        tmpR[j] = btrees.l_rows[lbase + j]
+    }
+    tmpK[pos] = key
+    tmpR[pos] = row
+    for j in pos..n {
+        tmpK[j + 1] = btrees.l_keys[lbase + j]
+        tmpR[j + 1] = btrees.l_rows[lbase + j]
+    }
+    let total = n + 1
+    let mid = total >> 1
+    for j in 0..mid {
+        btrees.l_keys[lbase + j] = tmpK[j]
+        btrees.l_rows[lbase + j] = tmpR[j]
+    }
+    btrees.l_count[lidx] = mid as u16
+    for j in mid..total {
+        btrees.l_keys[rbase + j - mid] = tmpK[j]
+        btrees.l_rows[rbase + j - mid] = tmpR[j]
+    }
+    btrees.l_count[ridx] = (total - mid) as u16
+    // Splice into doubly-linked leaf list.
+    let oldNext = btrees.l_next[lidx]
+    btrees.l_next[ridx] = oldNext
+    btrees.l_prev[ridx] = cur
+    btrees.l_next[lidx] = rightId
+    if oldNext != 0 {
+        btrees.l_prev[oldNext - 1] = rightId
+    } else {
+        btrees.last_leaf[t] = rightId
+    }
+    btrees.count[t] += 1
+
+    // Propagate separator up the path.
+    var upKey = btrees.l_keys[rbase]
+    var upRow = btrees.l_rows[rbase]
+    var upChild = rightId
+    var leftChild = cur
+    var childIsLeaf = true
+
+    while depth > 0 {
+        depth -= 1
+        let pid = pathNode[depth]
+        let pslot = pathSlot[depth]
+        let pidx = (pid - 1) as usize
+        let pbase = pidx * BT_ORDER
+        let cbase = pidx * BT_CHILD_CAP
+        let pn = btrees.i_count[pidx] as usize
+        if pn < BT_ORDER {
+            var j = pn
+            while j > pslot {
+                btrees.i_keys[pbase + j] = btrees.i_keys[pbase + j - 1]
+                btrees.i_rows[pbase + j] = btrees.i_rows[pbase + j - 1]
+                btrees.i_child[cbase + j + 1] = btrees.i_child[cbase + j]
+                j -= 1
+            }
+            btrees.i_keys[pbase + pslot] = upKey
+            btrees.i_rows[pbase + pslot] = upRow
+            btrees.i_child[cbase + pslot + 1] = upChild
+            btrees.i_count[pidx] = (pn + 1) as u16
+            return true
+        }
+        // Split full internal node.
+        let rIntId = btAllocInternal(btrees.i_leaf_parent[pidx])
+        if rIntId == 0 { return false }
+        let riidx = (rIntId - 1) as usize
+        let ribase = riidx * BT_ORDER
+        let ricbase = riidx * BT_CHILD_CAP
+        var ik: [65]i64
+        var ir: [65]u32
+        var ic: [66]u32
+        for j in 0..pslot {
+            ik[j] = btrees.i_keys[pbase + j]
+            ir[j] = btrees.i_rows[pbase + j]
+        }
+        ik[pslot] = upKey
+        ir[pslot] = upRow
+        for j in pslot..pn {
+            ik[j + 1] = btrees.i_keys[pbase + j]
+            ir[j + 1] = btrees.i_rows[pbase + j]
+        }
+        for j in 0..pslot + 1 {
+            ic[j] = btrees.i_child[cbase + j]
+        }
+        ic[pslot + 1] = upChild
+        for j in pslot + 1..pn + 1 {
+            ic[j + 1] = btrees.i_child[cbase + j]
+        }
+        let itot = pn + 1
+        let imid = itot >> 1
+        for j in 0..imid {
+            btrees.i_keys[pbase + j] = ik[j]
+            btrees.i_rows[pbase + j] = ir[j]
+            btrees.i_child[cbase + j] = ic[j]
+        }
+        btrees.i_child[cbase + imid] = ic[imid]
+        btrees.i_count[pidx] = imid as u16
+
+        let promoKey = ik[imid]
+        let promoRow = ir[imid]
+        let rcount = itot - imid - 1
+        for j in 0..rcount {
+            btrees.i_keys[ribase + j] = ik[imid + 1 + j]
+            btrees.i_rows[ribase + j] = ir[imid + 1 + j]
+            btrees.i_child[ricbase + j] = ic[imid + 1 + j]
+        }
+        btrees.i_child[ricbase + rcount] = ic[itot]
+        btrees.i_count[riidx] = rcount as u16
+
+        upKey = promoKey
+        upRow = promoRow
+        upChild = rIntId
+        leftChild = pid
+        childIsLeaf = false
+    }
+
+    // Root split: allocate new internal root.
+    let newRoot = btAllocInternal(childIsLeaf)
+    if newRoot == 0 { return false }
+    let rni = (newRoot - 1) as usize
+    btrees.i_keys[rni * BT_ORDER] = upKey
+    btrees.i_rows[rni * BT_ORDER] = upRow
+    btrees.i_child[rni * BT_CHILD_CAP] = leftChild
+    btrees.i_child[rni * BT_CHILD_CAP + 1] = upChild
+    btrees.i_count[rni] = 1
+    btrees.root[t] = newRoot
+    btrees.root_is_leaf[t] = false
+    return true
+}
+
+func BTreeDelete(tree: i32, key: i64, row: u32) -> bool {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return false }
+    let t = tree as usize
+    if btrees.root[t] == 0 { return false }
+    var pathNode: [16]u32
+    var pathSlot: [16]usize
+    var depth: usize = 0
+    var cur = btrees.root[t]
+    if !btrees.root_is_leaf[t] {
+        while true {
+            let idx = (cur - 1) as usize
+            let slot = btInternalChildIdx(idx, key, row)
+            pathNode[depth] = cur
+            pathSlot[depth] = slot
+            depth += 1
+            let child = btrees.i_child[idx * BT_CHILD_CAP + slot]
+            if btrees.i_leaf_parent[idx] {
+                cur = child
+                break
+            }
+            cur = child
+        }
+    }
+    let lidx = (cur - 1) as usize
+    let lbase = lidx * BT_ORDER
+    let n = btrees.l_count[lidx] as usize
+    let pos = btLeafLowerBound(lidx, key, row)
+    if pos >= n || btrees.l_keys[lbase + pos] != key || btrees.l_rows[lbase + pos] != row {
+        return false
+    }
+    for j in pos..n - 1 {
+        btrees.l_keys[lbase + j] = btrees.l_keys[lbase + j + 1]
+        btrees.l_rows[lbase + j] = btrees.l_rows[lbase + j + 1]
+    }
+    btrees.l_count[lidx] = (n - 1) as u16
+    btrees.count[t] -= 1
+    if n > 1 { return true }
+
+    // Leaf is now empty: unlink and recycle it.
+    let prev = btrees.l_prev[lidx]
+    let next = btrees.l_next[lidx]
+    if prev != 0 { btrees.l_next[prev - 1] = next } else { btrees.first_leaf[t] = next }
+    if next != 0 { btrees.l_prev[next - 1] = prev } else { btrees.last_leaf[t] = prev }
+    btFreeLeaf(cur)
+
+    if depth == 0 {
+        btrees.root[t] = 0
+        btrees.root_is_leaf[t] = true
+        return true
+    }
+
+    // Remove empty child pointer from parent chain, collapsing single-child root.
+    while depth > 0 {
+        depth -= 1
+        let pid = pathNode[depth]
+        let pslot = pathSlot[depth]
+        let pidx = (pid - 1) as usize
+        let pbase = pidx * BT_ORDER
+        let cbase = pidx * BT_CHILD_CAP
+        let pn = btrees.i_count[pidx] as usize
+        if pn == 0 {
+            btFreeInternal(pid)
+            if depth == 0 {
+                btrees.root[t] = 0
+                btrees.root_is_leaf[t] = true
+                return true
+            }
+            continue
+        }
+        if pslot == 0 {
+            for j in 0..pn - 1 {
+                btrees.i_keys[pbase + j] = btrees.i_keys[pbase + j + 1]
+                btrees.i_rows[pbase + j] = btrees.i_rows[pbase + j + 1]
+            }
+            for j in 0..pn {
+                btrees.i_child[cbase + j] = btrees.i_child[cbase + j + 1]
+            }
+        } else {
+            for j in pslot - 1..pn - 1 {
+                btrees.i_keys[pbase + j] = btrees.i_keys[pbase + j + 1]
+                btrees.i_rows[pbase + j] = btrees.i_rows[pbase + j + 1]
+            }
+            for j in pslot..pn {
+                btrees.i_child[cbase + j] = btrees.i_child[cbase + j + 1]
+            }
+        }
+        btrees.i_count[pidx] = (pn - 1) as u16
+        if pn == 1 && depth == 0 {
+            let only = btrees.i_child[cbase]
+            let isLeaf = btrees.i_leaf_parent[pidx]
+            btFreeInternal(pid)
+            btrees.root[t] = only
+            btrees.root_is_leaf[t] = isLeaf
+        }
+        return true
+    }
+    return true
+}
+
+// Pure read-only unique key lookup. Returns row ID or -1.
+func BTreeGetUnique(tree: i32, key: i64) -> i32 {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return -1 }
+    let t = tree as usize
+    var lf = btFindLeaf(t, key, 0)
+    if lf == 0 { return -1 }
+    let idx = (lf - 1) as usize
+    let base = idx * BT_ORDER
+    let n = btrees.l_count[idx] as usize
+    let pos = btLeafLowerBound(idx, key, 0)
+    if pos < n && btrees.l_keys[base + pos] == key {
+        return btrees.l_rows[base + pos] as i32
+    }
+    if pos == n && btrees.l_next[idx] != 0 {
+        let nx = (btrees.l_next[idx] - 1) as usize
+        if btrees.l_count[nx] > 0 && btrees.l_keys[nx * BT_ORDER] == key {
+            return btrees.l_rows[nx * BT_ORDER] as i32
+        }
+    }
+    return -1
+}
+
+// Pure read-only range/ordered scan over doubly-linked leaves.
+// Zero mutable globals touched — safe under beginRead.
+func BTreeRange(tree: i32, lo: i64, openLo: bool, hi: i64, openHi: bool, hasLo: bool, hasHi: bool, desc: bool, skip: usize, limit: usize, mut out: []mut u32) -> usize {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] || out.len == 0 { return 0 }
+    let t = tree as usize
+    if btrees.root[t] == 0 { return 0 }
+    var cap = out.len
+    if limit > 0 && limit < cap { cap = limit }
+    var skipped: usize = 0
+    var emitted: usize = 0
+
+    if !desc {
+        var lf = btrees.first_leaf[t]
+        var pos: usize = 0
+        if hasLo {
+            lf = btFindLeaf(t, lo, 0)
+            if lf == 0 { return 0 }
+            pos = btLeafLowerBound((lf - 1) as usize, lo, 0)
+        }
+        while lf != 0 && emitted < cap {
+            let idx = (lf - 1) as usize
+            let base = idx * BT_ORDER
+            let n = btrees.l_count[idx] as usize
+            while pos < n && emitted < cap {
+                let k = btrees.l_keys[base + pos]
+                if hasHi && (k > hi || (openHi && k == hi)) { return emitted }
+                if !hasLo || k > lo || (!openLo && k == lo) {
+                    if skipped < skip {
+                        skipped += 1
+                    } else {
+                        out[emitted] = btrees.l_rows[base + pos]
+                        emitted += 1
+                    }
+                }
+                pos += 1
+            }
+            lf = btrees.l_next[idx]
+            pos = 0
+        }
+        return emitted
+    }
+
+    // Descending scan via prev leaf pointers.
+    var lf = btrees.last_leaf[t]
+    if lf == 0 { return 0 }
+    var pos: usize = btrees.l_count[lf - 1] as usize
+    if hasHi {
+        lf = btFindLeaf(t, hi, 0xffffffffu32)
+        if lf == 0 { return 0 }
+        pos = btLeafLowerBound((lf - 1) as usize, hi, 0xffffffffu32)
+    }
+    while lf != 0 && emitted < cap {
+        let idx = (lf - 1) as usize
+        let base = idx * BT_ORDER
+        while pos > 0 && emitted < cap {
+            pos -= 1
+            let k = btrees.l_keys[base + pos]
+            if hasLo && (k < lo || (openLo && k == lo)) { return emitted }
+            if !hasHi || k < hi || (!openHi && k == hi) {
+                if skipped < skip {
+                    skipped += 1
+                } else {
+                    out[emitted] = btrees.l_rows[base + pos]
+                    emitted += 1
+                }
+            }
+        }
+        lf = btrees.l_prev[idx]
+        if lf != 0 { pos = btrees.l_count[lf - 1] as usize }
+    }
+    return emitted
+}
+
+// Pure read-only range counter with zero output buffer allocation.
+func BTreeCountRange(tree: i32, lo: i64, openLo: bool, hi: i64, openHi: bool, hasLo: bool, hasHi: bool) -> u64 {
+    if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return 0 }
+    let t = tree as usize
+    if btrees.root[t] == 0 { return 0 }
+    if !hasLo && !hasHi { return btrees.count[t] as u64 }
+    var lf = btrees.first_leaf[t]
+    var pos: usize = 0
+    if hasLo {
+        lf = btFindLeaf(t, lo, 0)
+        if lf == 0 { return 0 }
+        pos = btLeafLowerBound((lf - 1) as usize, lo, 0)
+    }
+    var hits: u64 = 0
+    while lf != 0 {
+        let idx = (lf - 1) as usize
+        let base = idx * BT_ORDER
+        let n = btrees.l_count[idx] as usize
+        while pos < n {
+            let k = btrees.l_keys[base + pos]
+            if hasHi && (k > hi || (openHi && k == hi)) { return hits }
+            if !hasLo || k > lo || (!openLo && k == lo) {
+                hits += 1
+            }
+            pos += 1
+        }
+        lf = btrees.l_next[idx]
+        pos = 0
+    }
+    return hits
+}
