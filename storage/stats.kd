@@ -1,0 +1,114 @@
+// Live per-table column statistics for cost-based join & hybrid planning.
+pkg storage
+
+import std.text
+
+struct TblStats {
+    row_count: u32,
+    col_min: [32]i64,
+    col_max: [32]i64,
+    col_nulls: [32]u32,
+    col_ndv: [32]u32,
+    analyzed: bool,
+}
+
+var g_stats: [16]TblStats
+var g_ndv_bits: [512]u64 // 32 columns * 1024 bits (16 u64s each)
+
+func statsReset() {
+    for t in 0..TBL_MAX_TABLES {
+        g_stats[t].row_count = 0
+        g_stats[t].analyzed = false
+        for c in 0..TBL_MAX_COLS {
+            g_stats[t].col_min[c] = 0
+            g_stats[t].col_max[c] = 0
+            g_stats[t].col_nulls[c] = 0
+            g_stats[t].col_ndv[c] = 0
+        }
+    }
+}
+
+func TblAnalyze(tid: i32) -> bool {
+    if !tbl_valid(tid) { return false }
+    let t = tid as usize
+    let ncols = g_tbl.cols[t] as usize
+    for i in 0..512 { g_ndv_bits[i] = 0 }
+    var has_val: [32]bool
+    var mins: [32]i64
+    var maxs: [32]i64
+    var nulls: [32]u32
+    var rows: u32 = 0
+    for r in 0..g_tbl.limit {
+        if !tbl_live(r, tid) { continue }
+        rows += 1
+        for c in 0..ncols {
+            if TblIsNull(r as i32, c as i32) {
+                nulls[c] += 1
+                continue
+            }
+            let cell = tbl_cell(r, c)
+            let h = TxHashBytes(cell)
+            let bitIdx = (h & 1023) as usize
+            g_ndv_bits[c * 16 + (bitIdx >> 6)] |= (1u64 << (bitIdx & 63))
+            if g_tbl.types[t * 32 + c] == COL_INT {
+                var v: i64 = 0
+                if c < 4 && (g_tbl.decoded[r] & (1u32 << (c as u32))) != 0 {
+                    v = g_tbl.row_number[r * 4 + c]
+                } else {
+                    v = text.ParseInt(cell) ?? 0i64
+                }
+                if !has_val[c] {
+                    mins[c] = v
+                    maxs[c] = v
+                    has_val[c] = true
+                } else {
+                    if v < mins[c] { mins[c] = v }
+                    if v > maxs[c] { maxs[c] = v }
+                }
+            }
+        }
+    }
+    g_stats[t].row_count = rows
+    for c in 0..ncols {
+        g_stats[t].col_min[c] = mins[c]
+        g_stats[t].col_max[c] = maxs[c]
+        g_stats[t].col_nulls[c] = nulls[c]
+        var setBits: u32 = 0
+        for w in 0..16 {
+            var x = g_ndv_bits[c * 16 + w]
+            while x != 0 {
+                x = x & (x - 1)
+                setBits += 1
+            }
+        }
+        // Linear-counting NDV estimator from 1024-bit bitmap.
+        var ndv = setBits
+        if setBits == 1024 {
+            ndv = rows
+        } else if setBits > 0 && rows > setBits {
+            let empty = 1024 - setBits
+            ndv = setBits + (setBits * (1024 - empty)) / (empty + 1)
+            if ndv > rows { ndv = rows }
+        }
+        g_stats[t].col_ndv[c] = ndv
+    }
+    g_stats[t].analyzed = true
+    return true
+}
+
+func TblStatsRowCount(tid: i32) -> u32 {
+    if !tbl_valid(tid) { return 0 }
+    if g_stats[tid].analyzed { return g_stats[tid].row_count }
+    return g_tbl.counts[tid]
+}
+
+func TblStatsEstimateEq(tid: i32, cid: i32) -> u32 {
+    if !tbl_column(tid, cid) { return 0 }
+    let rc = TblStatsRowCount(tid)
+    if !g_stats[tid].analyzed { return rc }
+    var ndv = g_stats[tid].col_ndv[cid]
+    if ndv == 0 { return 1 }
+    let est = rc / ndv
+    if est == 0 { return 1 }
+    return est
+}

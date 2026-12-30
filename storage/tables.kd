@@ -215,6 +215,7 @@ func TblReset() {
     resetPages()
     blobReset()
     BTreeReset()
+    statsReset()
     for i in 0..TBL_MAX_TABLES { g_tbl.pk_tree[i] = -1 }
     for i in 0..TBL_IDX_MAX { g_tbl.idx_tree[i] = -1 }
 }

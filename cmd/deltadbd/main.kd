@@ -60,8 +60,8 @@ var (
     lut: [512]f32
     scratchPath: [4096]u8
     queryRows: [1048576]u32
-    joinRight: [8193]i32
-    joinLeft: [8193]u32
+    joinRight: [65536]i32
+    joinLeft: [65536]u32
     clients: [120]Session
     // Wide TEXT rows and 32-column tables fit comfortably in 160 MiB.
     snapshot: [167772160]u8
@@ -1326,6 +1326,8 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
         return selectJoin(s,start,tid,outer,explain,star,counting,distinct,out)?
     }
     cursor = suffix
+    let aggRes = trySelectAggregate(s,start,tx,explain,out)?
+    if aggRes > 0 { return aggRes }
     var cols: [32]i32
     cursor = start
     if star {
@@ -1548,6 +1550,19 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     let tx = clients[id].tx
     cursor = 0
     if take(s,b"show") && take(s,b"deltadb.status") && done(s) { return status(out); }
+    cursor = 0
+    if take(s,b"analyze") {
+        if !done(s) {
+            let tname = nextToken(s)
+            if eof || !done(s) { fail StmtErr.Syntax }
+            let tid = storage.TblFind(tname)
+            if tid < 0 { fail StmtErr.NoTable }
+            storage.TblAnalyze(tid)
+        } else {
+            for t in 0..storage.TblCount() { storage.TblAnalyze(t as i32) }
+        }
+        return complete(out,0,b"ANALYZE")
+    }
     cursor = 0
     if take(s,b"set") {
         let key = nextToken(s)
