@@ -3262,7 +3262,7 @@ func checkPrepared() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.
     if !checkMessage(69,b"\x00\x00\x00\x00\x00",68) || clients[16].output[15] != 67 || !checkMessage(83,b"",90) { fail CheckErr.Failed(209); }
 }
 
-func selfCheck() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | raft.RpcErr | Errno) uses /net/tcp:rw, /fs:rw, /clock:ro {
+func selfCheck() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | raft.RpcErr | Errno) uses /net/tcp:rw, /fs:rw, /clock:ro, /io/stderr:wo {
     if db.commit_lsn != 0 || peerCount != 0 { fail StartErr.NotEmpty; }
     node = 1
     checkCapacity()?
@@ -3371,7 +3371,7 @@ func checkSessions() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.
     if !expectPG(1,b"VEC_SEARCH(1,1,[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1])",84) { fail CheckErr.Failed(123); }
 }
 
-func checkWideText() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro {
+func checkWideText() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw, /clock:ro, /io/stderr:wo {
     if !expectPG(1,b"CREATE TABLE wide (id INT PRIMARY KEY, c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, c5 TEXT, c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT, c10 TEXT, c11 TEXT, c12 TEXT, c13 TEXT, c14 TEXT, c15 TEXT, c16 TEXT, c17 TEXT, c18 TEXT, c19 TEXT, c20 TEXT, c21 TEXT, c22 TEXT, c23 TEXT, c24 TEXT, body TEXT)",67) { fail CheckErr.Failed(220); }
     var stmt: [26000]u8
     var p = copyAt(stmt,0,b"INSERT INTO wide VALUES (1,'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','q','r','s','t','u','v','w','x','")
