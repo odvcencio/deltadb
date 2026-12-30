@@ -245,10 +245,10 @@ func commitMulti(lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | stor
                 halted = true
                 synced?
             }
-            storage.TblRelease()
+            storage.TblReleaseHistory(db.commit_lsn)
             stagedVectors = false
         } else {
-            storage.TblRelease()
+            storage.TblReleaseHistory(db.commit_lsn)
         }
         return 0
     }

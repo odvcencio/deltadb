@@ -595,10 +595,12 @@ func tryWhereSubquery(s: []u8, tid: i32) -> i32 ! StmtErr {
     let sv = subqPool[subqOff[0] as usize..(subqOff[0] as usize) + (subqLen[0] as usize)]
     let n = storage.TblScan(tid, queryRows)
     var kept: usize = 0
+    var cmpOid = oid
+    if soid == 700 || oid == 700 { cmpOid = 700 }
     for i in 0..n {
         let r = queryRows[i] as i32
         if storage.TblIsNull(r, col) { continue }
-        let cmp = cteCmpCell(storage.TblCellView(r, col), sv, oid)
+        let cmp = cteCmpCell(storage.TblCellView(r, col), sv, cmpOid)
         if (opc == 1 && cmp == 0) || (opc == 2 && cmp != 0) ||
             (opc == 3 && cmp < 0) || (opc == 4 && cmp <= 0) ||
             (opc == 5 && cmp > 0) || (opc == 6 && cmp >= 0) {

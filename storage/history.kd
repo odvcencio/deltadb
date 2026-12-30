@@ -1,0 +1,211 @@
+// Committed row history ring for temporal `AS OF LSN <N>` queries.
+// Captures before-images from RowUndo right before TblRelease() commits.
+pkg storage
+
+const (
+    HIST_CAP: usize = 32768
+    HIST_BYTES: usize = 4194304
+    HIST_VIEW_ROWS: usize = 4096
+    HIST_VIEW_BYTES: usize = 524288
+)
+
+struct HistRing {
+    head: usize,
+    count: usize,
+    byte_pos: usize,
+    lsn: [32768]u64,
+    row: [32768]u32,
+    tid: [32768]u8,
+    was_live: [32768]bool,
+    nulls: [32768]u32,
+    off: [32768]u32,
+    size: [32768]u16,
+    data: [4194304]u8,
+}
+
+struct HistView {
+    count: usize,
+    byte_used: usize,
+    row: [4096]u32,
+    live: [4096]bool,
+    nulls: [4096]u32,
+    off: [4096]u32,
+    size: [4096]u16,
+    data: [524288]u8,
+}
+
+var (
+    g_hist: HistRing
+    g_hview: HistView
+)
+
+func HistReset() {
+    g_hist.head = 0
+    g_hist.count = 0
+    g_hist.byte_pos = 0
+}
+
+func HistCount() -> usize { return g_hist.count }
+
+func HistRecordFromUndo(lsn: u64) {
+    if !undo.active || undo.count == 0 { return }
+    for i in 0..undo.count {
+        let r = undo.rows[i] as usize
+        let slot = g_hist.head
+        g_hist.lsn[slot] = lsn
+        g_hist.row[slot] = r as u32
+        g_hist.was_live[slot] = undo.live[r]
+        if undo.live[r] {
+            g_hist.tid[slot] = undo.table[r]
+            g_hist.nulls[slot] = undo.nulls[r]
+            let sz = undo.sizes[r] as usize
+            g_hist.size[slot] = sz as u16
+            if sz > 0 && sz <= HIST_BYTES {
+                if g_hist.byte_pos + sz > HIST_BYTES { g_hist.byte_pos = 0 }
+                let at = undo.offsets[r] as usize
+                tbl_copy(g_hist.data, g_hist.byte_pos, undo.values[at..at + sz])
+                g_hist.off[slot] = g_hist.byte_pos as u32
+                g_hist.byte_pos += sz
+            } else {
+                g_hist.off[slot] = 0
+                g_hist.size[slot] = 0
+            }
+        } else {
+            g_hist.tid[slot] = g_tbl.row_tbl[r]
+            g_hist.nulls[slot] = 0
+            g_hist.off[slot] = 0
+            g_hist.size[slot] = 0
+        }
+        g_hist.head = (g_hist.head + 1) & (HIST_CAP - 1)
+        if g_hist.count < HIST_CAP { g_hist.count += 1 }
+    }
+}
+
+func histViewFind(r: u32) -> i32 {
+    for i in 0..g_hview.count {
+        if g_hview.row[i] == r { return i as i32 }
+    }
+    return -1
+}
+
+// Reconstruct all live rows of table `tid` as of `targetLsn`.
+// Returns number of live rows in g_hview, or -1 if capacity exceeded.
+func HistReconstruct(tid: i32, targetLsn: u64) -> i32 {
+    if !tbl_valid(tid) { return -1 }
+    g_hview.count = 0
+    g_hview.byte_used = 0
+    for r in 0..g_tbl.limit {
+        if tbl_live(r, tid) {
+            if g_hview.count >= HIST_VIEW_ROWS { return -1 }
+            let sz = pages.sizes[r] as usize
+            if g_hview.byte_used + sz > HIST_VIEW_BYTES { return -1 }
+            let i = g_hview.count
+            g_hview.row[i] = r as u32
+            g_hview.live[i] = true
+            g_hview.nulls[i] = g_tbl.nulls[r]
+            g_hview.size[i] = sz as u16
+            g_hview.off[i] = g_hview.byte_used as u32
+            if sz > 0 {
+                let at = rowOffset(r)
+                tbl_copy(g_hview.data, g_hview.byte_used, pages.data[at..at + sz])
+                g_hview.byte_used += sz
+            }
+            g_hview.count += 1
+        }
+    }
+    // Walk committed history newest -> oldest, reverting entries with lsn > targetLsn.
+    var seen: usize = 0
+    var pos = g_hist.head
+    while seen < g_hist.count {
+        if pos == 0 { pos = HIST_CAP - 1 }
+        else { pos -= 1 }
+        seen += 1
+        if g_hist.lsn[pos] <= targetLsn { break }
+        if g_hist.tid[pos] != (tid as u8) { continue }
+        let r = g_hist.row[pos]
+        let vi = histViewFind(r)
+        if g_hist.was_live[pos] {
+            let sz = g_hist.size[pos] as usize
+            if g_hview.byte_used + sz > HIST_VIEW_BYTES { return -1 }
+            var idx = vi
+            if idx < 0 {
+                if g_hview.count >= HIST_VIEW_ROWS { return -1 }
+                idx = g_hview.count as i32
+                g_hview.row[idx] = r
+                g_hview.count += 1
+            }
+            g_hview.live[idx] = true
+            g_hview.nulls[idx] = g_hist.nulls[pos]
+            g_hview.size[idx] = sz as u16
+            g_hview.off[idx] = g_hview.byte_used as u32
+            if sz > 0 {
+                let src = g_hist.off[pos] as usize
+                tbl_copy(g_hview.data, g_hview.byte_used, g_hist.data[src..src + sz])
+                g_hview.byte_used += sz
+            }
+        } else {
+            if vi >= 0 { g_hview.live[vi] = false }
+        }
+    }
+    // Compact live entries.
+    var live: usize = 0
+    for i in 0..g_hview.count {
+        if g_hview.live[i] {
+            if live != i {
+                g_hview.row[live] = g_hview.row[i]
+                g_hview.live[live] = true
+                g_hview.nulls[live] = g_hview.nulls[i]
+                g_hview.off[live] = g_hview.off[i]
+                g_hview.size[live] = g_hview.size[i]
+            }
+            live += 1
+        }
+    }
+    g_hview.count = live
+    return live as i32
+}
+
+func HistViewRowId(i: usize) -> i32 {
+    if i >= g_hview.count { return -1 }
+    return g_hview.row[i] as i32
+}
+
+func HistViewIsNull(i: usize, cid: i32) -> bool {
+    if i >= g_hview.count || cid < 0 || cid >= 32 { return true }
+    return (g_hview.nulls[i] & (1u32 << (cid as u32))) != 0
+}
+
+// Decode cell `cid` from packed row image stored in g_hview[i].
+// Matches storage/pages.kd tbl_cell() format: sequential cells from col 0,
+// tag 255 = 9-byte blob ref (tag, u32 off, u32 len), else (u8 len, len bytes).
+func HistViewCell(i: usize, cid: i32) -> []u8 {
+    if i >= g_hview.count || cid < 0 || cid >= 32 { return b"" }
+    if HistViewIsNull(i, cid) { return b"" }
+    let base = g_hview.off[i] as usize
+    let end = base + (g_hview.size[i] as usize)
+    var p = base
+    for _c in 0..cid {
+        if p >= end { return b"" }
+        if g_hview.data[p] == 255 { p += 9 }
+        else { p += 1 + (g_hview.data[p] as usize) }
+    }
+    if p >= end { return b"" }
+    if g_hview.data[p] == 255 {
+        if p + 9 > end { return b"" }
+        let boff = (g_hview.data[p + 1] as usize) |
+            ((g_hview.data[p + 2] as usize) << 8) |
+            ((g_hview.data[p + 3] as usize) << 16) |
+            ((g_hview.data[p + 4] as usize) << 24)
+        let blen = (g_hview.data[p + 5] as usize) |
+            ((g_hview.data[p + 6] as usize) << 8) |
+            ((g_hview.data[p + 7] as usize) << 16) |
+            ((g_hview.data[p + 8] as usize) << 24)
+        if boff + blen <= blobs.data.len {
+            return blobs.data[boff..boff + blen]
+        }
+        return b""
+    }
+    let flen = g_hview.data[p] as usize
+    if p + 1 + flen > end { return b"" }
+    return g_hview.data[p + 1..p + 1 + flen]
+}

@@ -756,7 +756,14 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
         } else { fail StmtErr.Syntax }
     }
     if hasRet {
-        let _ok = parseReturning(s, tid)?
+        if !take(s, b"returning") { fail StmtErr.Syntax }
+        if !take(s, b"*") {
+            while true {
+                let _rc = nextToken(s)
+                if eof { fail StmtErr.Syntax }
+                if !take(s, b",") { break }
+            }
+        }
         retFinish()
     }
     if !done(s) { fail StmtErr.Syntax }
@@ -1014,7 +1021,16 @@ func mutateTable(s: []u8, legacy: bool, rich: bool) -> void ! (StmtErr | DbErr) 
     cursor = 0
     if take(s,b"create") {
         if take(s,b"table") { defineTable(s,legacy)?; }
-        else if take(s,b"index") {
+        else if take(s,b"fulltext") {
+            if legacy || !take(s,b"index") { fail StmtErr.Syntax; }
+            let name = nextToken(s)
+            if !take(s,b"on") { fail StmtErr.Syntax; }
+            let t = storage.TblFind(nextToken(s))
+            if !take(s,b"(") { fail StmtErr.Syntax; }
+            let c = storage.TblFindCol(t,nextToken(s))
+            if !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
+            if storage.FtsCreateIndex(name,t,c) < 0 { fail StmtErr.Refused; }
+        } else if take(s,b"index") {
             let name = nextToken(s)
             if !take(s,b"on") { fail StmtErr.Syntax; }
             let t = storage.TblFind(nextToken(s))
@@ -1587,18 +1603,15 @@ func selectTable(s: []u8, tx: i32, explain: bool, mut out: []mut u8) -> usize ! 
     if tid < 0 { fail StmtErr.NoTable; }
     track(tx,2,0)?
     let suffix = cursor
+    let tempRes = trySelectTemporal(s,start,tid,explain,out)?
+    if tempRes > 0 { return tempRes }
+    cursor = suffix
     let outer = take(s,b"left")
     if outer { take(s,b"outer"); }
     else { take(s,b"inner"); }
     if take(s,b"join") {
         return selectJoin(s,start,tid,outer,explain,star,counting,distinct,out)?
     }
-    cursor = suffix
-    let winRes = trySelectWindow(s,start,tx,explain,out)?
-    if winRes > 0 { return winRes }
-    cursor = suffix
-    let aggRes = trySelectAggregate(s,start,tx,explain,out)?
-    if aggRes > 0 { return aggRes }
     var cols: [32]i32
     cursor = start
     if star {
@@ -1849,7 +1862,9 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     cursor = 0
     if take(s,b"analyze") {
+        let aStart = cursor
         if !done(s) {
+            cursor = aStart
             let tname = nextToken(s)
             if eof || !done(s) { fail StmtErr.Syntax }
             let tid = storage.TblFind(tname)
@@ -1892,7 +1907,8 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
     }
     let create = take(s,b"create")
     if create || take(s,b"insert") {
-        let index = create && take(s,b"index")
+        let ftsIdx = create && take(s,b"fulltext")
+        let index = create && !ftsIdx && take(s,b"index")
         retReset()
         change(id,SQL_VALUES,s,2,0)?
         if retActive {
@@ -1900,6 +1916,7 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
             retReset()
             return rn
         }
+        if ftsIdx { return complete(out,0,b"CREATE FULLTEXT INDEX"); }
         if index { return complete(out,0,b"CREATE INDEX"); }
         if create { return complete(out,0,b"CREATE TABLE"); }
         var tag: [32]u8
@@ -1929,6 +1946,15 @@ func statement(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbEr
             if !take(s,b"(") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
             return single(out,b"version",b"DeltaDB 0.4.0 (pure Kuda)",true)
         }
+        let mmRes = trySelectMultimodelTop(s,tx,explain,out)?
+        if mmRes > 0 { return mmRes }
+        let selectStart = cursor
+        let winRes = trySelectWindow(s,selectStart,tx,explain,out)?
+        if winRes > 0 { return winRes }
+        cursor = selectStart
+        let aggRes = trySelectAggregate(s,selectStart,tx,explain,out)?
+        if aggRes > 0 { return aggRes }
+        cursor = selectStart
         let result = selectTable(s,tx,explain,out)
         if !refusesText(result) { return result; }
     }
@@ -2004,7 +2030,7 @@ func pgQuery(id: usize, s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock
     if batcher.collecting || peerCount > 0 || res.err != 0 || clients[id].tx >= 0 {
         let restored = undoPreview()
         if restored.err != 0 { halted = true; return pgError(out,b"XX000",b"restore failed"); }
-    } else { storage.TblRelease(); }
+    } else { storage.TblReleaseHistory(db.commit_lsn); }
     if res.err == 0 { return res.val; }
     return queryError(id,res,out)
 }

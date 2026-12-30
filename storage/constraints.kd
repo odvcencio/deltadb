@@ -57,6 +57,7 @@ struct MetaStore {
     saved_chk_count: [16]usize,
     saved_def_used: usize,
     saved_chk_used: usize,
+    saved_next_seq: [512]i64,
 }
 
 var g_meta: MetaStore
@@ -84,6 +85,9 @@ func metaSavepoint() {
         g_meta.saved_uniq_count[t] = g_meta.tables[t].uniq_count
         g_meta.saved_fk_count[t] = g_meta.tables[t].fk_count
         g_meta.saved_chk_count[t] = g_meta.tables[t].chk_count
+        for c in 0..TBL_MAX_COLS {
+            g_meta.saved_next_seq[t * TBL_MAX_COLS + c] = g_meta.tables[t].next_seq[c]
+        }
     }
 }
 
@@ -99,6 +103,9 @@ func metaUndo() {
         g_meta.tables[t].uniq_count = g_meta.saved_uniq_count[t]
         g_meta.tables[t].fk_count = g_meta.saved_fk_count[t]
         g_meta.tables[t].chk_count = g_meta.saved_chk_count[t]
+        for c in 0..TBL_MAX_COLS {
+            g_meta.tables[t].next_seq[c] = g_meta.saved_next_seq[t * TBL_MAX_COLS + c]
+        }
     }
 }
 

@@ -217,6 +217,8 @@ func TblReset() {
     BTreeReset()
     statsReset()
     metaReset()
+    FtsReset()
+    HistReset()
     for i in 0..TBL_MAX_TABLES { g_tbl.pk_tree[i] = -1 }
     for i in 0..TBL_IDX_MAX { g_tbl.idx_tree[i] = -1 }
 }
@@ -609,6 +611,7 @@ func detach(r: usize) {
 
 func TblDeleteRow(r: usize) {
     if r >= TBL_MAX_ROWS || !g_tbl.row_used[r] { return; }
+    if g_fts.count > 0 { FtsOnRowDelete(r, g_tbl.row_tbl[r]) }
     rememberRow(r)
     detach(r)
     g_tbl.free_rows[g_tbl.free_count] = r as u32
@@ -674,6 +677,11 @@ func TblSavepoint() {
     metaSavepoint()
 }
 
+func TblReleaseHistory(lsn: u64) {
+    HistRecordFromUndo(lsn)
+    TblRelease()
+}
+
 func TblRelease() {
     for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
     undo.count = 0
@@ -720,6 +728,7 @@ func TblUndo() {
     g_tbl.tables = g_tbl.saved_tables
     metaUndo()
     blobRollbackAll()
+    if g_fts.count > 0 { FtsRebuildAll() }
     for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
     undo.count = 0
     undo.bytes = 0
@@ -946,12 +955,14 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
         let _re = prepareCellWithBlob(row as usize,cid as usize,key,blobOff)
     }
     rememberRow(row as usize)
+    if g_fts.count > 0 { FtsOnCellBefore(row as usize, g_tbl.row_tbl[row], cid) }
     tbl_reindex(row as usize, cid, true)
     freeCellBlob(row as usize, cid as usize)
     g_tbl.nulls[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     refreshNumber(p,g_tbl.row_tbl[row] as i32,cid,key)
     installCell(row as usize,n)
     tbl_reindex(row as usize, cid, false)
+    if g_fts.count > 0 { FtsOnCellAfter(row as usize, g_tbl.row_tbl[row], cid, key) }
     return 0
 }
 
