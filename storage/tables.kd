@@ -496,7 +496,7 @@ func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> 
     tbl_save_name(528 + i, idx_name)
     g_tbl.idx_tbl[i] = tid as u8
     g_tbl.idx_col[i] = cid as u8
-    if g_tbl.types[tid * 32 + cid] == COL_INT {
+    if g_tbl.types[tid * 32 + cid] == COL_INT && !(cid == (g_tbl.pk_col[tid] as i32) && g_tbl.pk_tree[tid] >= 0) {
         g_tbl.idx_tree[i] = BTreeCreate()
     } else {
         g_tbl.idx_tree[i] = -1
@@ -809,11 +809,11 @@ func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
 
 func TblFindIntTree(tid: i32, cid: i32) -> i32 {
     if !tbl_column(tid, cid) || g_tbl.types[tid * 32 + cid] != COL_INT { return -1 }
-    if cid == (g_tbl.pk_col[tid] as i32) && g_tbl.pk_tree[tid] >= 0 {
+    if cid == (g_tbl.pk_col[tid] as i32) && BTreeHealthy(g_tbl.pk_tree[tid]) {
         return g_tbl.pk_tree[tid]
     }
     for i in 0..g_tbl.indexes {
-        if g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) && g_tbl.idx_tree[i] >= 0 {
+        if g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) && BTreeHealthy(g_tbl.idx_tree[i]) {
             return g_tbl.idx_tree[i]
         }
     }

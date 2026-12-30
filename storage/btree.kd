@@ -8,18 +8,18 @@ const (
     BT_MAX_TREES: usize = 32
     BT_ORDER: usize = 64
     BT_CHILD_CAP: usize = 65
-    BT_MAX_LEAVES: usize = 56000
+    BT_MAX_LEAVES: usize = 64000
     BT_MAX_INTERNALS: usize = 2048
 )
 
 struct BTreePool {
     // Leaf nodes (1-based IDs; 0 means none).
-    l_keys: [3584000]i64,
-    l_rows: [3584000]u32,
-    l_count: [56000]u16,
-    l_next: [56000]u32,
-    l_prev: [56000]u32,
-    l_free: [56000]u32,
+    l_keys: [4096000]i64,
+    l_rows: [4096000]u32,
+    l_count: [64000]u16,
+    l_next: [64000]u32,
+    l_prev: [64000]u32,
+    l_free: [64000]u32,
     l_used: usize,
     l_free_count: usize,
 
@@ -35,6 +35,7 @@ struct BTreePool {
 
     // Per-tree metadata.
     used: [32]bool,
+    overflow: [32]bool,
     root: [32]u32,
     root_is_leaf: [32]bool,
     first_leaf: [32]u32,
@@ -51,6 +52,7 @@ func BTreeReset() {
     btrees.i_free_count = 0
     for t in 0..BT_MAX_TREES {
         btrees.used[t] = false
+        btrees.overflow[t] = false
         btrees.root[t] = 0
         btrees.root_is_leaf[t] = true
         btrees.first_leaf[t] = 0
@@ -63,6 +65,7 @@ func BTreeCreate() -> i32 {
     for t in 0..BT_MAX_TREES {
         if !btrees.used[t] {
             btrees.used[t] = true
+            btrees.overflow[t] = false
             btrees.root[t] = 0
             btrees.root_is_leaf[t] = true
             btrees.first_leaf[t] = 0
@@ -155,6 +158,7 @@ func BTreeDrop(tree: i32) {
         }
     }
     btrees.used[t] = false
+    btrees.overflow[t] = false
     btrees.root[t] = 0
     btrees.root_is_leaf[t] = true
     btrees.first_leaf[t] = 0
@@ -231,13 +235,18 @@ func BTreeCount(tree: i32) -> u32 {
     return btrees.count[tree]
 }
 
+func BTreeHealthy(tree: i32) -> bool {
+    return tree >= 0 && (tree as usize) < BT_MAX_TREES && btrees.used[tree] && !btrees.overflow[tree]
+}
+
 // Insert unique (key, row). Returns false only if node pool exhausted.
 func BTreeInsert(tree: i32, key: i64, row: u32) -> bool {
     if tree < 0 || (tree as usize) >= BT_MAX_TREES || !btrees.used[tree] { return false }
     let t = tree as usize
+    if btrees.overflow[t] { return false }
     if btrees.root[t] == 0 {
         let lf = btAllocLeaf()
-        if lf == 0 { return false }
+        if lf == 0 { btrees.overflow[t] = true; return false }
         let idx = (lf - 1) as usize
         let base = idx * BT_ORDER
         btrees.l_keys[base] = key
@@ -294,8 +303,9 @@ func BTreeInsert(tree: i32, key: i64, row: u32) -> bool {
     }
 
     // Split full leaf via 65-element stack buffer.
+    // Right-edge append (pos == n && last leaf) splits 64/1 for ~99% sequential fill!
     let rightId = btAllocLeaf()
-    if rightId == 0 { return false }
+    if rightId == 0 { btrees.overflow[t] = true; return false }
     let ridx = (rightId - 1) as usize
     let rbase = ridx * BT_ORDER
     var tmpK: [65]i64
@@ -311,7 +321,10 @@ func BTreeInsert(tree: i32, key: i64, row: u32) -> bool {
         tmpR[j + 1] = btrees.l_rows[lbase + j]
     }
     let total = n + 1
-    let mid = total >> 1
+    var mid = total >> 1
+    if pos == n && btrees.l_next[lidx] == 0 {
+        mid = n
+    }
     for j in 0..mid {
         btrees.l_keys[lbase + j] = tmpK[j]
         btrees.l_rows[lbase + j] = tmpR[j]
@@ -365,7 +378,7 @@ func BTreeInsert(tree: i32, key: i64, row: u32) -> bool {
         }
         // Split full internal node.
         let rIntId = btAllocInternal(btrees.i_leaf_parent[pidx])
-        if rIntId == 0 { return false }
+        if rIntId == 0 { btrees.overflow[t] = true; return false }
         let riidx = (rIntId - 1) as usize
         let ribase = riidx * BT_ORDER
         let ricbase = riidx * BT_CHILD_CAP
@@ -419,7 +432,7 @@ func BTreeInsert(tree: i32, key: i64, row: u32) -> bool {
 
     // Root split: allocate new internal root.
     let newRoot = btAllocInternal(childIsLeaf)
-    if newRoot == 0 { return false }
+    if newRoot == 0 { btrees.overflow[t] = true; return false }
     let rni = (newRoot - 1) as usize
     btrees.i_keys[rni * BT_ORDER] = upKey
     btrees.i_rows[rni * BT_ORDER] = upRow
