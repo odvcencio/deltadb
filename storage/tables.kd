@@ -588,6 +588,7 @@ func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
 }
 
 func tbl_reindex(r: usize, cid: i32, remove: bool) {
+    if g_tbl.indexes == 0 { return }
     for i in 0..g_tbl.indexes {
         if g_tbl.idx_tbl[i] == g_tbl.row_tbl[r] && (cid < 0 || g_tbl.idx_col[i] == (cid as u8)) {
             idx_change(i, r, remove)
@@ -1586,6 +1587,171 @@ func TblColumnName(tid: i32, cid: i32) -> []u8 {
 func TblPrimaryColumn(tid: i32) -> i32 {
     if !tbl_valid(tid) || g_tbl.pk_col[tid] == 255 { return -1 }
     return g_tbl.pk_col[tid] as i32
+}
+
+func TblColIndexed(tid: i32, cid: i32) -> bool {
+    if !tbl_column(tid, cid) { return true }
+    return cid == (g_tbl.pk_col[tid] as i32) || TblFindIndex(tid, cid) >= 0
+}
+
+// In-place fixed-width arithmetic update for cached, unindexed, non-null INT columns.
+// Returns -1 when length changes or preconditions fail so callers fall back to TblSetCell.
+func TblAddIntCellFast(row: i32, cid: i32, delta: i64) -> i32 {
+    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] || cid < 0 || cid >= 4 || g_fts.count > 0 { return -1 }
+    let r = row as usize
+    let tid = g_tbl.row_tbl[r] as i32
+    if pages.sizes[r] == 0 || TblColPgOid(tid, cid) != 20 || TblColIndexed(tid, cid) { return -1 }
+    if TblIsNull(row, cid) || !TblIntCached(r, cid) { return -1 }
+    let nextV = g_tbl.row_number[r * 4 + (cid as usize)] + delta
+    var numBuf: [24]u8
+    let formatted = text.FormatI64(nextV, numBuf) ?? b"0"
+    var off = rowOffset(r)
+    let end = off + (pages.sizes[r] as usize)
+    for _c in 0..cid {
+        if off >= end { return -1 }
+        off = nextCell(off)
+    }
+    if off >= end { return -1 }
+    let clen = pages.data[off] as usize
+    if clen != formatted.len || clen > TBL_INLINE_CAP || off + 1 + clen > end { return -1 }
+    rememberRow(r)
+    let _w = tbl_copy(pages.data, off + 1, formatted)
+    g_tbl.row_number[r * 4 + (cid as usize)] = nextV
+    return 0
+}
+
+func tblGroupAggRange256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, lo: usize, hi: usize, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool, mut ok: &mut bool) {
+    let t = tid as u8
+    let gBit = 1u32 << (gCol as u32)
+    let hasVal = valCol >= 0
+    var vBit: u32 = 0
+    var vOff: usize = 0
+    if hasVal {
+        vBit = 1u32 << (valCol as u32)
+        vOff = valCol as usize
+    }
+    let gOff = gCol as usize
+    for r in lo..hi {
+        if !g_tbl.row_used[r] || g_tbl.row_tbl[r] != t { continue }
+        if (g_tbl.nulls[r] & gBit) != 0 || (g_tbl.decoded[r] & gBit) == 0 {
+            ok[0] = false
+            return
+        }
+        let gv = g_tbl.row_number[r * 4 + gOff]
+        if gv < 0 || gv >= 256 {
+            ok[0] = false
+            return
+        }
+        let g = gv as usize
+        cnt[g] += 1
+        if hasVal && (g_tbl.nulls[r] & vBit) == 0 {
+            if (g_tbl.decoded[r] & vBit) == 0 {
+                ok[0] = false
+                return
+            }
+            let iv = g_tbl.row_number[r * 4 + vOff]
+            vcnt[g] += 1
+            sum[g] += iv
+            if needMinMax {
+                if !has[g] {
+                    mn[g] = iv
+                    mx[g] = iv
+                    has[g] = true
+                } else {
+                    if iv < mn[g] { mn[g] = iv }
+                    if iv > mx[g] { mx[g] = iv }
+                }
+            }
+        }
+    }
+}
+
+func tblGroupAggRange256NoMM(tid: i32, gCol: i32, valCol: i32, lo: usize, hi: usize, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut ok: &mut bool) {
+    let t = tid as u8
+    let gBit = 1u32 << (gCol as u32)
+    let hasVal = valCol >= 0
+    var vBit: u32 = 0
+    var vOff: usize = 0
+    if hasVal {
+        vBit = 1u32 << (valCol as u32)
+        vOff = valCol as usize
+    }
+    let gOff = gCol as usize
+    for r in lo..hi {
+        if !g_tbl.row_used[r] || g_tbl.row_tbl[r] != t { continue }
+        if (g_tbl.nulls[r] & gBit) != 0 || (g_tbl.decoded[r] & gBit) == 0 {
+            ok[0] = false
+            return
+        }
+        let gv = g_tbl.row_number[r * 4 + gOff]
+        if gv < 0 || gv >= 256 {
+            ok[0] = false
+            return
+        }
+        let g = gv as usize
+        cnt[g] += 1
+        if hasVal && (g_tbl.nulls[r] & vBit) == 0 {
+            if (g_tbl.decoded[r] & vBit) == 0 {
+                ok[0] = false
+                return
+            }
+            vcnt[g] += 1
+            sum[g] += g_tbl.row_number[r * 4 + vOff]
+        }
+    }
+}
+
+// Direct-storage 4-way parallel GROUP BY for cached INT group keys in 0..255.
+// Returns false on NULL group key, uncached integer, or key outside 0..255.
+func TblGroupAggDirect256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool) -> bool {
+    if !tbl_valid(tid) || gCol < 0 || gCol >= 4 || valCol >= 4 { return false }
+    if cnt.len < 256 || vcnt.len < 256 || sum.len < 256 || mn.len < 256 || mx.len < 256 || has.len < 256 { return false }
+    for g in 0..256 {
+        cnt[g] = 0
+        vcnt[g] = 0
+        sum[g] = 0
+        mn[g] = 0
+        mx[g] = 0
+        has[g] = false
+    }
+    let lo = TblRowLo(tid)
+    let hi = TblRowHi(tid)
+    if hi <= lo { return true }
+    if hi - lo < 32768 {
+        var ok: bool = true
+        if needMinMax {
+            tblGroupAggRange256(tid, gCol, valCol, true, lo, hi, cnt, vcnt, sum, mn, mx, has, &mut ok)
+        } else {
+            tblGroupAggRange256NoMM(tid, gCol, valCol, lo, hi, cnt, vcnt, sum, &mut ok)
+        }
+        return ok
+    }
+    let q = (hi - lo) / 4
+    let m1 = lo + q
+    let m2 = m1 + q
+    let m3 = m2 + q
+    if !needMinMax {
+        var c0: [256]i64; var vc0: [256]i64; var s0: [256]i64; var ok0: bool = true
+        var c1: [256]i64; var vc1: [256]i64; var s1: [256]i64; var ok1: bool = true
+        var c2: [256]i64; var vc2: [256]i64; var s2: [256]i64; var ok2: bool = true
+        var c3: [256]i64; var vc3: [256]i64; var s3: [256]i64; var ok3: bool = true
+        par {
+            tblGroupAggRange256NoMM(tid, gCol, valCol, lo, m1, c0[..], vc0[..], s0[..], &mut ok0)
+            tblGroupAggRange256NoMM(tid, gCol, valCol, m1, m2, c1[..], vc1[..], s1[..], &mut ok1)
+            tblGroupAggRange256NoMM(tid, gCol, valCol, m2, m3, c2[..], vc2[..], s2[..], &mut ok2)
+            tblGroupAggRange256NoMM(tid, gCol, valCol, m3, hi, c3[..], vc3[..], s3[..], &mut ok3)
+        }
+        if !ok0 || !ok1 || !ok2 || !ok3 { return false }
+        for g in 0..256 {
+            cnt[g] = c0[g] + c1[g] + c2[g] + c3[g]
+            vcnt[g] = vc0[g] + vc1[g] + vc2[g] + vc3[g]
+            sum[g] = s0[g] + s1[g] + s2[g] + s3[g]
+        }
+        return true
+    }
+    var ok: bool = true
+    tblGroupAggRange256(tid, gCol, valCol, true, lo, hi, cnt, vcnt, sum, mn, mx, has, &mut ok)
+    return ok
 }
 
 func TblScan(tid: i32, mut rows: []mut u32) -> usize {

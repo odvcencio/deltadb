@@ -647,76 +647,128 @@ func trySelectAggregate(s: []u8, start: usize, tx: i32, explain: bool, mut out: 
         }
     }
     if canDirectInt {
-        // Direct-scan cached-int fast loop: zero TblScan, zero hashing for keys 0..255,
-        // and deferred int->f64 conversion once per group after scanning all rows.
-        var smallGid: [256]i32
-        for k in 0..256 { smallGid[k] = -1 }
+        // Ultra-fast path: when all non-COUNT(*) aggregates share at most one cached INT column
+        // (e.g. SELECT bid, COUNT(*), SUM(balance), AVG(balance) FROM accounts GROUP BY bid),
+        // run direct-storage 4-way parallel aggregation in storage.TblGroupAggDirect256.
         let gCol = groupCols[0]
-        var r = storage.TblRowLo(tid)
-        let limRows = storage.TblRowHi(tid)
-        while r < limRows {
-            if storage.TblRowLive(r, tid) {
-                var gid: i32 = -1
-                if storage.TblIntCached(r, gCol) {
-                    let gv = storage.TblFastInt(r, gCol)
-                    if gv >= 0 && gv < 256 {
-                        gid = smallGid[gv as usize]
-                        if gid < 0 {
-                            gid = aggFindOrAddInt(gv, nAggs)
-                            if gid < 0 { fail DbErr.Full }
-                            smallGid[gv as usize] = gid
+        var sharedValCol: i32 = -1
+        var sameValCol = true
+        var needMinMax = false
+        for i in 0..nItems {
+            let it = items[i]
+            if it.agg == AGG_NONE || it.agg == AGG_COUNT_STAR { continue }
+            if sharedValCol < 0 { sharedValCol = it.col }
+            else if sharedValCol != it.col { sameValCol = false; break }
+            if it.agg == AGG_MIN || it.agg == AGG_MAX { needMinMax = true }
+        }
+        var didPar = false
+        if sameValCol {
+            var pCnt: [256]i64
+            var pVcnt: [256]i64
+            var pSum: [256]i64
+            var pMin: [256]i64
+            var pMax: [256]i64
+            var pHas: [256]bool
+            if storage.TblGroupAggDirect256(tid, gCol, sharedValCol, needMinMax, pCnt[..], pVcnt[..], pSum[..], pMin[..], pMax[..], pHas[..]) {
+                didPar = true
+                for gv in 0..256 {
+                    if pCnt[gv] == 0 { continue }
+                    let gid = aggFindOrAddInt(gv as i64, nAggs)
+                    if gid < 0 { fail DbErr.Full }
+                    let g = gid as usize
+                    for i in 0..nItems {
+                        let it = items[i]
+                        if it.agg == AGG_NONE { continue }
+                        let slot = aggSlots[i] * AGG_MAX_GROUPS + g
+                        if it.agg == AGG_COUNT_STAR {
+                            g_agg.accCount[slot] = pCnt[gv] as u64
+                        } else if it.agg == AGG_COUNT_COL {
+                            g_agg.accCount[slot] = pVcnt[gv] as u64
+                        } else if it.agg == AGG_SUM || it.agg == AGG_AVG {
+                            g_agg.accCount[slot] = pVcnt[gv] as u64
+                            g_agg.accSumI[slot] = pSum[gv]
+                            g_agg.accSumF[slot] = pSum[gv] as f64
+                        } else if it.agg == AGG_MIN || it.agg == AGG_MAX {
+                            g_agg.accCount[slot] = pVcnt[gv] as u64
+                            g_agg.accMinI[slot] = pMin[gv]
+                            g_agg.accMaxI[slot] = pMax[gv]
+                            g_agg.accHas[slot] = pHas[gv]
                         }
-                    } else {
-                        gid = aggFindOrAddInt(gv, nAggs)
-                    }
-                } else {
-                    gid = aggFindOrAddInt(aggReadIntFast(r, gCol), nAggs)
-                }
-                if gid < 0 { fail DbErr.Full }
-                let g = gid as usize
-                var cachedCol: i32 = -1
-                var cachedVal: i64 = 0
-                var cachedNull = false
-                for i in 0..nItems {
-                    let it = items[i]
-                    if it.agg == AGG_NONE { continue }
-                    let slot = aggSlots[i] * AGG_MAX_GROUPS + g
-                    if it.agg == AGG_COUNT_STAR {
-                        g_agg.accCount[slot] += 1
-                        continue
-                    }
-                    if it.col != cachedCol {
-                        cachedCol = it.col
-                        cachedNull = storage.TblIsNull(r as i32, cachedCol)
-                        if !cachedNull {
-                            if storage.TblIntCached(r, cachedCol) { cachedVal = storage.TblFastInt(r, cachedCol) }
-                            else { cachedVal = text.ParseInt(storage.TblCellView(r as i32, cachedCol)) ?? 0i64 }
-                        }
-                    }
-                    if cachedNull { continue }
-                    g_agg.accCount[slot] += 1
-                    if it.agg == AGG_COUNT_COL { continue }
-                    let iv = cachedVal
-                    g_agg.accSumI[slot] += iv
-                    if !g_agg.accHas[slot] {
-                        g_agg.accMinI[slot] = iv
-                        g_agg.accMaxI[slot] = iv
-                        g_agg.accHas[slot] = true
-                    } else {
-                        if iv < g_agg.accMinI[slot] { g_agg.accMinI[slot] = iv }
-                        if iv > g_agg.accMaxI[slot] { g_agg.accMaxI[slot] = iv }
                     }
                 }
             }
-            r += 1
         }
-        // Deferred int->f64 conversion once per group instead of once per row.
-        for g in 0..g_agg.groupCount {
-            for i in 0..nItems {
-                let it = items[i]
-                if it.agg == AGG_SUM || it.agg == AGG_AVG {
-                    let slot = aggSlots[i] * AGG_MAX_GROUPS + g
-                    g_agg.accSumF[slot] = g_agg.accSumI[slot] as f64
+        if !didPar {
+            // Direct-scan cached-int fast loop: zero TblScan, zero hashing for keys 0..255,
+            // and deferred int->f64 conversion once per group after scanning all rows.
+            var smallGid: [256]i32
+            for k in 0..256 { smallGid[k] = -1 }
+            var r = storage.TblRowLo(tid)
+            let limRows = storage.TblRowHi(tid)
+            while r < limRows {
+                if storage.TblRowLive(r, tid) {
+                    var gid: i32 = -1
+                    if storage.TblIntCached(r, gCol) {
+                        let gv = storage.TblFastInt(r, gCol)
+                        if gv >= 0 && gv < 256 {
+                            gid = smallGid[gv as usize]
+                            if gid < 0 {
+                                gid = aggFindOrAddInt(gv, nAggs)
+                                if gid < 0 { fail DbErr.Full }
+                                smallGid[gv as usize] = gid
+                            }
+                        } else {
+                            gid = aggFindOrAddInt(gv, nAggs)
+                        }
+                    } else {
+                        gid = aggFindOrAddInt(aggReadIntFast(r, gCol), nAggs)
+                    }
+                    if gid < 0 { fail DbErr.Full }
+                    let g = gid as usize
+                    var cachedCol: i32 = -1
+                    var cachedVal: i64 = 0
+                    var cachedNull = false
+                    for i in 0..nItems {
+                        let it = items[i]
+                        if it.agg == AGG_NONE { continue }
+                        let slot = aggSlots[i] * AGG_MAX_GROUPS + g
+                        if it.agg == AGG_COUNT_STAR {
+                            g_agg.accCount[slot] += 1
+                            continue
+                        }
+                        if it.col != cachedCol {
+                            cachedCol = it.col
+                            cachedNull = storage.TblIsNull(r as i32, cachedCol)
+                            if !cachedNull {
+                                if storage.TblIntCached(r, cachedCol) { cachedVal = storage.TblFastInt(r, cachedCol) }
+                                else { cachedVal = text.ParseInt(storage.TblCellView(r as i32, cachedCol)) ?? 0i64 }
+                            }
+                        }
+                        if cachedNull { continue }
+                        g_agg.accCount[slot] += 1
+                        if it.agg == AGG_COUNT_COL { continue }
+                        let iv = cachedVal
+                        g_agg.accSumI[slot] += iv
+                        if !g_agg.accHas[slot] {
+                            g_agg.accMinI[slot] = iv
+                            g_agg.accMaxI[slot] = iv
+                            g_agg.accHas[slot] = true
+                        } else {
+                            if iv < g_agg.accMinI[slot] { g_agg.accMinI[slot] = iv }
+                            if iv > g_agg.accMaxI[slot] { g_agg.accMaxI[slot] = iv }
+                        }
+                    }
+                }
+                r += 1
+            }
+            // Deferred int->f64 conversion once per group instead of once per row.
+            for g in 0..g_agg.groupCount {
+                for i in 0..nItems {
+                    let it = items[i]
+                    if it.agg == AGG_SUM || it.agg == AGG_AVG {
+                        let slot = aggSlots[i] * AGG_MAX_GROUPS + g
+                        g_agg.accSumF[slot] = g_agg.accSumI[slot] as f64
+                    }
                 }
             }
         }
