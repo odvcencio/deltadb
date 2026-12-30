@@ -837,9 +837,71 @@ func TblGetCell(row: i32, cid: i32, mut dst: []mut u8) -> usize {
     return tbl_copy(dst, 0, tbl_cell(row as usize, cid as usize))
 }
 
+func TblLookupPKReadOnly(tid: i32, pk: i64) -> i32 {
+    if !tbl_valid(tid) { return -1 }
+    var link = g_tbl.pk_head[pk_bucket(tid as u8, pk)]
+    while link != 0 {
+        let r = (link as usize) - 1
+        if tbl_live(r, tid) && g_tbl.row_pk[r] == pk { return r as i32 }
+        link = g_tbl.pk_next[r]
+    }
+    return -1
+}
+
+func TblFindReadOnly(name: []u8) -> i32 {
+    return tbl_find_name(0, g_tbl.tables, name)
+}
+
+func TblFindColReadOnly(tid: i32, col_name: []u8) -> i32 {
+    if !tbl_valid(tid) { return -1 }
+    return tbl_find_name(16 + (tid as usize) * 32, g_tbl.cols[tid] as usize, col_name)
+}
+
+func TblFindIndexReadOnly(tid: i32, cid: i32) -> i32 {
+    if !tbl_column(tid, cid) { return -1 }
+    for i in 0..g_tbl.indexes {
+        if g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
+    }
+    return -1
+}
+
+func IdxLookupReadOnly(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
+    return IdxLookup(iid, val, out_rows)
+}
+
+func TblGetCellReadOnly(row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    return TblGetCell(row, cid, dst)
+}
+
 func TblLastUsedIndex() -> bool { return g_tbl.last_used_index }
 
 func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut u32) -> u32 {
+    if tbl_column(tid, where_cid) && where_cid == (g_tbl.pk_col[tid] as i32) && where_val.len > 0 && where_val.len <= TBL_VAL_CAP {
+        if g_tbl.types[(tid as usize) * 32 + (where_cid as usize)] == COL_INT {
+            let parsed = text.ParseInt(where_val)
+            if parsed.err == 0 {
+                g_tbl.last_used_index = true
+                let r = TblLookupPKReadOnly(tid, parsed.val)
+                if r >= 0 && !TblIsNull(r, where_cid) && tbl_cell(r as usize, where_cid as usize).len > 0 {
+                    if out_rows.len > 0 {
+                        out_rows[0] = r as u32
+                        return 1
+                    }
+                }
+                return 0
+            }
+        } else {
+            g_tbl.last_used_index = true
+            let r = TblLookupPKReadOnly(tid, TxHashBytes(where_val) as i64)
+            if r >= 0 && !TblIsNull(r, where_cid) && TblEqual(tbl_cell(r as usize, where_cid as usize), where_val) {
+                if out_rows.len > 0 {
+                    out_rows[0] = r as u32
+                    return 1
+                }
+            }
+            return 0
+        }
+    }
     let i: i32 = TblFindIndex(tid, where_cid)
     g_tbl.last_used_index = i >= 0
     if i >= 0 { return IdxLookup(i, where_val, out_rows) }

@@ -179,6 +179,13 @@ check main.markCommitted
 
 # Standalone clients use just the database lock. Replicated clients
 # must settle their own proposal before releasing either permit.
+check main.pgTryFastRead
+args main.beginRead lock
+args main.endRead lock
+0 call.main.beginRead 1
+1 call.main.endRead 2
+2 return 2
+
 check main.pgSession
 0 let.opening=clientDeadline() 0
 0 call.main.receive(fd,buf[0..4],opening) 0
@@ -189,6 +196,7 @@ check main.pgSession
 0 call.main.receive(fd,buf[0..5],deadline) 0
 0 call.main.receive(fd,buf[5..n+1],deadline) 0
 0 call.main.groupRequest 0
+0 call.main.pgTryFastRead 0
 args main.settleProposal lock,before
 0 yes.peerCount==0 11
 11 take.lock 1

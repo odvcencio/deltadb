@@ -21,6 +21,10 @@ const (
     KV_EMPTY: u8 = 0
     KV_LIVE: u8 = 1
     KV_TOMB: u8 = 2
+    RESP_SLOTS: usize = 16
+    PG_SLOTS: usize = 128
+    CLIENT_SLOTS: usize = 144
+    RAFT_SLOT: usize = 144
 )
 
 struct ServerState {
@@ -60,7 +64,7 @@ var (
     queryRows: [1048576]u32
     joinRight: [8193]i32
     joinLeft: [8193]u32
-    clients: [40]Session
+    clients: [148]Session
     // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
     snapshot: [234881024]u8
     rpc: [234881024]u8
@@ -1728,6 +1732,13 @@ func pgSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mu
             if amount > 0 { send(fd,out[0..amount])? }
             continue
         }
+        if peerCount == 0 && clients[id].tx < 0 && buf[0] == 81 && pgLooksLikeSelect(buf[5..n+1]) {
+            let fast = pgTryFastRead(buf[5..n+1],lock,out)
+            if fast > 0 {
+                send(fd,out[0..fast])?
+                continue
+            }
+        }
         if peerCount == 0 {
             let token = <-lock
             size = pgMessage(id,buf[0],buf[5..n+1],out)
@@ -1758,7 +1769,7 @@ var readers: i64
 func beginRead(lock: chan<u8>) {
     while true {
         let state = atomic.load_i64(&readers)
-        if (state & 255) == 0 || state >= 16*256 { break; }
+        if (state & 255) == 0 || state >= 128*256 { break; }
         if atomic.cas_i64(&mut readers,state,state+257) { return; }
     }
     let permit = <-lock
@@ -1773,6 +1784,19 @@ func endRead(lock: chan<u8>) {
         atomic.store_i64(&mut readers,0)
         lock <- 1
     }
+}
+
+func pgTryFastRead(s: []u8, lock: chan<u8>, mut out: []mut u8) -> usize uses /clock:ro {
+    beginRead(lock)
+    var n: usize = 0
+    if !halted {
+        n = pgFastRead(s,out)
+    }
+    endRead(lock)
+    if n > 0 && n+6 <= out.len {
+        return copyAt(out,n,b"Z\x00\x00\x00\x05I")
+    }
+    return 0
 }
 
 func respSession(fd: i32, id: usize, lock: chan<u8>, gate: chan<u8>, mut buf: []mut u8, mut out: []mut u8) -> void ! (LinkErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
@@ -2319,9 +2343,9 @@ func worker(listener: i32, id: usize, lock: chan<u8>, gate: chan<u8>) uses /net/
         let conn = net.accept_timeout(listener,waitMs)
         if conn.err == 0 {
             let fd = conn.val
-            if id == 36 {
+            if id == RAFT_SLOT {
                 let _rpc = raftSession(fd,lock)
-            } else if id < 16 {
+            } else if id < RESP_SLOTS {
                 let _resp = respSession(fd,id,lock,gate,clients[id].input,clients[id].output)
             } else {
                 let _pg = pgSession(fd,id,lock,gate,clients[id].input,clients[id].output)
@@ -2358,13 +2382,25 @@ func respPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /
     }
 }
 
+func sixteenWorkers(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    par {
+        fourWorkers(listener,lock,gate,first+0)
+        fourWorkers(listener,lock,gate,first+4)
+        fourWorkers(listener,lock,gate,first+8)
+        fourWorkers(listener,lock,gate,first+12)
+    }
+}
+
 func pgPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     par {
-        fourWorkers(listener,lock,gate,16)
-        fourWorkers(listener,lock,gate,20)
-        fourWorkers(listener,lock,gate,24)
-        fourWorkers(listener,lock,gate,28)
-        fourWorkers(listener,lock,gate,32)
+        sixteenWorkers(listener,lock,gate,16)
+        sixteenWorkers(listener,lock,gate,32)
+        sixteenWorkers(listener,lock,gate,48)
+        sixteenWorkers(listener,lock,gate,64)
+        sixteenWorkers(listener,lock,gate,80)
+        sixteenWorkers(listener,lock,gate,96)
+        sixteenWorkers(listener,lock,gate,112)
+        sixteenWorkers(listener,lock,gate,128)
     }
 }
 
@@ -2382,7 +2418,7 @@ func serve(pg_addr: str, resp_addr: str, raft_addr: str) -> !void uses /net/tcp:
     par {
         respPool(redis,lock,gate)
         pgPool(pg,lock,gate)
-        worker(peer,36,lock,gate)
+        worker(peer,RAFT_SLOT,lock,gate)
         ticker(lock,gate)
     }
 }

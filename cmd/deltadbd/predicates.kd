@@ -330,7 +330,7 @@ func candidate(tid: i32) -> usize ! StmtErr {
             else if stack[depth-1] == terms { stack[depth-1] = stack[depth] }
         } else {
             stack[depth] = terms
-            if tid >= 0 && ins.op == OP_EQ && ins.other < 0 && !ins.missing && (ins.oid == 20 || ins.oid == 25) && (terms == 1 || storage.TblFindIndex(tid,ins.col) >= 0) {
+            if tid >= 0 && ins.op == OP_EQ && ins.other < 0 && !ins.missing && (ins.oid == 20 || ins.oid == 25) && (terms == 1 || storage.TblFindIndex(tid,ins.col) >= 0 || ins.col == storage.TblPrimaryColumn(tid)) {
                 stack[depth] = i
             }
             depth += 1

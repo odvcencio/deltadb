@@ -19,7 +19,7 @@ struct Mailbox {
 }
 
 struct CommitGroup {
-    ids: [36]usize,
+    ids: [144]usize,
     count: usize,
     data: [65400]u8,
     used: usize,
@@ -30,8 +30,8 @@ struct CommitGroup {
 }
 
 @guarded
-var (ready: [36]i64
-inbox: [36]Mailbox
+var (ready: [144]i64
+inbox: [144]Mailbox
 batcher: CommitGroup
 )
 
@@ -251,8 +251,8 @@ func finishFlush(multi: bool, lock: chan<u8>, before: u64) -> usize ! (StmtErr |
 func flushGroup(first: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var space = GROUP_LIMIT
     batcher.count = 0
-    for offset in 0..36 {
-        let id = (first + offset) % 36
+    for offset in 0..CLIENT_SLOTS {
+        let id = (first + offset) % CLIENT_SLOTS
         if atomic.load_i64(&ready[id]) == 1 && inbox[id].reserve <= space {
             batcher.ids[batcher.count] = id
             batcher.count += 1
@@ -312,7 +312,7 @@ func flushGroup(first: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:r
 }
 
 func groupRequest(id: usize, s: []u8, reserve: usize, lock: chan<u8>, gate: chan<u8>, mut out: []mut u8) -> usize uses /net/tcp:rw, /clock:ro, /fs:rw {
-    assert(id < 36 && reserve > 0 && reserve <= GROUP_LIMIT && s.len <= inbox[id].input.len)
+    assert(id < CLIENT_SLOTS && reserve > 0 && reserve <= GROUP_LIMIT && s.len <= inbox[id].input.len)
     inbox[id].size = copyAt(inbox[id].input, 0, s)
     inbox[id].reserve = reserve
     atomic.store_i64(&mut ready[id], 1)
@@ -360,7 +360,7 @@ func checkGroup() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.Wal
     if n < 5 || clients[16].output[0] != 67 || inbox[17].output[0] != 69 || inbox[18].output[0] != 67 || !storage.TblEqual(inbox[0].output[0..inbox[0].reply], b":41\r\n") || !storage.TblEqual(inbox[1].output[0..inbox[1].reply], b":42\r\n") || storage.WalFsyncCount() != syncs + 1 || storage.WalDurableLSN() != seq + 1 || batcher.peak != 4 || batcher.commits != 1 || batcher.writes != 4 {
         fail CheckErr.Failed(512)
     }
-    for i in 0..36 {
+    for i in 0..CLIENT_SLOTS {
         atomic.store_i64(&mut ready[i], 0)
     }
     recover()?
