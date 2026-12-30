@@ -1002,6 +1002,21 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     g_tbl.nulls[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     refreshNumber(p,g_tbl.row_tbl[row] as i32,cid,key)
     installCell(row as usize,n)
+    let tid = g_tbl.row_tbl[row] as usize
+    if cid == (g_tbl.pk_col[tid] as i32) && key.len > 0 {
+        var new_pk = TxHashBytes(key) as i64
+        if g_tbl.types[tid * 32 + (cid as usize)] == COL_INT {
+            let parsed = text.ParseInt(key)
+            if parsed.err == 0 {
+                new_pk = parsed.val
+            }
+        }
+        if new_pk != g_tbl.row_pk[row as usize] {
+            pk_unlink(row as usize)
+            g_tbl.row_pk[row as usize] = new_pk
+            pk_link(row as usize)
+        }
+    }
     tbl_reindex(row as usize, cid, false)
     if g_fts.count > 0 { FtsOnCellAfter(row as usize, g_tbl.row_tbl[row], cid, key) }
     return 0

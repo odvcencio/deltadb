@@ -1,0 +1,36 @@
+pkg storage
+
+test "TblSetCell updates primary key index for text and int keys" {
+    TblReset()
+    let tid = TblCreate(b"actors_pk_sync", false)
+    assert(tid >= 0)
+    assert(TblAddCol(tid, b"id", COL_TEXT, true) == 0)
+    assert(TblAddCol(tid, b"state", COL_TEXT, false) == 1)
+
+    let row = TblInsertAuto(tid)
+    assert(row >= 0)
+    assert(TblSetCell(row, 0, b"actor-1") == 0)
+    assert(TblSetCell(row, 1, b"cold") == 0)
+
+    var out: [4]u32
+    assert(TblSelectEq(tid, 0, b"actor-1", out[0..4]) == 1)
+    assert(out[0] == (row as u32))
+
+    assert(TblSetCell(row, 0, b"actor-2") == 0)
+    assert(TblSelectEq(tid, 0, b"actor-1", out[0..4]) == 0)
+    assert(TblSelectEq(tid, 0, b"actor-2", out[0..4]) == 1)
+    assert(out[0] == (row as u32))
+
+    let tid_int = TblCreate(b"items_int_pk_sync", false)
+    assert(tid_int >= 0)
+    assert(TblAddCol(tid_int, b"id", COL_INT, true) == 0)
+    let r2 = TblInsertAuto(tid_int)
+    assert(r2 >= 0)
+    assert(TblSetCell(r2, 0, b"42") == 0)
+    assert(TblSelectEq(tid_int, 0, b"42", out[0..4]) == 1)
+    assert(out[0] == (r2 as u32))
+    assert(TblSetCell(r2, 0, b"99") == 0)
+    assert(TblSelectEq(tid_int, 0, b"42", out[0..4]) == 0)
+    assert(TblSelectEq(tid_int, 0, b"99", out[0..4]) == 1)
+    assert(out[0] == (r2 as u32))
+}
