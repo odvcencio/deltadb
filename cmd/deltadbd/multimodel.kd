@@ -7,6 +7,7 @@ pkg main
 
 import (
     deltadb.storage
+    deltadb.search
     deltadb.vector
     deltadb.wire
     std.text
@@ -48,7 +49,8 @@ func mmHasMultimodel(s: []u8) -> bool {
             let st = i
             while i < s.len && ((s[i] >= 65 && s[i] <= 90) || (s[i] >= 97 && s[i] <= 122) || s[i] == 95) { i += 1 }
             let w = s[st..i]
-            if wire.PgwEq(w, b"match") || wire.PgwEq(w, b"fts_score") || wire.PgwEq(w, b"vec_score") {
+            if wire.PgwEq(w, b"match") || wire.PgwEq(w, b"fts_score") || wire.PgwEq(w, b"vec_score") ||
+                wire.PgwEq(w, b"match_phrase") || wire.PgwEq(w, b"match_substr") || wire.PgwEq(w, b"match_regex") || wire.PgwEq(w, b"highlight") {
                 return true
             }
             continue
@@ -271,6 +273,11 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
     var hasVecScore = false
     var vecIdCol: i32 = -1
 
+    var hasHighlight = false
+    var hlQueryBuf: [256]u8
+    var hlQueryLen: usize = 0
+
+    // Item kinds: 0 = column, 1 = FTS_SCORE, 2 = VEC_SCORE, 3 = HIGHLIGHT
     while true {
         if nItems >= 32 { cursor = suffix; return 0 }
         let tok = nextToken(s)
@@ -296,6 +303,25 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
             hasFtsScore = true
             itemKind[nItems] = 1
             itemCol[nItems] = fc
+            itemAliasLen[nItems] = 0
+            if take(s, b"as") {
+                let al = nextToken(s)
+                itemAliasOff[nItems] = aliasUsed
+                itemAliasLen[nItems] = copyAt(aliasBuf, aliasUsed, al) - aliasUsed
+                aliasUsed += itemAliasLen[nItems]
+            }
+            nItems += 1
+        } else if wire.PgwEq(tok, b"highlight") && take(s, b"(") {
+            let hc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if hc < 0 { fail StmtErr.NoColumn }
+            if !take(s, b",") { fail StmtErr.Syntax }
+            let hq = nextToken(s)
+            if !take(s, b")") { fail StmtErr.Syntax }
+            if hq.len > hlQueryBuf.len { fail StmtErr.TooLong }
+            hlQueryLen = copyAt(hlQueryBuf, 0, hq)
+            hasHighlight = true
+            itemKind[nItems] = 3
+            itemCol[nItems] = hc
             itemAliasLen[nItems] = 0
             if take(s, b"as") {
                 let al = nextToken(s)
@@ -341,9 +367,14 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
     if !take(s, b"from") { cursor = suffix; return 0 }
     let _tbl = nextToken(s)
 
-    // Parse WHERE: extract optional MATCH(<col>, '<q>') and relational slice.
+    // Parse WHERE: extract optional MATCH / MATCH_PHRASE / MATCH_SUBSTR / MATCH_REGEX and relational slice.
     var hasMatch = false
     var matchCol: i32 = -1
+    var hasAdvPred = false
+    var advKind: u8 = 0 // 1 = phrase, 2 = substr, 3 = regex
+    var advCol: i32 = -1
+    var advBuf: [256]u8
+    var advLen: usize = 0
     var relBuf: [1024]u8
     var relLen: usize = 0
     if take(s, b"where") {
@@ -351,6 +382,51 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
         while !eof {
             let sp = cursor
             if take(s, b"order") || take(s, b"limit") { cursor = sp; break }
+            if take(s, b"match_phrase") {
+                if !take(s, b"(") { fail StmtErr.Syntax }
+                let mc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+                if mc < 0 { fail StmtErr.NoColumn }
+                if !take(s, b",") { fail StmtErr.Syntax }
+                let mq = nextToken(s)
+                if !take(s, b")") { fail StmtErr.Syntax }
+                if mq.len > advBuf.len { fail StmtErr.TooLong }
+                advKind = 1
+                advCol = mc
+                advLen = copyAt(advBuf, 0, mq)
+                hasAdvPred = true
+                if !take(s, b"and") { break }
+                continue
+            }
+            if take(s, b"match_substr") {
+                if !take(s, b"(") { fail StmtErr.Syntax }
+                let mc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+                if mc < 0 { fail StmtErr.NoColumn }
+                if !take(s, b",") { fail StmtErr.Syntax }
+                let mq = nextToken(s)
+                if !take(s, b")") { fail StmtErr.Syntax }
+                if mq.len > advBuf.len { fail StmtErr.TooLong }
+                advKind = 2
+                advCol = mc
+                advLen = copyAt(advBuf, 0, mq)
+                hasAdvPred = true
+                if !take(s, b"and") { break }
+                continue
+            }
+            if take(s, b"match_regex") {
+                if !take(s, b"(") { fail StmtErr.Syntax }
+                let mc = storage.TblFindCol(tid, stripQual(nextToken(s)))
+                if mc < 0 { fail StmtErr.NoColumn }
+                if !take(s, b",") { fail StmtErr.Syntax }
+                let mq = nextToken(s)
+                if !take(s, b")") { fail StmtErr.Syntax }
+                if mq.len > advBuf.len { fail StmtErr.TooLong }
+                advKind = 3
+                advCol = mc
+                advLen = copyAt(advBuf, 0, mq)
+                hasAdvPred = true
+                if !take(s, b"and") { break }
+                continue
+            }
             if take(s, b"match") {
                 if !take(s, b"(") { fail StmtErr.Syntax }
                 let mc = storage.TblFindCol(tid, stripQual(nextToken(s)))
@@ -431,12 +507,13 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
         lim = number(nextToken(s))? as usize
     }
     if !done(s) { fail StmtErr.Syntax }
-    if !hasMatch && !hasFtsScore && !hasVecScore { cursor = suffix; return 0 }
+    if !hasMatch && !hasFtsScore && !hasVecScore && !hasAdvPred && !hasHighlight { cursor = suffix; return 0 }
 
     if explain {
         if hasVecScore && hasMatch && relLen > 0 { return single(out, b"QUERY PLAN", b"Hybrid Rel+FTS+Vector (VecScoreRowIds)", true) }
         if hasVecScore && relLen > 0 { return single(out, b"QUERY PLAN", b"Hybrid Rel+Vector (VecScoreRowIds)", true) }
         if hasVecScore { return single(out, b"QUERY PLAN", b"Vector Score Scan (VecScoreRowIds)", true) }
+        if hasAdvPred { return single(out, b"QUERY PLAN", b"deltadb.search Predicate Scan", true) }
         return single(out, b"QUERY PLAN", b"FTS BM25 Index Scan", true)
     }
 
@@ -476,6 +553,38 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
             }
         }
     }
+    if hasAdvPred {
+        var rxProg: search.RegexProg
+        var subNorm: [256]u8
+        var subNormLen: usize = 0
+        var docNorm: [4096]u8
+        if advKind == 2 {
+            subNormLen = search.NormalizeUtf8(advBuf[0..advLen], subNorm[..])
+        } else if advKind == 3 {
+            if !search.RegexCompile(advBuf[0..advLen], false, &mut rxProg) { fail StmtErr.BadValue }
+        }
+        var kept: usize = 0
+        for i in 0..n {
+            let r = queryRows[i] as i32
+            if storage.TblIsNull(r, advCol) { continue }
+            let cell = storage.TblCellView(r, advCol)
+            var hit = false
+            if advKind == 1 {
+                hit = search.SearchPhraseText(cell, advBuf[0..advLen], 0)
+            } else if advKind == 2 {
+                let dn = search.NormalizeUtf8(cell, docNorm[..])
+                hit = search.SimdFindSub(docNorm[0..dn], subNorm[0..subNormLen]) >= 0
+            } else if advKind == 3 {
+                hit = search.RegexFindSpan(&rxProg, cell, 0).found
+            }
+            if hit {
+                queryRows[kept] = queryRows[i]
+                mmFtsScores[kept] = mmFtsScores[i]
+                kept += 1
+            }
+        }
+        n = kept
+    }
     if n > 65536 { fail DbErr.ReplyTooLarge }
 
     // Step 2: Emit ranked results.
@@ -483,6 +592,10 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
     for i in 0..nItems {
         if itemKind[i] == 0 {
             p = column(out, p, storage.TblColumnName(tid, itemCol[i]), storage.TblColPgOid(tid, itemCol[i]))
+        } else if itemKind[i] == 3 {
+            var nm: []u8 = b"highlight"
+            if itemAliasLen[i] > 0 { nm = aliasBuf[itemAliasOff[i]..itemAliasOff[i] + itemAliasLen[i]] }
+            p = column(out, p, nm, 25)
         } else {
             var nm: []u8 = b"fts_score"
             if itemKind[i] == 2 { nm = b"vec_score" }
@@ -526,6 +639,10 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
                     let fe = mmFormatF32(out, fs, mmFtsScores[srcIdx])
                     be(out, p, fe - fs)
                     p = fe
+                } else if itemKind[i] == 3 {
+                    var hbuf: [512]u8
+                    let hlen = search.SearchHighlightText(storage.TblCellView(r, itemCol[i]), hlQueryBuf[0..hlQueryLen], b"<mark>", b"</mark>", 256, hbuf[..])
+                    p = field(out, p, hbuf[0..hlen])
                 } else {
                     let fs = p + 4
                     let fe = mmFormatF32(out, fs, topScores[ti])
@@ -568,6 +685,10 @@ func trySelectMultimodel(s: []u8, start: usize, tid: i32, explain: bool, mut out
         for i in 0..nItems {
             if itemKind[i] == 0 {
                 p = cellField(out, p, r, itemCol[i])?
+            } else if itemKind[i] == 3 {
+                var hbuf: [512]u8
+                let hlen = search.SearchHighlightText(storage.TblCellView(r, itemCol[i]), hlQueryBuf[0..hlQueryLen], b"<mark>", b"</mark>", 256, hbuf[..])
+                p = field(out, p, hbuf[0..hlen])
             } else {
                 let fs = p + 4
                 let fe = mmFormatF32(out, fs, mmFtsScores[srcIdx])

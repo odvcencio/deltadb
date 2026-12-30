@@ -292,5 +292,24 @@ func main() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock:ro, /env:r
     assert(vs > 0.0 && fs > 0.0)
     println("  OK temporal_as_of_lsn & hybrid_rel_fts_vec (vs={} fs={})", cellStr(buf[0..nh], &row, 2), cellStr(buf[0..nh], &row, 3))
 
+    // [9/9] deltadb.search SQL predicates: MATCH_PHRASE, MATCH_SUBSTR, MATCH_REGEX, HIGHLIGHT
+    println("[9/9] SQL Search Predicates (Phrase, Substr, Regex, Highlight)")
+    pc.Exec(b"CREATE TABLE articles (id INT PRIMARY KEY, body TEXT NOT NULL)")?
+    pc.Exec(b"INSERT INTO articles (id, body) VALUES (1,'Caf\xc3\xa9 lock free seqlock engine'),(2,'seqlock free lock reversed'),(3,'TblSetRowInline turboquant_v4 benchmark')")?
+    let nph = expectRows(&mut pc, b"SELECT id, HIGHLIGHT(body, 'seqlock') AS snip FROM articles WHERE MATCH_PHRASE(body, 'lock free seqlock')", 1, buf[..])?
+    assert(client.PgIterRows(buf[0..nph], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nph], &row, 0), "1"))
+    let snip = cellStr(buf[0..nph], &row, 1)
+    assert(text.Find(str.as_bytes(snip), b"<mark>seqlock</mark>").has_val)
+
+    let nsub = expectRows(&mut pc, b"SELECT id FROM articles WHERE MATCH_SUBSTR(body, 'caf\xc3\xa9')", 1, buf[..])?
+    assert(client.PgIterRows(buf[0..nsub], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nsub], &row, 0), "1"))
+
+    let nrx = expectRows(&mut pc, b"SELECT id FROM articles WHERE MATCH_REGEX(body, 'turboquant_v[0-9]+')", 1, buf[..])?
+    assert(client.PgIterRows(buf[0..nrx], 0, &mut row))
+    assert(str.eq(cellStr(buf[0..nrx], &row, 0), "3"))
+    println("  OK match_phrase/match_substr/match_regex/highlight")
+
     println("NATIVE_WAVE2_OK")
 }
