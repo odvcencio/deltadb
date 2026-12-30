@@ -216,6 +216,7 @@ func TblReset() {
     blobReset()
     BTreeReset()
     statsReset()
+    metaReset()
     for i in 0..TBL_MAX_TABLES { g_tbl.pk_tree[i] = -1 }
     for i in 0..TBL_IDX_MAX { g_tbl.idx_tree[i] = -1 }
 }
@@ -293,8 +294,20 @@ func tbl_find_name(start: usize, n: usize, name: []u8) -> i32 {
     return -1
 }
 
+func TblTableName(tid: i32) -> []u8 {
+    if !tbl_valid(tid) { return b"" }
+    return tbl_name(tid as usize)
+}
+
 func TblFind(name: []u8) -> i32 {
-    return tbl_find_name(0, g_tbl.tables, name)
+    let t = tbl_find_name(0, g_tbl.tables, name)
+    if t >= 0 && g_meta.tables[t].dropped {
+        for i in 0..g_tbl.tables {
+            if !g_meta.tables[i].dropped && TblEqual(tbl_name(i), name) { return i as i32 }
+        }
+        return -1
+    }
+    return t
 }
 
 func TblCreate(name: []u8, if_not_exists: bool) -> i32 {
@@ -408,7 +421,7 @@ func tbl_live(r: usize, t: i32) -> bool {
 func TblFindIndex(tid: i32, cid: i32) -> i32 {
     if !tbl_column(tid, cid) { return -1 }
     for i in 0..g_tbl.indexes {
-        if g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
+        if !g_meta.idx_dropped[i] && g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
     }
     return -1
 }
@@ -658,6 +671,7 @@ func TblSavepoint() {
     g_tbl.saved_indexes = g_tbl.indexes
     g_tbl.saved_free = g_tbl.free_count
     g_tbl.saved_limit = g_tbl.limit
+    metaSavepoint()
 }
 
 func TblRelease() {
@@ -704,6 +718,7 @@ func TblUndo() {
     g_tbl.free_count = g_tbl.saved_free
     g_tbl.limit = g_tbl.saved_limit
     g_tbl.tables = g_tbl.saved_tables
+    metaUndo()
     blobRollbackAll()
     for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
     undo.count = 0
@@ -814,7 +829,7 @@ func TblFindIntTree(tid: i32, cid: i32) -> i32 {
         return g_tbl.pk_tree[tid]
     }
     for i in 0..g_tbl.indexes {
-        if g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) && BTreeHealthy(g_tbl.idx_tree[i]) {
+        if !g_meta.idx_dropped[i] && g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) && BTreeHealthy(g_tbl.idx_tree[i]) {
             return g_tbl.idx_tree[i]
         }
     }
@@ -969,7 +984,14 @@ func TblLookupPKReadOnly(tid: i32, pk: i64) -> i32 {
 }
 
 func TblFindReadOnly(name: []u8) -> i32 {
-    return tbl_find_name(0, g_tbl.tables, name)
+    let t = tbl_find_name(0, g_tbl.tables, name)
+    if t >= 0 && g_meta.tables[t].dropped {
+        for i in 0..g_tbl.tables {
+            if !g_meta.tables[i].dropped && TblEqual(tbl_name(i), name) { return i as i32 }
+        }
+        return -1
+    }
+    return t
 }
 
 func TblFindColReadOnly(tid: i32, col_name: []u8) -> i32 {
@@ -980,7 +1002,7 @@ func TblFindColReadOnly(tid: i32, col_name: []u8) -> i32 {
 func TblFindIndexReadOnly(tid: i32, cid: i32) -> i32 {
     if !tbl_column(tid, cid) { return -1 }
     for i in 0..g_tbl.indexes {
-        if g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
+        if !g_meta.idx_dropped[i] && g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
     }
     return -1
 }

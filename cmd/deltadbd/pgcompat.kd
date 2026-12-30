@@ -1,0 +1,256 @@
+// Substantive PostgreSQL v3 compatibility: ParameterStatus/BackendKeyData,
+// SET/RESET/SHOW/DISCARD/DEALLOCATE, pg_catalog, information_schema,
+// scalar SELECT expressions, and rich type/DDL parsing.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.text
+)
+
+func pgParamStatus(mut out: []mut u8, pos: usize, key: []u8, val: []u8) -> usize {
+    if out.len < 7 || pos > out.len - 7 || key.len > out.len - pos - 7 || val.len > out.len - pos - 7 - key.len {
+        return pos
+    }
+    out[pos] = 83 // 'S'
+    var p = copyAt(out, pos + 5, key)
+    out[p] = 0
+    p = copyAt(out, p + 1, val)
+    out[p] = 0
+    p += 1
+    be(out, pos + 1, p - pos - 1)
+    return p
+}
+
+func pgStartupTail(id: usize, mut out: []mut u8) -> usize {
+    var p = copyAt(out, 0, b"R\x00\x00\x00\x08\x00\x00\x00\x00")
+    p = pgParamStatus(out, p, b"server_version", b"16.0 (DeltaDB pure Kuda)")
+    p = pgParamStatus(out, p, b"client_encoding", b"UTF8")
+    p = pgParamStatus(out, p, b"server_encoding", b"UTF8")
+    p = pgParamStatus(out, p, b"standard_conforming_strings", b"on")
+    p = pgParamStatus(out, p, b"integer_datetimes", b"on")
+    p = pgParamStatus(out, p, b"DateStyle", b"ISO, MDY")
+    p = pgParamStatus(out, p, b"TimeZone", b"UTC")
+    // BackendKeyData ('K')
+    if p + 19 <= out.len {
+        out[p] = 75
+        be(out, p + 1, 12)
+        be(out, p + 5, id + 1000)
+        be(out, p + 9, 0x44444232)
+        p += 13
+    }
+    return copyAt(out, p, b"Z\x00\x00\x00\x05I")
+}
+
+func pgTypeName(oid: u32) -> []u8 {
+    if oid == 20 { return b"bigint" }
+    if oid == 700 { return b"double precision" }
+    if oid == 16 { return b"boolean" }
+    return b"text"
+}
+
+func pgCatalogTables(mut out: []mut u8) -> usize ! DbErr {
+    var p = beginRow(out, 0, 84, 3)
+    p = column(out, p, b"schemaname", 25)
+    p = column(out, p, b"tablename", 25)
+    p = column(out, p, b"tableowner", 25)
+    be(out, 1, p - 1)
+    var rows: usize = 0
+    for t in 0..storage.TblCount() {
+        let tid = t as i32
+        if storage.TblIsDropped(tid) { continue }
+        let name = storage.TblTableName(tid)
+        if name.len == 0 { continue }
+        let base = p
+        p = beginRow(out, p, 68, 3)
+        p = field(out, p, b"public")
+        p = field(out, p, name)
+        p = field(out, p, b"deltadb")
+        be(out, base + 1, p - base - 1)
+        rows += 1
+    }
+    return selected(out, p, rows)
+}
+
+func pgCatalogClass(mut out: []mut u8) -> usize ! DbErr {
+    var p = beginRow(out, 0, 84, 4)
+    p = column(out, p, b"oid", 20)
+    p = column(out, p, b"relname", 25)
+    p = column(out, p, b"relkind", 25)
+    p = column(out, p, b"reltuples", 20)
+    be(out, 1, p - 1)
+    var rows: usize = 0
+    for t in 0..storage.TblCount() {
+        let tid = t as i32
+        if storage.TblIsDropped(tid) { continue }
+        let name = storage.TblTableName(tid)
+        if name.len == 0 { continue }
+        let base = p
+        p = beginRow(out, p, 68, 4)
+        p = numeric(out, p, (16384 + t) as u64)
+        p = field(out, p, name)
+        p = field(out, p, b"r")
+        p = numeric(out, p, storage.TblRowCount(tid) as u64)
+        be(out, base + 1, p - base - 1)
+        rows += 1
+    }
+    return selected(out, p, rows)
+}
+
+func pgCatalogColumns(mut out: []mut u8) -> usize ! DbErr {
+    var p = beginRow(out, 0, 84, 5)
+    p = column(out, p, b"table_schema", 25)
+    p = column(out, p, b"table_name", 25)
+    p = column(out, p, b"column_name", 25)
+    p = column(out, p, b"data_type", 25)
+    p = column(out, p, b"is_nullable", 25)
+    be(out, 1, p - 1)
+    var rows: usize = 0
+    for t in 0..storage.TblCount() {
+        let tid = t as i32
+        if storage.TblIsDropped(tid) { continue }
+        let tname = storage.TblTableName(tid)
+        if tname.len == 0 { continue }
+        for c in 0..storage.TblColCount(tid) {
+            let cid = c as i32
+            if p + 256 > out.len { fail DbErr.ReplyTooLarge }
+            let base = p
+            p = beginRow(out, p, 68, 5)
+            p = field(out, p, b"public")
+            p = field(out, p, tname)
+            p = field(out, p, storage.TblColumnName(tid, cid))
+            p = field(out, p, pgTypeName(storage.TblColPgOid(tid, cid)))
+            if storage.TblRequired(tid, cid) { p = field(out, p, b"NO") }
+            else { p = field(out, p, b"YES") }
+            be(out, base + 1, p - base - 1)
+            rows += 1
+        }
+    }
+    return selected(out, p, rows)
+}
+
+func pgCatalogNamespace(mut out: []mut u8) -> usize {
+    var p = beginRow(out, 0, 84, 2)
+    p = column(out, p, b"oid", 20)
+    p = column(out, p, b"nspname", 25)
+    be(out, 1, p - 1)
+    let b1 = p
+    p = beginRow(out, p, 68, 2)
+    p = numeric(out, p, 2200)
+    p = field(out, p, b"public")
+    be(out, b1 + 1, p - b1 - 1)
+    let b2 = p
+    p = beginRow(out, p, 68, 2)
+    p = numeric(out, p, 11)
+    p = field(out, p, b"pg_catalog")
+    be(out, b2 + 1, p - b2 - 1)
+    return selected(out, p, 2)
+}
+
+// Handles session commands, pg_catalog, information_schema, and scalar SELECTs.
+// Returns 0 if the statement is not a PG-compat / catalog command.
+func tryPgCompat(id: usize, s: []u8, mut out: []mut u8) -> usize ! (StmtErr | DbErr) uses /clock:ro {
+    cursor = 0
+    if take(s, b"set") {
+        let param = nextToken(s)
+        // Distinguish KV "SET key = val" from PG session "SET client_encoding TO 'UTF8'".
+        if wire.PgwEq(param, b"client_encoding") || wire.PgwEq(param, b"search_path") ||
+            wire.PgwEq(param, b"timezone") || wire.PgwEq(param, b"standard_conforming_strings") ||
+            wire.PgwEq(param, b"datestyle") || wire.PgwEq(param, b"extra_float_digits") ||
+            wire.PgwEq(param, b"application_name") || wire.PgwEq(param, b"statement_timeout") ||
+            wire.PgwEq(param, b"lock_timeout") || wire.PgwEq(param, b"synchronous_commit") ||
+            wire.PgwEq(param, b"default_transaction_isolation") {
+            return complete(out, 0, b"SET")
+        }
+        return 0
+    }
+    cursor = 0
+    if take(s, b"reset") { return complete(out, 0, b"RESET") }
+    cursor = 0
+    if take(s, b"discard") { return complete(out, 0, b"DISCARD ALL") }
+    cursor = 0
+    if take(s, b"deallocate") { return complete(out, 0, b"DEALLOCATE") }
+    cursor = 0
+    if take(s, b"vacuum") { return complete(out, 0, b"VACUUM") }
+    cursor = 0
+    if take(s, b"show") {
+        if take(s, b"deltadb.status") { return 0 }
+        let p = nextToken(s)
+        if wire.PgwEq(p, b"server_version") { return single(out, b"server_version", b"16.0 (DeltaDB pure Kuda)", true) }
+        if wire.PgwEq(p, b"transaction_isolation") { return single(out, b"transaction_isolation", b"serializable", true) }
+        if wire.PgwEq(p, b"standard_conforming_strings") { return single(out, b"standard_conforming_strings", b"on", true) }
+        if wire.PgwEq(p, b"client_encoding") || wire.PgwEq(p, b"server_encoding") { return single(out, p, b"UTF8", true) }
+        if wire.PgwEq(p, b"search_path") { return single(out, b"search_path", b"public", true) }
+        if wire.PgwEq(p, b"max_connections") { return single(out, b"max_connections", b"100", true) }
+        return single(out, p, b"on", true)
+    }
+    cursor = 0
+    if take(s, b"select") {
+        if take(s, b"current_database") { return single(out, b"current_database", b"deltadb", true) }
+        if take(s, b"current_schema") { return single(out, b"current_schema", b"public", true) }
+        if take(s, b"current_user") || take(s, b"session_user") { return single(out, b"current_user", b"deltadb", true) }
+        if take(s, b"current_lsn") {
+            take(s, b"(")
+            take(s, b")")
+            var p = beginRow(out, 0, 84, 1)
+            p = column(out, p, b"current_lsn", 20)
+            be(out, 1, p - 1)
+            let b0 = p
+            p = beginRow(out, p, 68, 1)
+            p = numeric(out, p, db.commit_lsn)
+            be(out, b0 + 1, p - b0 - 1)
+            return selected(out, p, 1)
+        }
+        if take(s, b"pg_backend_pid") {
+            var p = beginRow(out, 0, 84, 1)
+            p = column(out, p, b"pg_backend_pid", 20)
+            be(out, 1, p - 1)
+            let b0 = p
+            p = beginRow(out, p, 68, 1)
+            p = numeric(out, p, (id + 1000) as u64)
+            be(out, b0 + 1, p - b0 - 1)
+            return selected(out, p, 1)
+        }
+        // Constant scalar SELECT <num | 'str'> with no FROM clause (e.g. SELECT 1).
+        let tok = nextToken(s)
+        if !eof && done(s) {
+            if quoted { return single(out, b"?column?", tok, true) }
+            let ip = text.ParseInt(tok)
+            if ip.err == 0 {
+                var p = beginRow(out, 0, 84, 1)
+                p = column(out, p, b"?column?", 20)
+                be(out, 1, p - 1)
+                let b0 = p
+                p = beginRow(out, p, 68, 1)
+                p = field(out, p, tok)
+                be(out, b0 + 1, p - b0 - 1)
+                return selected(out, p, 1)
+            }
+            if wire.PgwEq(tok, b"true") || wire.PgwEq(tok, b"false") {
+                return single(out, b"?column?", tok, true)
+            }
+        }
+        // Virtual pg_catalog & information_schema tables.
+        cursor = 0
+        take(s, b"select")
+        // Skip projection list up to FROM.
+        while !eof && !take(s, b"from") { let _skip = nextToken(s) }
+        if !eof {
+            let tbl = nextToken(s)
+            if wire.PgwEq(tbl, b"pg_catalog.pg_tables") || wire.PgwEq(tbl, b"pg_tables") || wire.PgwEq(tbl, b"information_schema.tables") {
+                return pgCatalogTables(out)?
+            }
+            if wire.PgwEq(tbl, b"pg_catalog.pg_class") || wire.PgwEq(tbl, b"pg_class") {
+                return pgCatalogClass(out)?
+            }
+            if wire.PgwEq(tbl, b"pg_catalog.pg_attribute") || wire.PgwEq(tbl, b"pg_attribute") || wire.PgwEq(tbl, b"information_schema.columns") {
+                return pgCatalogColumns(out)?
+            }
+            if wire.PgwEq(tbl, b"pg_catalog.pg_namespace") || wire.PgwEq(tbl, b"pg_namespace") {
+                return pgCatalogNamespace(out)
+            }
+        }
+    }
+    return 0
+}

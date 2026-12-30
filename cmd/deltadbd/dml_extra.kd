@@ -1,0 +1,255 @@
+// Wave 2C DML helpers: CHECK constraint evaluation, ALTER TABLE ADD COLUMN,
+// INSERT ... ON CONFLICT DO NOTHING/UPDATE, and RETURNING reply capture.
+pkg main
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.text
+)
+
+@guarded
+var (
+    retOut: [65536]u8
+    retLen: usize = 0
+    retPos: usize = 0
+    retRows: usize = 0
+    retCols: [32]i32
+    retColCount: usize = 0
+    retActive: bool = false
+    retCollecting: bool = false
+)
+
+func retReset() {
+    retActive = false
+    retCollecting = false
+    retLen = 0
+    retPos = 0
+    retRows = 0
+    retColCount = 0
+}
+
+func parseReturning(s: []u8, tid: i32) -> bool ! StmtErr {
+    retReset()
+    if !take(s, b"returning") { return false }
+    var count: usize = 0
+    if take(s, b"*") {
+        while count < 32 && storage.TblColPgOid(tid, count as i32) != 0 {
+            retCols[count] = count as i32
+            count += 1
+        }
+    } else {
+        while true {
+            if count >= 32 { fail StmtErr.TooLong }
+            let cid = storage.TblFindCol(tid, stripQual(nextToken(s)))
+            if cid < 0 { fail StmtErr.NoColumn }
+            retCols[count] = cid
+            count += 1
+            if !take(s, b",") { break }
+        }
+    }
+    retColCount = count
+    retPos = beginRow(retOut, 0, 84, count)
+    for i in 0..count {
+        retPos = column(retOut, retPos, storage.TblColumnName(tid, retCols[i]), storage.TblColPgOid(tid, retCols[i]))
+    }
+    be(retOut, 1, retPos - 1)
+    retRows = 0
+    retCollecting = true
+    return true
+}
+
+func retAppendRow(row: i32) -> void ! DbErr {
+    if !retCollecting { return }
+    if retPos + 7 + retColCount * 32 + 64 > retOut.len { fail DbErr.ReplyTooLarge }
+    let base = retPos
+    retPos = beginRow(retOut, retPos, 68, retColCount)
+    for i in 0..retColCount {
+        retPos = cellField(retOut, retPos, row, retCols[i])?
+    }
+    be(retOut, base + 1, retPos - base - 1)
+    retRows += 1
+}
+
+func retFinish() {
+    if !retCollecting { return }
+    retLen = selected(retOut, retPos, retRows)
+    retCollecting = false
+    retActive = true
+}
+
+// Pre-scan a statement tail for `RETURNING ...` without advancing caller cursor.
+func scanReturning(s: []u8, tid: i32) -> bool ! StmtErr {
+    let saved = cursor
+    while cursor < s.len {
+        let tok = nextToken(s)
+        if eof { break }
+        if !quoted && wire.PgwEq(tok, b"returning") {
+            cursor -= tok.len
+            let ok = parseReturning(s, tid)?
+            cursor = saved
+            return ok
+        }
+    }
+    cursor = saved
+    return false
+}
+
+// Evaluate all CHECK (...) predicates stored on table `tid` against `row`.
+func checkConstraints(tid: i32, row: i32) -> void ! StmtErr {
+    let n = storage.TblCheckCount(tid)
+    if n == 0 { return }
+    let saved = cursor
+    let savedEof = eof
+    let savedQuoted = quoted
+    let savedProgTerms = terms
+    for i in 0..n {
+        let expr = storage.TblGetCheck(tid, i)
+        if expr.len == 0 { continue }
+        cursor = 0
+        compileWhere(expr, tid, -1)?
+        let hit = matches(row, -1)?
+        if !hit {
+            cursor = saved
+            eof = savedEof
+            quoted = savedQuoted
+            terms = savedProgTerms
+            fail StmtErr.CheckViolation
+        }
+    }
+    cursor = saved
+    eof = savedEof
+    quoted = savedQuoted
+    terms = savedProgTerms
+}
+
+// Handle `ALTER TABLE <t> ADD [COLUMN] <c> <type> [NOT NULL] [DEFAULT <v>]`.
+func alterTable(s: []u8) -> void ! StmtErr {
+    let tid = storage.TblFind(nextToken(s))
+    if tid < 0 { fail StmtErr.NoTable }
+    if !take(s, b"add") { fail StmtErr.Syntax }
+    take(s, b"column")
+    let col = nextToken(s)
+    if eof || col.len == 0 { fail StmtErr.Syntax }
+    let typ = nextToken(s)
+    var code: u8 = 2
+    if wire.PgwEq(typ, b"int") || wire.PgwEq(typ, b"integer") || wire.PgwEq(typ, b"bigint") ||
+        wire.PgwEq(typ, b"int2") || wire.PgwEq(typ, b"int4") || wire.PgwEq(typ, b"int8") || wire.PgwEq(typ, b"smallint") {
+        code = 1
+    } else if wire.PgwEq(typ, b"float") || wire.PgwEq(typ, b"float4") || wire.PgwEq(typ, b"float8") ||
+        wire.PgwEq(typ, b"real") || wire.PgwEq(typ, b"double") || wire.PgwEq(typ, b"numeric") || wire.PgwEq(typ, b"decimal") {
+        code = 3
+        if wire.PgwEq(typ, b"double") { take(s, b"precision") }
+    } else if wire.PgwEq(typ, b"bool") || wire.PgwEq(typ, b"boolean") {
+        code = 4
+    } else if wire.PgwEq(typ, b"varchar") || wire.PgwEq(typ, b"char") {
+        if take(s, b"(") {
+            while cursor < s.len && s[cursor] != 41 { cursor += 1 }
+            take(s, b")")
+        }
+    } else if !wire.PgwEq(typ, b"text") && !wire.PgwEq(typ, b"timestamp") && !wire.PgwEq(typ, b"timestamptz") &&
+        !wire.PgwEq(typ, b"date") && !wire.PgwEq(typ, b"uuid") && !wire.PgwEq(typ, b"bytea") &&
+        !wire.PgwEq(typ, b"json") && !wire.PgwEq(typ, b"blob") {
+        fail StmtErr.BadType
+    }
+    var required = false
+    var hasDef = false
+    var defBuf: [128]u8
+    var defLen: usize = 0
+    while true {
+        if take(s, b"not") {
+            if !take(s, b"null") { fail StmtErr.Syntax }
+            required = true
+        } else if take(s, b"default") {
+            let dtok = nextToken(s)
+            if eof { fail StmtErr.Syntax }
+            if dtok.len <= defBuf.len {
+                defLen = copyAt(defBuf, 0, dtok)
+                hasDef = true
+            }
+        } else { break }
+    }
+    if !done(s) { fail StmtErr.Syntax }
+    if storage.TblAlterAddCol(tid, col, code, required, hasDef, defBuf[0..defLen]) < 0 {
+        fail StmtErr.Refused
+    }
+}
+
+// Check if an `INSERT` tuple collides with an existing PK row.
+func findConflictPK(tid: i32, pk: i64) -> i32 {
+    if storage.TblPrimaryColumn(tid) < 0 { return -1 }
+    return storage.TblLookupPKReadOnly(tid, pk)
+}
+
+// Apply `DO UPDATE SET col = val [, ...]` onto an existing colliding row.
+func applyConflictUpdate(s: []u8, updateStart: usize, tid: i32, row: i32, legacy: bool) -> void ! (StmtErr | DbErr) {
+    let saved = cursor
+    cursor = updateStart
+    while true {
+        let cid = storage.TblFindCol(tid, nextToken(s))
+        if cid < 0 { cursor = saved; fail StmtErr.NoColumn }
+        if !take(s, b"=") { cursor = saved; fail StmtErr.Syntax }
+        let v = nextToken(s)
+        if eof || (!quoted && punctuation(v[0])) { cursor = saved; fail StmtErr.Syntax }
+        // Support EXCLUDED.col? Basic literal/arith first.
+        if !quoted && storage.TblColPgOid(tid, cid) == 20 && storage.TblFindCol(tid, v) == cid {
+            let opTok = nextToken(s)
+            if storage.TblEqual(opTok, b"+") || storage.TblEqual(opTok, b"-") {
+                let delta = signed(nextToken(s))?
+                applyArithCell(row, cid, opTok[0], delta)?
+                if !take(s, b",") { break }
+                continue
+            }
+            cursor = saved
+            fail StmtErr.Syntax
+        }
+        let isNull = !quoted && wire.PgwEq(v, b"null")
+        if isNull {
+            if !legacy && storage.TblRequired(tid, cid) { cursor = saved; fail StmtErr.NotNull }
+            if storage.TblSetNull(row, cid) != 0 { cursor = saved; fail StmtErr.Refused }
+        } else {
+            let _i = checkValue(tid, cid, v)?
+            setCell(row, cid, v)?
+        }
+        if !take(s, b",") { break }
+    }
+    if !legacy {
+        if !storage.TblCheckUniqueRow(tid, row as usize) { cursor = saved; fail DbErr.Duplicate }
+        if !storage.TblCheckChildFK(tid, row as usize) { cursor = saved; fail StmtErr.ForeignKeyViolation }
+        checkConstraints(tid, row)?
+    }
+    cursor = saved
+}
+
+// Parse optional `ON CONFLICT [(col)] DO NOTHING | DO UPDATE SET ...` starting at current cursor.
+// Returns: 0 = none, 1 = DO NOTHING, 2 = DO UPDATE (updateStart set).
+func peekOnConflict(s: []u8, tid: i32, updateStart: &mut usize) -> u8 ! StmtErr {
+    let saved = cursor
+    *updateStart = 0
+    // Skip past VALUES tuple list to look for ON CONFLICT.
+    while cursor < s.len {
+        let tok = nextToken(s)
+        if eof { break }
+        if !quoted && wire.PgwEq(tok, b"on") && take(s, b"conflict") {
+            if take(s, b"(") {
+                while !take(s, b")") {
+                    if eof { fail StmtErr.Syntax }
+                    let _skip = nextToken(s)
+                }
+            }
+            if !take(s, b"do") { fail StmtErr.Syntax }
+            if take(s, b"nothing") {
+                cursor = saved
+                return 1
+            }
+            if take(s, b"update") && take(s, b"set") {
+                *updateStart = cursor
+                cursor = saved
+                return 2
+            }
+            fail StmtErr.Syntax
+        }
+    }
+    cursor = saved
+    return 0
+}

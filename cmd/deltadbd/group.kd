@@ -35,6 +35,23 @@ inbox: [116]Mailbox
 batcher: CommitGroup
 )
 
+func hasWordCI(s: []u8, word: []u8) -> bool {
+    var i: usize = 0
+    var inStr = false
+    while i < s.len {
+        let c = s[i]
+        if c == 39 { inStr = !inStr; i += 1; continue }
+        if !inStr && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            let st = i
+            while i < s.len && ((s[i] >= 65 && s[i] <= 90) || (s[i] >= 97 && s[i] <= 122) || s[i] == 95) { i += 1 }
+            if wire.PgwEq(s[st..i], word) { return true }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 // Classify only commands with bounded replies. The actual parser still
 // checks the entire statement and the transaction state under the lock.
 func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
@@ -62,7 +79,11 @@ func pgReserve(id: usize, kind: u8, s: []u8) -> usize {
     if s.len + 2 > GROUP_LIMIT {
         return 0
     }
-    if wire.PgwEq(verb, b"insert") || wire.PgwEq(verb, b"update") || wire.PgwEq(verb, b"delete") || wire.PgwEq(verb, b"vec_upsert") {
+    if wire.PgwEq(verb, b"vec_upsert") {
+        return s.len + 2
+    }
+    if wire.PgwEq(verb, b"insert") || wire.PgwEq(verb, b"update") || wire.PgwEq(verb, b"delete") {
+        if hasWordCI(s, b"returning") { return 0 }
         return s.len + 2
     }
     return 0

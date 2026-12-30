@@ -1,0 +1,403 @@
+// Extended per-table schema metadata: DEFAULT, SERIAL sequences, UNIQUE,
+// composite PRIMARY KEY, CHECK expressions, FOREIGN KEY, DROP/TRUNCATE.
+pkg storage
+
+import (
+    deltadb.wire
+    std.text
+)
+
+const (
+    CON_MAX_UNIQ: usize = 4
+    CON_MAX_FK: usize = 4
+    CON_MAX_CHECK: usize = 4
+    CON_MAX_COLS: usize = 4
+)
+
+struct TableMeta {
+    // DEFAULT literal storage per column (offsets into default_pool).
+    has_default: [32]bool,
+    def_off: [32]u16,
+    def_len: [32]u16,
+    // SERIAL auto-increment per column.
+    is_serial: [32]bool,
+    next_seq: [32]i64,
+    // Composite PRIMARY KEY columns (when pk_ncol > 1).
+    pk_cols: [4]i32,
+    pk_ncol: usize,
+    // UNIQUE constraints (each covers 1..4 columns).
+    uniq_cols: [16]i32,
+    uniq_ncol: [4]u8,
+    uniq_count: usize,
+    // FOREIGN KEY constraints.
+    fk_col: [4]i32,
+    fk_parent_tid: [4]i32,
+    fk_parent_col: [4]i32,
+    fk_count: usize,
+    // CHECK constraint SQL texts (offsets into chk_pool).
+    chk_off: [4]u16,
+    chk_len: [4]u16,
+    chk_count: usize,
+    // Dropped table tombstone.
+    dropped: bool,
+}
+
+struct MetaStore {
+    tables: [16]TableMeta,
+    def_pool: [16384]u8,
+    def_used: usize,
+    chk_pool: [8192]u8,
+    chk_used: usize,
+    idx_dropped: [16]bool,
+    saved_dropped: [16]bool,
+    saved_cols: [16]u8,
+    saved_idx_dropped: [16]bool,
+    saved_uniq_count: [16]usize,
+    saved_fk_count: [16]usize,
+    saved_chk_count: [16]usize,
+    saved_def_used: usize,
+    saved_chk_used: usize,
+}
+
+var g_meta: MetaStore
+
+func metaReset() {
+    g_meta.def_used = 0
+    g_meta.chk_used = 0
+    for i in 0..TBL_IDX_MAX {
+        g_meta.idx_dropped[i] = false
+    }
+    for t in 0..TBL_MAX_TABLES {
+        metaResetTable(t)
+    }
+}
+
+func metaSavepoint() {
+    g_meta.saved_def_used = g_meta.def_used
+    g_meta.saved_chk_used = g_meta.chk_used
+    for i in 0..TBL_IDX_MAX {
+        g_meta.saved_idx_dropped[i] = g_meta.idx_dropped[i]
+    }
+    for t in 0..TBL_MAX_TABLES {
+        g_meta.saved_dropped[t] = g_meta.tables[t].dropped
+        g_meta.saved_cols[t] = g_tbl.cols[t]
+        g_meta.saved_uniq_count[t] = g_meta.tables[t].uniq_count
+        g_meta.saved_fk_count[t] = g_meta.tables[t].fk_count
+        g_meta.saved_chk_count[t] = g_meta.tables[t].chk_count
+    }
+}
+
+func metaUndo() {
+    g_meta.def_used = g_meta.saved_def_used
+    g_meta.chk_used = g_meta.saved_chk_used
+    for i in 0..TBL_IDX_MAX {
+        g_meta.idx_dropped[i] = g_meta.saved_idx_dropped[i]
+    }
+    for t in 0..TBL_MAX_TABLES {
+        g_meta.tables[t].dropped = g_meta.saved_dropped[t]
+        g_tbl.cols[t] = g_meta.saved_cols[t]
+        g_meta.tables[t].uniq_count = g_meta.saved_uniq_count[t]
+        g_meta.tables[t].fk_count = g_meta.saved_fk_count[t]
+        g_meta.tables[t].chk_count = g_meta.saved_chk_count[t]
+    }
+}
+
+func metaResetTable(t: usize) {
+    g_meta.tables[t].pk_ncol = 0
+    g_meta.tables[t].uniq_count = 0
+    g_meta.tables[t].fk_count = 0
+    g_meta.tables[t].chk_count = 0
+    g_meta.tables[t].dropped = false
+    for c in 0..TBL_MAX_COLS {
+        g_meta.tables[t].has_default[c] = false
+        g_meta.tables[t].def_off[c] = 0
+        g_meta.tables[t].def_len[c] = 0
+        g_meta.tables[t].is_serial[c] = false
+        g_meta.tables[t].next_seq[c] = 1
+    }
+}
+
+func TblSetDefault(tid: i32, cid: i32, val: []u8) -> bool {
+    if !tbl_column(tid, cid) || g_meta.def_used + val.len > g_meta.def_pool.len { return false }
+    let off = g_meta.def_used
+    tbl_copy(g_meta.def_pool, off, val)
+    g_meta.def_used = off + val.len
+    g_meta.tables[tid].has_default[cid] = true
+    g_meta.tables[tid].def_off[cid] = off as u16
+    g_meta.tables[tid].def_len[cid] = val.len as u16
+    return true
+}
+
+func TblHasDefault(tid: i32, cid: i32) -> bool {
+    return tbl_column(tid, cid) && g_meta.tables[tid].has_default[cid]
+}
+
+func TblGetDefault(tid: i32, cid: i32) -> []u8 {
+    if !TblHasDefault(tid, cid) { return b"" }
+    let off = g_meta.tables[tid].def_off[cid] as usize
+    let len = g_meta.tables[tid].def_len[cid] as usize
+    return g_meta.def_pool[off..off + len]
+}
+
+func TblSetSerial(tid: i32, cid: i32) {
+    if !tbl_column(tid, cid) { return }
+    g_meta.tables[tid].is_serial[cid] = true
+    g_meta.tables[tid].next_seq[cid] = 1
+}
+
+func TblIsSerial(tid: i32, cid: i32) -> bool {
+    return tbl_column(tid, cid) && g_meta.tables[tid].is_serial[cid]
+}
+
+func TblNextSerial(tid: i32, cid: i32) -> i64 {
+    if !TblIsSerial(tid, cid) { return 0 }
+    let v = g_meta.tables[tid].next_seq[cid]
+    g_meta.tables[tid].next_seq[cid] = v + 1
+    return v
+}
+
+func TblBumpSerial(tid: i32, cid: i32, seen: i64) {
+    if !TblIsSerial(tid, cid) { return }
+    if seen >= g_meta.tables[tid].next_seq[cid] {
+        g_meta.tables[tid].next_seq[cid] = seen + 1
+    }
+}
+
+func TblSetCompositePK(tid: i32, cols: []i32) -> bool {
+    if !tbl_valid(tid) || cols.len == 0 || cols.len > CON_MAX_COLS { return false }
+    if g_tbl.counts[tid] != 0 { return false }
+    for i in 0..cols.len {
+        if !tbl_column(tid, cols[i]) { return false }
+        g_meta.tables[tid].pk_cols[i] = cols[i]
+        g_tbl.required[tid * 32 + cols[i]] = true
+    }
+    g_meta.tables[tid].pk_ncol = cols.len
+    g_tbl.pk_col[tid] = 255
+    return TblAddUnique(tid, cols)
+}
+
+func TblCompositePKCount(tid: i32) -> usize {
+    if !tbl_valid(tid) { return 0 }
+    return g_meta.tables[tid].pk_ncol
+}
+
+func TblCompositePKCol(tid: i32, i: usize) -> i32 {
+    if !tbl_valid(tid) || i >= g_meta.tables[tid].pk_ncol { return -1 }
+    return g_meta.tables[tid].pk_cols[i]
+}
+
+func TblAddUnique(tid: i32, cols: []i32) -> bool {
+    if !tbl_valid(tid) || cols.len == 0 || cols.len > CON_MAX_COLS { return false }
+    let u = g_meta.tables[tid].uniq_count
+    if u >= CON_MAX_UNIQ { return false }
+    for i in 0..cols.len {
+        if !tbl_column(tid, cols[i]) { return false }
+        g_meta.tables[tid].uniq_cols[u * CON_MAX_COLS + i] = cols[i]
+    }
+    g_meta.tables[tid].uniq_ncol[u] = cols.len as u8
+    g_meta.tables[tid].uniq_count = u + 1
+    return true
+}
+
+func TblCheckUniqueRow(tid: i32, row: usize) -> bool {
+    if !tbl_valid(tid) || g_meta.tables[tid].uniq_count == 0 { return true }
+    let t = tid as usize
+    for u in 0..g_meta.tables[t].uniq_count {
+        let nc = g_meta.tables[t].uniq_ncol[u] as usize
+        var anyNull = false
+        for j in 0..nc {
+            if TblIsNull(row as i32, g_meta.tables[t].uniq_cols[u * CON_MAX_COLS + j]) {
+                anyNull = true
+                break
+            }
+        }
+        if anyNull { continue }
+        for r in 0..g_tbl.limit {
+            if r == row || !tbl_live(r, tid) { continue }
+            var matchAll = true
+            for j in 0..nc {
+                let c = g_meta.tables[t].uniq_cols[u * CON_MAX_COLS + j]
+                if TblIsNull(r as i32, c) || !TblEqual(tbl_cell(r, c as usize), tbl_cell(row, c as usize)) {
+                    matchAll = false
+                    break
+                }
+            }
+            if matchAll { return false }
+        }
+    }
+    return true
+}
+
+func TblAddForeignKey(tid: i32, col: i32, parentTid: i32, parentCol: i32) -> bool {
+    if !tbl_column(tid, col) || !tbl_column(parentTid, parentCol) { return false }
+    let f = g_meta.tables[tid].fk_count
+    if f >= CON_MAX_FK { return false }
+    g_meta.tables[tid].fk_col[f] = col
+    g_meta.tables[tid].fk_parent_tid[f] = parentTid
+    g_meta.tables[tid].fk_parent_col[f] = parentCol
+    g_meta.tables[tid].fk_count = f + 1
+    return true
+}
+
+// Verify child row satisfies all FK constraints (NULL child values always allowed).
+func TblCheckChildFK(tid: i32, row: usize) -> bool {
+    if !tbl_valid(tid) || g_meta.tables[tid].fk_count == 0 { return true }
+    let t = tid as usize
+    for f in 0..g_meta.tables[t].fk_count {
+        let col = g_meta.tables[t].fk_col[f]
+        if TblIsNull(row as i32, col) { continue }
+        let ptid = g_meta.tables[t].fk_parent_tid[f]
+        let pcol = g_meta.tables[t].fk_parent_col[f]
+        let val = tbl_cell(row, col as usize)
+        var found = false
+        if pcol == (g_tbl.pk_col[ptid] as i32) && g_tbl.types[ptid * 32 + pcol] == COL_INT {
+            let p = text.ParseInt(val)
+            if p.err == 0 && TblLookupPKReadOnly(ptid, p.val) >= 0 { found = true }
+        } else {
+            for pr in 0..g_tbl.limit {
+                if tbl_live(pr, ptid) && !TblIsNull(pr as i32, pcol) && TblEqual(tbl_cell(pr, pcol as usize), val) {
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { return false }
+    }
+    return true
+}
+
+// Verify deleting/changing a parent row leaves no dangling child references.
+func TblCheckParentFKDelete(parentTid: i32, row: usize) -> bool {
+    if !tbl_valid(parentTid) { return true }
+    for t in 0..g_tbl.tables {
+        if g_meta.tables[t].dropped || g_meta.tables[t].fk_count == 0 { continue }
+        for f in 0..g_meta.tables[t].fk_count {
+            if g_meta.tables[t].fk_parent_tid[f] != parentTid { continue }
+            let pcol = g_meta.tables[t].fk_parent_col[f]
+            if TblIsNull(row as i32, pcol) { continue }
+            let pval = tbl_cell(row, pcol as usize)
+            let ccol = g_meta.tables[t].fk_col[f]
+            for cr in 0..g_tbl.limit {
+                if tbl_live(cr, t as i32) && !TblIsNull(cr as i32, ccol) && TblEqual(tbl_cell(cr, ccol as usize), pval) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+func TblAddCheck(tid: i32, expr: []u8) -> bool {
+    if !tbl_valid(tid) || g_meta.chk_used + expr.len > g_meta.chk_pool.len { return false }
+    let c = g_meta.tables[tid].chk_count
+    if c >= CON_MAX_CHECK { return false }
+    let off = g_meta.chk_used
+    tbl_copy(g_meta.chk_pool, off, expr)
+    g_meta.chk_used = off + expr.len
+    g_meta.tables[tid].chk_off[c] = off as u16
+    g_meta.tables[tid].chk_len[c] = expr.len as u16
+    g_meta.tables[tid].chk_count = c + 1
+    return true
+}
+
+func TblCheckCount(tid: i32) -> usize {
+    if !tbl_valid(tid) { return 0 }
+    return g_meta.tables[tid].chk_count
+}
+
+func TblGetCheck(tid: i32, i: usize) -> []u8 {
+    if !tbl_valid(tid) || i >= g_meta.tables[tid].chk_count { return b"" }
+    let off = g_meta.tables[tid].chk_off[i] as usize
+    let len = g_meta.tables[tid].chk_len[i] as usize
+    return g_meta.chk_pool[off..off + len]
+}
+
+func TblIsDropped(tid: i32) -> bool {
+    return tbl_valid(tid) && g_meta.tables[tid].dropped
+}
+
+func TblIndexDropped(iid: i32) -> bool {
+    return iid >= 0 && (iid as usize) < g_tbl.indexes && g_meta.idx_dropped[iid]
+}
+
+func TblTruncate(tid: i32) -> bool {
+    if !tbl_valid(tid) { return false }
+    for r in 0..g_tbl.limit {
+        if tbl_live(r, tid) {
+            TblDeleteRow(r)
+        }
+    }
+    return true
+}
+
+func TblDropTable(tid: i32) -> bool {
+    if !tbl_valid(tid) || g_meta.tables[tid].dropped { return false }
+    TblTruncate(tid)
+    for i in 0..g_tbl.indexes {
+        if g_tbl.idx_tbl[i] == (tid as u8) {
+            g_meta.idx_dropped[i] = true
+        }
+    }
+    g_meta.tables[tid].dropped = true
+    return true
+}
+
+func TblDropIndex(name: []u8) -> i32 {
+    let iid = TblFindIndexByName(name)
+    if iid < 0 { return -1 }
+    g_meta.idx_dropped[iid] = true
+    return iid
+}
+
+func TblFindIndexByName(name: []u8) -> i32 {
+    for i in 0..g_tbl.indexes {
+        if g_meta.idx_dropped[i] { continue }
+        if TblEqual(tbl_name(528 + i), name) { return i as i32 }
+    }
+    return -1
+}
+
+func TblAlterAddCol(tid: i32, colName: []u8, colType: u8, required: bool, hasDef: bool, defVal: []u8) -> i32 {
+    if !tbl_valid(tid) || g_meta.tables[tid].dropped { return -TBL_ERR_NOT_FOUND }
+    if required && !hasDef && g_tbl.counts[tid] > 0 { return -TBL_ERR_COL }
+    let cid = TblAddCol(tid, colName, colType, false)
+    if cid < 0 { return cid }
+    if hasDef {
+        if !TblSetDefault(tid, cid, defVal) { return -TBL_ERR_FULL }
+    }
+    if required {
+        g_tbl.required[tid * 32 + cid] = true
+    }
+    for r in 0..g_tbl.limit {
+        if tbl_live(r, tid) {
+            if hasDef {
+                let rc = TblSetCell(r as i32, cid, defVal)
+                if rc != 0 { return rc }
+            } else {
+                let rc = TblSetNull(r as i32, cid)
+                if rc != 0 { return rc }
+            }
+        }
+    }
+    return cid
+}
+
+func TblIndexName(iid: i32) -> []u8 {
+    if iid < 0 || (iid as usize) >= g_tbl.indexes { return b"" }
+    return tbl_name(528 + (iid as usize))
+}
+
+func TblIndexTable(iid: i32) -> i32 {
+    if iid < 0 || (iid as usize) >= g_tbl.indexes { return -1 }
+    return g_tbl.idx_tbl[iid] as i32
+}
+
+func TblIndexCol(iid: i32) -> i32 {
+    if iid < 0 || (iid as usize) >= g_tbl.indexes { return -1 }
+    return g_tbl.idx_col[iid] as i32
+}
+
+func TblColCount(tid: i32) -> usize {
+    if !tbl_valid(tid) { return 0 }
+    return g_tbl.cols[tid] as usize
+}
