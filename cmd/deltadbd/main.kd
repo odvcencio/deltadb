@@ -1789,6 +1789,27 @@ func undoPreview() -> void ! StmtErr {
     }
 }
 
+// Release writeSeq while standalone fsync runs so seqlock readers observe
+// exact committed state S_k lock-free across the ~3.5 ms disk sync.
+func fsyncCleanStandalone(kind: u8, payload: []u8) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
+    let wasOdd = (atomic.load_i64(&writeSeq) & 1) == 1
+    if !wasOdd {
+        proposeRecord(kind, payload)?
+        return
+    }
+    let _u = undoPreview()
+    endWriteSeq()
+    let r = proposeRecord(kind, payload)
+    beginWriteSeq()
+    if r.err != 0 {
+        storage.TblSavepoint()
+        r?
+    }
+    storage.TblSavepoint()
+    preview = false
+    applyEntry(kind, payload)?
+}
+
 func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> void ! (StmtErr | DbErr | storage.WalErr | Errno) uses /fs:rw {
     if db.follower { fail DbErr.NotLeader; }
     if describing { fail StmtErr.Describing; }
@@ -1812,7 +1833,11 @@ func change(id: usize, kind: u8, payload: []u8, keyKind: u8, hash: u64) -> void 
     }
     if clients[id].tx < 0 {
         certify(tx)?
-        proposeRecord(kind,payload)?
+        if preview && !retActive && !batcher.collecting && !incrementalGroup && peerCount == 0 && kind != 8 && payload.len <= 8192 {
+            fsyncCleanStandalone(kind, payload)?
+        } else {
+            proposeRecord(kind,payload)?
+        }
         if !batcher.collecting && peerCount == 0 && kind == 8 {
             preview = false
             upsert(payload,false)?

@@ -239,11 +239,30 @@ func commitMulti(lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | stor
     if peerCount == 0 {
         if batcher.used > 0 {
             let data = batcher.data[0..batcher.used]
-            let synced = appendRecord(9, data)
-            if synced.err != 0 {
+            let unlockReaders = batcher.used <= 8192 && (atomic.load_i64(&writeSeq) & 1) == 1
+            if unlockReaders {
                 let _u = undoPreview()
+                endWriteSeq()
+            }
+            let synced = appendRecord(9, data)
+            if unlockReaders {
+                beginWriteSeq()
+            }
+            if synced.err != 0 {
+                if !unlockReaders {
+                    let _u = undoPreview()
+                }
                 halted = true
                 synced?
+            }
+            if unlockReaders {
+                storage.TblSavepoint()
+                let re = applyBatch(data)
+                if re.err != 0 {
+                    let _u2 = undoPreview()
+                    halted = true
+                    re?
+                }
             }
             storage.TblReleaseHistory(db.commit_lsn)
             stagedVectors = false
@@ -333,14 +352,14 @@ func groupRequest(id: usize, s: []u8, reserve: usize, lock: chan<u8>, gate: chan
     atomic.store_i64(&mut ready[id], 1)
     let permit = <-gate
     let token = <-lock
-    beginWriteSeq()
     if atomic.load_i64(&ready[id]) == 1 {
+        beginWriteSeq()
         flushGroup(id, lock)
+        endWriteSeq()
     }
     assert(atomic.load_i64(&ready[id]) == 2)
     let n = copyAt(out, 0, inbox[id].output[0..inbox[id].reply])
     atomic.store_i64(&mut ready[id], 0)
-    endWriteSeq()
     lock <- token
     gate <- permit
     return n
