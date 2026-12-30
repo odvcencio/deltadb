@@ -28,7 +28,7 @@ struct PgPrepared {
 
 @guarded
 var (
-    pgStmts: [128]PgPrepared
+    pgStmts: [100]PgPrepared
     bound: [8192]u8
 )
 

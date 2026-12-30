@@ -22,9 +22,9 @@ const (
     KV_LIVE: u8 = 1
     KV_TOMB: u8 = 2
     RESP_SLOTS: usize = 16
-    PG_SLOTS: usize = 128
-    CLIENT_SLOTS: usize = 144
-    RAFT_SLOT: usize = 144
+    PG_SLOTS: usize = 100
+    CLIENT_SLOTS: usize = 116
+    RAFT_SLOT: usize = 116
 )
 
 struct ServerState {
@@ -64,7 +64,7 @@ var (
     queryRows: [1048576]u32
     joinRight: [8193]i32
     joinLeft: [8193]u32
-    clients: [148]Session
+    clients: [120]Session
     // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
     snapshot: [234881024]u8
     rpc: [234881024]u8
@@ -2364,43 +2364,63 @@ func listen(addr: str) -> !i32 uses /net/tcp:rw {
     return net.listen(addr)?
 }
 
-func fourWorkers(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
+func respPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    par {
+        worker(listener,0,lock,gate)
+        worker(listener,1,lock,gate)
+        worker(listener,2,lock,gate)
+        worker(listener,3,lock,gate)
+        worker(listener,4,lock,gate)
+        worker(listener,5,lock,gate)
+        worker(listener,6,lock,gate)
+        worker(listener,7,lock,gate)
+        worker(listener,8,lock,gate)
+        worker(listener,9,lock,gate)
+        worker(listener,10,lock,gate)
+        worker(listener,11,lock,gate)
+        worker(listener,12,lock,gate)
+        worker(listener,13,lock,gate)
+        worker(listener,14,lock,gate)
+        worker(listener,15,lock,gate)
+    }
+}
+
+func pgGroup25(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
     par {
         worker(listener,first+0,lock,gate)
         worker(listener,first+1,lock,gate)
         worker(listener,first+2,lock,gate)
         worker(listener,first+3,lock,gate)
-    }
-}
-
-func respPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
-    par {
-        fourWorkers(listener,lock,gate,0)
-        fourWorkers(listener,lock,gate,4)
-        fourWorkers(listener,lock,gate,8)
-        fourWorkers(listener,lock,gate,12)
-    }
-}
-
-func sixteenWorkers(listener: i32, lock: chan<u8>, gate: chan<u8>, first: usize) uses /net/tcp:rw, /clock:ro, /fs:rw {
-    par {
-        fourWorkers(listener,lock,gate,first+0)
-        fourWorkers(listener,lock,gate,first+4)
-        fourWorkers(listener,lock,gate,first+8)
-        fourWorkers(listener,lock,gate,first+12)
+        worker(listener,first+4,lock,gate)
+        worker(listener,first+5,lock,gate)
+        worker(listener,first+6,lock,gate)
+        worker(listener,first+7,lock,gate)
+        worker(listener,first+8,lock,gate)
+        worker(listener,first+9,lock,gate)
+        worker(listener,first+10,lock,gate)
+        worker(listener,first+11,lock,gate)
+        worker(listener,first+12,lock,gate)
+        worker(listener,first+13,lock,gate)
+        worker(listener,first+14,lock,gate)
+        worker(listener,first+15,lock,gate)
+        worker(listener,first+16,lock,gate)
+        worker(listener,first+17,lock,gate)
+        worker(listener,first+18,lock,gate)
+        worker(listener,first+19,lock,gate)
+        worker(listener,first+20,lock,gate)
+        worker(listener,first+21,lock,gate)
+        worker(listener,first+22,lock,gate)
+        worker(listener,first+23,lock,gate)
+        worker(listener,first+24,lock,gate)
     }
 }
 
 func pgPool(listener: i32, lock: chan<u8>, gate: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     par {
-        sixteenWorkers(listener,lock,gate,16)
-        sixteenWorkers(listener,lock,gate,32)
-        sixteenWorkers(listener,lock,gate,48)
-        sixteenWorkers(listener,lock,gate,64)
-        sixteenWorkers(listener,lock,gate,80)
-        sixteenWorkers(listener,lock,gate,96)
-        sixteenWorkers(listener,lock,gate,112)
-        sixteenWorkers(listener,lock,gate,128)
+        pgGroup25(listener,lock,gate,16)
+        pgGroup25(listener,lock,gate,41)
+        pgGroup25(listener,lock,gate,66)
+        pgGroup25(listener,lock,gate,91)
     }
 }
 

@@ -19,7 +19,7 @@ struct Mailbox {
 }
 
 struct CommitGroup {
-    ids: [144]usize,
+    ids: [116]usize,
     count: usize,
     data: [65400]u8,
     used: usize,
@@ -30,8 +30,8 @@ struct CommitGroup {
 }
 
 @guarded
-var (ready: [144]i64
-inbox: [144]Mailbox
+var (ready: [116]i64
+inbox: [116]Mailbox
 batcher: CommitGroup
 )
 
