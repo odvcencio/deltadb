@@ -6,19 +6,24 @@ check main.pgSession
 0 call.main.clientDeadline 1
 1 let.opening=clientDeadline() 2
 2 call.main.receive(fd,buf[0..4],opening) 3
+2 call.main.send 2
 3 call.main.receive(fd,buf[4..n],opening) 4
 4 yes.code==196608 5
 4 not.code==196608 2
 5 yes.passwordSet 6
 5 not.passwordSet 9
 6 call.main.receive(fd,buf[0..5],opening) 7
+6 call.main.send 6
 7 call.main.receive(fd,buf[5..length+1],opening) 8
+7 call.main.send 7
 7 return 7
 8 return 8
+8 call.main.send 8
 7 call.main.resetPrepared 10
 8 call.main.resetPrepared 10
 9 call.main.resetPrepared 10
 10 call.main.clientDeadline 11
+10 call.main.send 10
 11 let.deadline=clientDeadline() 12
 12 call.main.receive(fd,buf[0..5],deadline) 13
 13 return 13
@@ -27,6 +32,8 @@ check main.pgSession
 16 yes.reserve>0 17
 17 call.main.groupRequest(id,buf[5..n+1],reserve,lock,gate,out) 10
 16 not.reserve>0 18
+18 call.main.pgTryFastRead 18
+18 call.main.send 10
 18 call.main.pgMessage 15
 15 call.main.pgFinish 10
 

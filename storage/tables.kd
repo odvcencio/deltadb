@@ -10,9 +10,9 @@ const (
     TBL_MAX_COLS: usize = 32
     TBL_MAX_ROWS: usize = 1048576
     TBL_NAME_CAP: usize = 32
-    TBL_INLINE_CAP: usize = 32
+    TBL_INLINE_CAP: usize = 96
     TBL_VAL_CAP: usize = 32768
-    TBL_TEXT_POOL_CAP: usize = 8388608
+    TBL_TEXT_POOL_CAP: usize = 33554432
     TBL_IDX_MAX: usize = 16
     TBL_IDX_SLOTS: usize = 16384
     COL_INT: u8 = 1
@@ -57,8 +57,6 @@ struct TableStorage {
     // Cache the first four integer columns. Later columns decode from pages.
     row_number: [4194304]i64,
     decoded: [1048576]u32,
-    text_pool: [8388608]u8,
-    text_pool_len: usize,
     idx_tbl: [16]u8,
     idx_col: [16]u8,
     // Zero ends a chain, 65535 marks a deletion, other entries are row + 1.
@@ -107,7 +105,8 @@ struct MemberUndo {
     saved_limit: usize,
     saved_tables: usize,
     saved_indexes: usize,
-    saved_pool_len: usize,
+    saved_blob_alloc: usize,
+    saved_blob_defer: usize,
     low: usize,
     rows: [65536]u32,
     live: [65536]bool,
@@ -132,7 +131,8 @@ func TblMemberBegin() {
     memberUndo.saved_limit = g_tbl.limit
     memberUndo.saved_tables = g_tbl.tables
     memberUndo.saved_indexes = g_tbl.indexes
-    memberUndo.saved_pool_len = g_tbl.text_pool_len
+    memberUndo.saved_blob_alloc = blobs.alloc_count
+    memberUndo.saved_blob_defer = blobs.defer_count
 }
 
 func TblMemberCommit() {
@@ -151,12 +151,11 @@ func TblMemberRollback() -> bool {
         return false
     }
     g_tbl.indexes = memberUndo.saved_indexes
-    g_tbl.text_pool_len = memberUndo.saved_pool_len
     var i = memberUndo.count
     while i > 0 {
         i -= 1
         let r = memberUndo.rows[i] as usize
-        if g_tbl.row_used[r] { detach(r) }
+        if g_tbl.row_used[r] { detachNoFree(r) }
         if memberUndo.live[i] {
             let t = memberUndo.table[i]
             g_tbl.row_used[r] = true
@@ -174,6 +173,7 @@ func TblMemberRollback() -> bool {
             tbl_reindex(r, -1, false)
         }
     }
+    blobRollbackTo(memberUndo.saved_blob_alloc, memberUndo.saved_blob_defer)
     var j = memberUndo.low
     while j < memberUndo.saved_free {
         let idx = memberUndo.saved_free - 1 - j
@@ -194,7 +194,6 @@ func TblReset() {
     TblRelease()
     g_tbl.tables = 0
     g_tbl.indexes = 0
-    g_tbl.text_pool_len = 0
     g_tbl.last_used_index = false
     g_tbl.explain_len = 0
     for r in 0..g_tbl.limit {
@@ -206,6 +205,7 @@ func TblReset() {
     g_tbl.limit = 0
     g_tbl.free_count = 0
     resetPages()
+    blobReset()
 }
 
 func tbl_free_list() {
@@ -236,15 +236,29 @@ func TblRowCount(tid: i32) -> u32 {
 
 func TblEqual(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false }
-    for i in 0..a.len {
+    var i: usize = 0
+    while i + 8 <= a.len {
+        if wire.WireGetU64LE(a, i) != wire.WireGetU64LE(b, i) { return false }
+        i += 8
+    }
+    while i < a.len {
         if a[i] != b[i] { return false }
+        i += 1
     }
     return true
 }
 
 func tbl_copy(mut dst: []mut u8, off: usize, data: []u8) -> usize {
     if off > dst.len || data.len > dst.len - off { return 0 }
-    for i in 0..data.len { dst[off + i] = data[i] }
+    var i: usize = 0
+    while i + 8 <= data.len {
+        wire.WirePutU64LE(dst, off + i, wire.WireGetU64LE(data, i))
+        i += 8
+    }
+    while i < data.len {
+        dst[off + i] = data[i]
+        i += 1
+    }
     return data.len
 }
 
@@ -336,6 +350,7 @@ func TblSetNull(row: i32, cid: i32) -> i32 {
     if n == 0 { return -TBL_ERR_FULL }
     rememberRow(row as usize)
     tbl_reindex(row as usize,cid,true)
+    freeCellBlob(row as usize, cid as usize)
     installCell(row as usize,n)
     g_tbl.decoded[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     g_tbl.nulls[row] |= 1u32 << (cid as u32)
@@ -521,13 +536,18 @@ func pk_unlink(r: usize) {
     }
 }
 
-func detach(r: usize) {
+func detachNoFree(r: usize) {
     tbl_reindex(r,-1,true)
     pk_unlink(r)
     freeRecord(r)
     let t = g_tbl.row_tbl[r]
     g_tbl.row_used[r] = false
     g_tbl.counts[t] = g_tbl.counts[t]-1
+}
+
+func detach(r: usize) {
+    freeRowBlobs(r)
+    detachNoFree(r)
 }
 
 func TblDeleteRow(r: usize) {
@@ -586,7 +606,10 @@ func rememberRow(r: usize) {
 func TblSavepoint() {
     undo.active = true
     undo.low = g_tbl.free_count
-    undo.saved_pool_len = g_tbl.text_pool_len
+    undo.saved_pool_len = 0
+    blobs.alloc_count = 0
+    blobs.defer_count = 0
+    blobs.overflow = false
     g_tbl.saved_tables = g_tbl.tables
     g_tbl.saved_indexes = g_tbl.indexes
     g_tbl.saved_free = g_tbl.free_count
@@ -598,14 +621,14 @@ func TblRelease() {
     undo.count = 0
     undo.bytes = 0
     undo.active = false
+    blobRelease()
 }
 
 func TblUndo() {
     g_tbl.indexes = g_tbl.saved_indexes
-    g_tbl.text_pool_len = undo.saved_pool_len
     for i in 0..undo.count {
         let r = undo.rows[i] as usize
-        if g_tbl.row_used[r] { detach(r); }
+        if g_tbl.row_used[r] { detachNoFree(r); }
     }
     // Release all replacement slots before allocating any original.
     for i in 0..undo.count {
@@ -631,7 +654,11 @@ func TblUndo() {
     g_tbl.free_count = g_tbl.saved_free
     g_tbl.limit = g_tbl.saved_limit
     g_tbl.tables = g_tbl.saved_tables
-    TblRelease()
+    blobRollbackAll()
+    for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
+    undo.count = 0
+    undo.bytes = 0
+    undo.active = false
 }
 
 func pk_exists(tid: i32, pk: i64) -> bool {
@@ -805,19 +832,23 @@ func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
     let p: usize = (row * 32 + cid) as usize
     var scratch: [20]u8
     let key = cellKey(g_tbl.row_tbl[row] as i32,cid,val,scratch)
-    if key.len > TBL_INLINE_CAP && key.len > TBL_TEXT_POOL_CAP - g_tbl.text_pool_len {
-        return -TBL_ERR_FULL
+    var blobOff: u32 = 0
+    if key.len > TBL_INLINE_CAP {
+        if !blobCanAlloc(key.len) { return -TBL_ERR_FULL }
     }
-    let n = prepareCell(row as usize,cid as usize,key)
+    let n = prepareCellWithBlob(row as usize,cid as usize,key,0)
     if n == 0 { return -TBL_ERR_FULL }
+    if key.len > TBL_INLINE_CAP {
+        let allocated = blobAlloc(key)
+        if allocated < 0 { return -TBL_ERR_FULL }
+        blobOff = allocated as u32
+        let _re = prepareCellWithBlob(row as usize,cid as usize,key,blobOff)
+    }
     rememberRow(row as usize)
     tbl_reindex(row as usize, cid, true)
+    freeCellBlob(row as usize, cid as usize)
     g_tbl.nulls[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
     refreshNumber(p,g_tbl.row_tbl[row] as i32,cid,key)
-    if key.len > TBL_INLINE_CAP {
-        tbl_copy(g_tbl.text_pool,g_tbl.text_pool_len,key)
-        g_tbl.text_pool_len += key.len
-    }
     installCell(row as usize,n)
     tbl_reindex(row as usize, cid, false)
     return 0
@@ -928,7 +959,7 @@ func TblUpdateWhere(tid: i32, where_cid: i32, where_val: []u8, set_cid: i32, set
     // The pool is append-only. Check all matches before changing the first row.
     var scratch: [20]u8
     let key = cellKey(tid,set_cid,set_val,scratch)
-    if key.len > TBL_INLINE_CAP && (n as usize) > (TBL_TEXT_POOL_CAP - g_tbl.text_pool_len) / key.len {
+    if key.len > TBL_INLINE_CAP && (n as usize) > TblBlobFreeBudget() / blobWidth(blobClass(key.len)) {
         return -TBL_ERR_FULL
     }
     let owned = !undo.active
@@ -1242,15 +1273,16 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
                 }
                 if stored > TBL_INLINE_CAP {
                     packed += 8
-                    if stored > TBL_TEXT_POOL_CAP - pool { return false }
-                    pool = pool + stored
+                    let w = blobWidth(blobClass(stored))
+                    if w > BLOB_POOL_CAP - pool { return false }
+                    pool = pool + w
                 } else { packed += stored }
             }
             off = off + size
         }
         if !apply && material {
             budget += 8usize << sizeClass(packed)
-            if budget > PAGE_BUDGET { return false }
+            if budget > TblPageBudget() { return false }
         }
     }
     if off != src.len { return false }

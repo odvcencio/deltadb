@@ -5,9 +5,12 @@ import (
 )
 
 const (
-    TX_MAX_SLOTS: usize = 40
-    TX_MAX_READS: usize = 64
-    TX_MAX_WRITES: usize = 32
+    TX_MAX_SLOTS: usize = 160
+    TX_MAX_READS: usize = 256
+    TX_MAX_WRITES: usize = 128
+    TX_STRIDE: usize = 384
+    TX_SLOT_BUF: usize = 16384
+    TX_VER_SLOTS: usize = 16384
     TX_VER_BUCKETS: usize = 4096
     TX_KEY_KV: u8 = 1
     TX_KEY_ROW: u8 = 2
@@ -18,31 +21,39 @@ const (
     TX_ERR_FULL: i32 = -2
 )
 
-// The connection loop serializes calls. Each slot owns 64 reads followed
-// by 32 writes in the key arrays. Only writes need payload storage.
+// Each slot owns 256 reads followed by 128 writes in the key arrays, plus
+// a variable-length 16 KiB staging buffer for values up to 16 KiB.
 struct TxStorage {
-    active: [40]bool,
-    aborted: [40]bool,
-    snap_seq: [40]u64,
-    read_count: [40]usize,
-    write_count: [40]usize,
-    kind: [3840]u8,
-    tid: [3840]u32,
-    hash: [3840]u64,
-    deleted: [1280]bool,
-    val_u64: [1280]u64,
-    val_len: [1280]usize,
-    val_bytes: [81920]u8,
+    active: [160]bool,
+    aborted: [160]bool,
+    snap_seq: [160]u64,
+    read_count: [160]usize,
+    write_count: [160]usize,
+    val_used: [160]usize,
+    kind: [61440]u8,
+    tid: [61440]u32,
+    hash: [61440]u64,
+    deleted: [20480]bool,
+    val_u64: [20480]u64,
+    val_off: [20480]u32,
+    val_len: [20480]u32,
+    val_bytes: [2621440]u8,
     ver_used: [16384]bool,
     ver_kind: [16384]u8,
     ver_tid: [16384]u32,
     ver_hash: [16384]u64,
     ver_seq: [16384]u64,
+    // Scratch arrays for exact tombstone-free low-watermark GC rehashing.
+    gc_kind: [16384]u8,
+    gc_tid: [16384]u32,
+    gc_hash: [16384]u64,
+    gc_seq: [16384]u64,
     ver_count: usize,
     table_ver: [16]u64,
     vec_ver: u64,
     commit_seq: u64,
     aborts: u64,
+    gc_reclaimed: u64,
 }
 
 var g_tx: TxStorage
@@ -54,36 +65,81 @@ func TxReset() {
         if i < 16 { g_tx.table_ver[i] = 0; }
         g_tx.read_count[i] = 0
         g_tx.write_count[i] = 0
+        g_tx.val_used[i] = 0
     }
-    for i in 0..16384 { g_tx.ver_used[i] = false }
+    for i in 0..TX_VER_SLOTS { g_tx.ver_used[i] = false }
     g_tx.ver_count = 0
     g_tx.commit_seq = 0
     g_tx.vec_ver = 0
     g_tx.aborts = 0
+    g_tx.gc_reclaimed = 0
 }
 
 func TxCommitSeq() -> u64 { return g_tx.commit_seq }
 func TxCommits() -> u64 { return g_tx.commit_seq }
 func TxAborts() -> u64 { return g_tx.aborts }
+func TxGcReclaimed() -> u64 { return g_tx.gc_reclaimed }
 
-func TxBegin() -> i32 {
-    // Once all snapshots have closed, no future transaction can conflict
-    // with an older version. Reclaim the probe table before it fills.
-    if g_tx.ver_count >= 8192 {
-        var idle = true
-        for j in 0..TX_MAX_SLOTS {
-            if g_tx.active[j] { idle = false; }
-        }
-        if idle {
-            for k in 0..16384 { g_tx.ver_used[k] = false; }
-            g_tx.ver_count = 0
+// Reclaim every committed version at or below the oldest active snapshot.
+// Even while long-running readers stay open, versions older than min_snap
+// can never trigger a conflict for any current or future transaction.
+func tx_reclaim_versions() {
+    if g_tx.ver_count < 8192 { return }
+    var min_snap: u64 = 0xffffffffffffffffu64
+    var has_active = false
+    for s in 0..TX_MAX_SLOTS {
+        if g_tx.active[s] {
+            has_active = true
+            if g_tx.snap_seq[s] < min_snap {
+                min_snap = g_tx.snap_seq[s]
+            }
         }
     }
+    if !has_active {
+        g_tx.gc_reclaimed += g_tx.ver_count as u64
+        for k in 0..TX_VER_SLOTS { g_tx.ver_used[k] = false }
+        g_tx.ver_count = 0
+        return
+    }
+    var kept: usize = 0
+    for v in 0..TX_VER_SLOTS {
+        if g_tx.ver_used[v] && g_tx.ver_seq[v] > min_snap {
+            g_tx.gc_kind[kept] = g_tx.ver_kind[v]
+            g_tx.gc_tid[kept] = g_tx.ver_tid[v]
+            g_tx.gc_hash[kept] = g_tx.ver_hash[v]
+            g_tx.gc_seq[kept] = g_tx.ver_seq[v]
+            kept += 1
+        }
+    }
+    if kept >= g_tx.ver_count { return }
+    g_tx.gc_reclaimed += (g_tx.ver_count - kept) as u64
+    for v in 0..TX_VER_SLOTS { g_tx.ver_used[v] = false }
+    g_tx.ver_count = kept
+    for i in 0..kept {
+        let h: u64 = g_tx.gc_hash[i] ^ (g_tx.gc_tid[i] as u64) ^ (g_tx.gc_kind[i] as u64)
+        var v: usize = (h as usize) & (TX_VER_SLOTS - 1)
+        for j in 0..TX_VER_SLOTS {
+            if !g_tx.ver_used[v] {
+                g_tx.ver_used[v] = true
+                g_tx.ver_kind[v] = g_tx.gc_kind[i]
+                g_tx.ver_tid[v] = g_tx.gc_tid[i]
+                g_tx.ver_hash[v] = g_tx.gc_hash[i]
+                g_tx.ver_seq[v] = g_tx.gc_seq[i]
+                break
+            }
+            v = (v + 1) & (TX_VER_SLOTS - 1)
+        }
+    }
+}
+
+func TxBegin() -> i32 {
+    tx_reclaim_versions()
     for i in 0..TX_MAX_SLOTS {
         if !g_tx.active[i] {
             g_tx.active[i] = true
             g_tx.aborted[i] = false
             g_tx.snap_seq[i] = g_tx.commit_seq
+            g_tx.val_used[i] = 0
             return i as i32
         }
     }
@@ -109,6 +165,10 @@ func TxRollback(slot: i32) {
         g_tx.active[slot] = false
         g_tx.read_count[slot] = 0
         g_tx.write_count[slot] = 0
+        g_tx.val_used[slot] = 0
+        if g_tx.ver_count >= 8192 {
+            tx_reclaim_versions()
+        }
     }
 }
 
@@ -136,7 +196,7 @@ func tx_record(p: usize, kind: u8, tid: u32, key: u64) {
 
 func TxReadTrack(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32 {
     if !TxActive(slot) || kind < 1 || kind > 4 || table_id >= 16 { return TX_ERR_CLOSED }
-    let base: usize = (slot as usize) * 96
+    let base: usize = (slot as usize) * TX_STRIDE
     let n: usize = g_tx.read_count[slot]
     if tx_find(base, n, kind, table_id, key_hash) < n { return 0 }
     if n == TX_MAX_READS { return TX_ERR_FULL }
@@ -147,17 +207,29 @@ func TxReadTrack(slot: i32, kind: u8, table_id: u32, key_hash: u64) -> i32 {
 
 func tx_stage(slot: i32, kind: u8, tid: u32, key: u64, val: []u8, deleted: bool, meta: u64) -> i32 {
     if !TxActive(slot) || kind < 1 || kind > 4 || tid >= 16 { return TX_ERR_CLOSED }
-    let base: usize = (slot as usize) * 96 + 64
-    let n: usize = g_tx.write_count[slot]
+    let s = slot as usize
+    let base: usize = s * TX_STRIDE + TX_MAX_READS
+    let n: usize = g_tx.write_count[s]
     let i: usize = tx_find(base, n, kind, tid, key)
-    if i == TX_MAX_WRITES || val.len > 64 { return TX_ERR_FULL }
-    if i == n { g_tx.write_count[slot] = n + 1 }
+    if i == TX_MAX_WRITES || val.len > TX_SLOT_BUF { return TX_ERR_FULL }
+    let w: usize = s * TX_MAX_WRITES + i
+    var off: usize = 0
+    if i < n && val.len <= (g_tx.val_len[w] as usize) {
+        off = g_tx.val_off[w] as usize
+    } else if val.len > 0 {
+        if g_tx.val_used[s] + val.len > TX_SLOT_BUF { return TX_ERR_FULL }
+        off = g_tx.val_used[s]
+        g_tx.val_used[s] = off + val.len
+    }
+    if i == n { g_tx.write_count[s] = n + 1 }
     tx_record(base + i, kind, tid, key)
-    let w: usize = (slot as usize) * 32 + i
     g_tx.deleted[w] = deleted
     g_tx.val_u64[w] = meta
-    g_tx.val_len[w] = val.len
-    for j in 0..val.len { g_tx.val_bytes[w * 64 + j] = val[j] }
+    g_tx.val_off[w] = off as u32
+    g_tx.val_len[w] = val.len as u32
+    if val.len > 0 {
+        tbl_copy(g_tx.val_bytes, s * TX_SLOT_BUF + off, val)
+    }
     return 0
 }
 
@@ -177,28 +249,30 @@ func TxStageVec(slot: i32, vec_id: u32, meta_u64: u64) -> i32 {
 
 func TxLookupStaged(slot: i32, kind: u8, table_id: u32, key_hash: u64, mut dst: []mut u8) -> i32 {
     if !TxActive(slot) { return -1 }
-    let n: usize = g_tx.write_count[slot]
-    let i: usize = tx_find((slot as usize) * 96 + 64, n, kind, table_id, key_hash)
+    let s = slot as usize
+    let n: usize = g_tx.write_count[s]
+    let i: usize = tx_find(s * TX_STRIDE + TX_MAX_READS, n, kind, table_id, key_hash)
     if i == n { return -1 }
-    let w: usize = (slot as usize) * 32 + i
+    let w: usize = s * TX_MAX_WRITES + i
     if g_tx.deleted[w] { return -2 }
-    let size: usize = g_tx.val_len[w]
-    if dst.len >= size {
-        for j in 0..size { dst[j] = g_tx.val_bytes[w * 64 + j] }
+    let size: usize = g_tx.val_len[w] as usize
+    if size > 0 && dst.len >= size {
+        let base = s * TX_SLOT_BUF + (g_tx.val_off[w] as usize)
+        tbl_copy(dst, 0, g_tx.val_bytes[base..base + size])
     }
     return size as i32
 }
 
-// Four entries per bucket, with linear overflow across bucket boundaries.
+// Linear probe across the version table.
 func tx_version(p: usize) -> usize {
     let h: u64 = g_tx.hash[p] ^ (g_tx.tid[p] as u64) ^ (g_tx.kind[p] as u64)
-    var v: usize = (h as usize) & 16383
-    for i in 0..16384 {
+    var v: usize = (h as usize) & (TX_VER_SLOTS - 1)
+    for i in 0..TX_VER_SLOTS {
         if !g_tx.ver_used[v] || (g_tx.ver_hash[v] == g_tx.hash[p] &&
             g_tx.ver_kind[v] == g_tx.kind[p] && g_tx.ver_tid[v] == g_tx.tid[p]) { return v }
-        v = (v + 1) & 16383
+        v = (v + 1) & (TX_VER_SLOTS - 1)
     }
-    return 16384
+    return TX_VER_SLOTS
 }
 
 // TBL reads cover the whole table. Vector operations conservatively cover
@@ -207,7 +281,7 @@ func tx_conflict(p: usize, snap: u64) -> bool {
     if g_tx.kind[p] == TX_KEY_TBL && g_tx.table_ver[g_tx.tid[p]] > snap { return true }
     if g_tx.kind[p] == TX_KEY_VEC && g_tx.vec_ver > snap { return true }
     let v: usize = tx_version(p)
-    return v < 16384 && g_tx.ver_used[v] && g_tx.ver_seq[v] > snap
+    return v < TX_VER_SLOTS && g_tx.ver_used[v] && g_tx.ver_seq[v] > snap
 }
 
 func tx_abort(slot: i32) -> i32 {
@@ -221,23 +295,32 @@ func tx_abort(slot: i32) -> i32 {
 // in the same serialized call. Capacity failure leaves the slot open.
 func TxCommitCheckSsi(slot: i32) -> i32 {
     if !TxActive(slot) { return TX_ERR_CLOSED }
-    let base: usize = (slot as usize) * 96
+    let base: usize = (slot as usize) * TX_STRIDE
     let snap: u64 = g_tx.snap_seq[slot]
     for i in 0..g_tx.read_count[slot] {
         if tx_conflict(base + i, snap) { return tx_abort(slot) }
     }
     var needed: usize = 0
     for i in 0..g_tx.write_count[slot] {
-        let p: usize = base + 64 + i
+        let p: usize = base + TX_MAX_READS + i
         if tx_conflict(p, snap) { return tx_abort(slot) }
         let v: usize = tx_version(p)
-        if v == 16384 || !g_tx.ver_used[v] { needed = needed + 1 }
+        if v == TX_VER_SLOTS || !g_tx.ver_used[v] { needed = needed + 1 }
     }
-    if needed + g_tx.ver_count > 16384 { return TX_ERR_FULL }
+    if needed + g_tx.ver_count > TX_VER_SLOTS {
+        tx_reclaim_versions()
+        needed = 0
+        for i in 0..g_tx.write_count[slot] {
+            let p: usize = base + TX_MAX_READS + i
+            let v: usize = tx_version(p)
+            if v == TX_VER_SLOTS || !g_tx.ver_used[v] { needed = needed + 1 }
+        }
+        if needed + g_tx.ver_count > TX_VER_SLOTS { return TX_ERR_FULL }
+    }
     g_tx.commit_seq = g_tx.commit_seq + 1
     g_tx.ver_count = g_tx.ver_count + needed
     for i in 0..g_tx.write_count[slot] {
-        let p: usize = base + 64 + i
+        let p: usize = base + TX_MAX_READS + i
         let v: usize = tx_version(p)
         g_tx.ver_used[v] = true
         g_tx.ver_kind[v] = g_tx.kind[p]

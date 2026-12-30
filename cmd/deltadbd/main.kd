@@ -65,12 +65,12 @@ var (
     joinRight: [8193]i32
     joinLeft: [8193]u32
     clients: [120]Session
-    // Wide TEXT rows and 32-column tables fit comfortably in 16 MiB.
-    snapshot: [234881024]u8
-    rpc: [234881024]u8
+    // Wide TEXT rows and 32-column tables fit comfortably in 160 MiB.
+    snapshot: [167772160]u8
+    rpc: [167772160]u8
     replay: [65536]u8
     halted: bool = false
-    outBuf: [234881024]u8
+    outBuf: [167772160]u8
     sqlCell: [32768]u8
     editBuf: [65536]u8
     editOff: [32]usize
@@ -3151,6 +3151,11 @@ func run() -> void ! (CheckErr | StartErr | StmtErr | DbErr | storage.WalErr | r
             let n = number(str.as_bytes(value)) ?? 0
             if n == 0 || n > 64 { fail StartErr.Option }
             raftBatchLimit = n as u32
+        }
+        else if storage.TblEqual(flag,b"--page-budget-mb") {
+            let mb = number(str.as_bytes(value)) ?? 0
+            if mb == 0 || mb > 192 { fail StartErr.Option }
+            storage.TblSetPageBudget((mb as usize) * 1048576)
         }
         else if storage.TblEqual(flag,b"--raft-id") {
             node = number(str.as_bytes(value)) ?? 0

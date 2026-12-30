@@ -310,7 +310,7 @@ def capacity(args, data):
     best = [[str(i), str(v)] for i, v in sorted(values, key=lambda pair: pair[1])[:8]]
     for turn in range(4):
         opened = time.perf_counter()
-        with server(args.binary, data) as node, closing(PgClient(node.pg_port, timeout=30)) as pg:
+        with server(args.binary, data, "--page-budget-mb", "64") as node, closing(PgClient(node.pg_port, timeout=30)) as pg:
             ready = (time.perf_counter() - opened) * 1000
             if turn == 0:
                 query(pg, "CREATE TABLE items (id INT PRIMARY KEY, v INT, pad TEXT, more TEXT)")

@@ -122,24 +122,46 @@ func verify_capacity() -> i32 {
         if storage.TxBegin() != (i as i32) { return 60 }
     }
     if storage.TxBegin() != -2 { return 61 }
-    for i in 0..64 {
+    for i in 0..storage.TX_MAX_READS {
         if storage.TxReadTrack(39, 1, 0, i as u64) != 0 { return 62 }
     }
-    if storage.TxReadTrack(39, 1, 0, 65) != -2 { return 63 }
+    if storage.TxReadTrack(39, 1, 0, (storage.TX_MAX_READS + 1) as u64) != -2 { return 63 }
     storage.TxReset()
-    // Keep one snapshot active so version reclamation cannot reset the table.
+    // Keep one snapshot active while committing versions past 8192 so
+    // low-watermark GC runs cleanly once the reader advances/closes.
     let reader = storage.TxBegin()
-    for i in 0..512 {
+    for i in 0..128 {
         let s: i32 = storage.TxBegin()
-        for j in 0..32 {
-            if storage.TxStageDel(s, 1, 0, (i * 32 + j) as u64) != 0 { return 64 }
+        for j in 0..128 {
+            if storage.TxStageDel(s, 1, 0, (i * 128 + j) as u64) != 0 { return 64 }
         }
         if storage.TxStageDel(s, 1, 0, 16385) != -2 || storage.TxCommitCheckSsi(s) != 0 { return 65 }
     }
     let slot: i32 = storage.TxBegin()
-    if storage.TxStageDel(slot, 1, 0, 16384) != 0 || storage.TxCommitCheckSsi(slot) != -2 || storage.TxCommits() != 512 { return 66 }
+    if storage.TxStageDel(slot, 1, 0, 16384) != 0 || storage.TxCommitCheckSsi(slot) != -2 || storage.TxCommits() != 128 { return 66 }
     storage.TxRollback(slot)
     storage.TxRollback(reader)
+    if storage.TxGcReclaimed() < 16384 { return 66 }
+    // Verify variable-length staged tx values > 64 B round-trip cleanly.
+    let bigTx = storage.TxBegin()
+    var bigVal: [512]u8
+    for i in 0..512 { bigVal[i] = ((i * 7 + 3) & 255) as u8 }
+    if storage.TxStagePut(bigTx, 1, 0, 42, bigVal) != 0 { return 66 }
+    var bigOut: [512]u8
+    if storage.TxLookupStaged(bigTx, 1, 0, 42, bigOut) != 512 || !storage.TblEqual(bigVal, bigOut) { return 66 }
+    storage.TxRollback(bigTx)
+    // Verify blob slab reclaims overwritten >96 B values without leaking.
+    storage.TblReset()
+    let bt: i32 = storage.TblCreate(b"blobs", false)
+    if storage.TblAddCol(bt, b"txt", 2, false) != 0 { return 67 }
+    let br: i32 = storage.TblInsert(bt, 1)
+    var blobVal: [200]u8
+    for i in 0..200 { blobVal[i] = 65 + (i % 26) as u8 }
+    for iter in 0..5000 {
+        blobVal[0] = (65 + (iter % 26)) as u8
+        if storage.TblSetCell(br, 0, blobVal) != 0 { return 67 }
+    }
+    if storage.TblBlobBytes() > 512 { return 67 }
     storage.TblReset()
     let t: i32 = storage.TblCreate(b"full", false)
     if storage.TblAddCol(t, b"v", 2, false) != 0 || storage.TblCreateIndex(b"ix", t, 0, false) != 0 { return 67 }
@@ -173,7 +195,7 @@ func verify_boundaries() -> i32 {
     if storage.TxCommitCheckSsi(a) != 0 || storage.TxCommitCheckSsi(b) != 40001 { return 80 }
     let x: i32 = storage.TxBegin()
     let y: i32 = storage.TxBegin()
-    if storage.TxStagePut(x, 1, 0, 3, large) != -2 || storage.TxWriteCount(x) != 0 { return 81 }
+    if storage.TxStagePut(x, 1, 0, 3, large) != 0 || storage.TxWriteCount(x) != 1 { return 81 }
     if storage.TxStageDel(x, 1, 0, 3) != 0 || storage.TxStageDel(y, 1, 0, 16387) != 0 { return 82 }
     if storage.TxCommitCheckSsi(x) != 0 || storage.TxCommitCheckSsi(y) != 0 { return 83 }
     return 0
@@ -214,10 +236,10 @@ func verify_restore() -> i32 {
     return 0
 }
 
-// These buffers live outside the fiber stack. A full pool holds 256
-// maximum-length TEXT values. Inline values consume no pool space.
+// These buffers live outside the fiber stack. A full 32 MiB blob slab holds
+// 1024 maximum-length (32 KiB) TEXT values. Inline values <= 96 B consume zero slab space.
 var wide: [32769]u8
-var fullSnapshot: [8400000]u8
+var fullSnapshot: [34000000]u8
 
 func verify_pool() -> i32 {
     storage.TblReset()
@@ -228,44 +250,44 @@ func verify_pool() -> i32 {
     wide[0] = 65
     wide[cap-1] = 90
     let chunk = wide[0..cap]
-    for i in 0..255 {
+    for i in 0..1023 {
         if storage.TblInsert(t,i as i64) != i as i32 || storage.TblSetCell(i as i32,0,chunk) != 0 { return 124 }
     }
-    for i in 255..257 {
+    for i in 1023..1025 {
         if storage.TblInsert(t,i as i64) != i as i32 || storage.TblSetCell(i as i32,0,b"x") != 0 { return 125 }
     }
-    // Only one chunk remains. A two-row update must change neither row.
+    // Only one 32 KiB chunk remains. A two-row update must change neither row.
     if storage.TblUpdateWhere(t,0,b"x",0,chunk) != -53100 { return 126 }
     var ids: [2]u32
     if storage.TblSelectEq(t,0,b"x",ids) != 2 { return 127 }
-    if storage.TblSetCell(255,0,chunk) != 0 || storage.TblSetCell(256,0,wide[0..33]) != -53100 { return 128 }
+    if storage.TblSetCell(1023,0,chunk) != 0 || storage.TblSetCell(1024,0,wide[0..97]) != -53100 { return 128 }
     if storage.TblUpdateWhere(t,0,b"x",0,b"y") != 1 { return 129 }
-    if storage.TblSetCell(256,1,b"7") != 0 { return 139 }
+    if storage.TblSetCell(1024,1,b"7") != 0 { return 139 }
     let n = storage.TblSnapshotEncode(fullSnapshot)
     if n < 9 || storage.TblSnapshotDecode(fullSnapshot[0..n]) != 0 { return 130 }
-    if storage.TblSelectEq(t,0,b"y",ids) != 1 || ids[0] != 256 { return 131 }
-    if storage.TblGetCell(255,0,wide) != cap || wide[0] != 65 || wide[cap-1] != 90 { return 132 }
+    if storage.TblSelectEq(t,0,b"y",ids) != 1 || ids[0] != 1024 { return 131 }
+    if storage.TblGetCell(1023,0,wide) != cap || wide[0] != 65 || wide[cap-1] != 90 { return 132 }
 
-    // Grow the last one-byte value past the inline limit, retaining a
+    // Grow the last one-byte value past the 96-byte inline limit, retaining a
     // valid CRC. Rejection must preserve the current table and index.
-    if storage.TblSetCell(256,0,b"keep") != 0 || storage.TblCreateIndex(b"ix",t,0,false) != 0 { return 133 }
-    if n+32 > fullSnapshot.len { return 134 }
-    wire.WirePutU32LE(fullSnapshot,n-9,33)
-    for i in 0..32 { fullSnapshot[n-5+i] = 48 }
-    fullSnapshot[n+27] = 55
-    wire.WirePutU32LE(fullSnapshot,n+28,wire.WireCrc(fullSnapshot[0..n+28]))
-    if storage.TblSnapshotDecode(fullSnapshot[0..n+32]) != -58030 { return 135 }
-    if storage.IdxLookup(0,b"keep",ids) != 1 || ids[0] != 256 { return 136 }
+    if storage.TblSetCell(1024,0,b"keep") != 0 || storage.TblCreateIndex(b"ix",t,0,false) != 0 { return 133 }
+    if n+96 > fullSnapshot.len { return 134 }
+    wire.WirePutU32LE(fullSnapshot,n-9,97)
+    for i in 0..96 { fullSnapshot[n-5+i] = 48 }
+    fullSnapshot[n+91] = 55
+    wire.WirePutU32LE(fullSnapshot,n+92,wire.WireCrc(fullSnapshot[0..n+92]))
+    if storage.TblSnapshotDecode(fullSnapshot[0..n+96]) != -58030 { return 135 }
+    if storage.IdxLookup(0,b"keep",ids) != 1 || ids[0] != 1024 { return 136 }
 
-    // The same 33 bytes in an INT column normalize to a single byte.
+    // The same 97 bytes in an INT column normalize to a single byte.
     // Header, table "wide" and column "value" precede the second type.
     let tailType: usize = 10+7+8
     if fullSnapshot[tailType] != storage.COL_TEXT { return 140 }
     fullSnapshot[tailType] = storage.COL_INT
-    wire.WirePutU32LE(fullSnapshot,n+28,wire.WireCrc(fullSnapshot[0..n+28]))
-    if storage.TblSnapshotDecode(fullSnapshot[0..n+32]) != 0 { return 141 }
-    if storage.TblSelectEq(t,1,b"7",ids) != 1 || ids[0] != 256 { return 142 }
-    if storage.TblUpdateWhere(t,1,b"7",1,fullSnapshot[n-5..n+28]) != 1 { return 143 }
+    wire.WirePutU32LE(fullSnapshot,n+92,wire.WireCrc(fullSnapshot[0..n+92]))
+    if storage.TblSnapshotDecode(fullSnapshot[0..n+96]) != 0 { return 141 }
+    if storage.TblSelectEq(t,1,b"7",ids) != 1 || ids[0] != 1024 { return 142 }
+    if storage.TblUpdateWhere(t,1,b"7",1,fullSnapshot[n-5..n+92]) != 1 { return 143 }
     return 0
 }
 
