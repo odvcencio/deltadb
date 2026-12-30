@@ -255,7 +255,7 @@ kuda verify --json --protocol tests/server.protocol cmd/deltadbd
 kuda verify --json --protocol tests/io.protocol cmd/deltadbd
 ```
 
-The [protocol file](tests/server.protocol) checks 66 functions against
+The [protocol file](tests/server.protocol) checks 67 functions against
 the compiler's control flow. For a replicated write, PostgreSQL and
 RESP take the proposal gate before the database lock. They sample the
 durable position, run the command and settle the result before releasing
@@ -614,11 +614,11 @@ An old snapshot cannot distinguish empty text
 from a null it already stored as empty text. Recreate any previously
 ignored constraints when migrating an old schema. Small table images use
 TBS1 version 3 when they contain a null or an explicit required
-non-key column. Other images retain version 2. The reader also accepts
+non-key column. Other small images retain version 2. The reader also accepts
 version 1. Older servers cannot read the new records and images.
 
 Use `TblIsNull` before interpreting a zero-length result from
-`TblGetCell`. In version 3 the little-endian length `0xffffffff`
+`TblGetCell`. In versions 3 and 4 the little-endian length `0xffffffff`
 means null. A length of zero means a present empty value.
 
 ## Durable group commit
@@ -777,8 +777,8 @@ python3 tests/stress_live_test.py --binary ./deltadbd --suite backpressure
 python3 tests/stress_live_test.py --binary ./deltadbd --suite readers --clients 15 --steps 128
 ```
 
-The opt-in capacity test fills all row slots, checkpoints and reopens the
-database three times. It compares the first eight sorted rows with Python's
+The opt-in capacity test fills every row slot and the 64 MiB page budget.
+It checks both `53100` errors and reopens the checkpoint three times. It compares the first eight sorted rows with Python's
 sort. Startup timing includes the client's 20 ms port polling interval.
 Compare timings on the same host and storage. The checks use values and
 error codes, with no timing threshold.

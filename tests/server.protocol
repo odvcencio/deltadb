@@ -789,13 +789,25 @@ args main.whereRows s,tid
 args main.filterRows s,tid,filter,legacy
 args storage.SqlCellAllowed storage.TblRequired(tid,cols[k]),true,missing[k]
 args storage.TblSetNull rowasi32,cols[k]
-args storage.TblSetCell rowasi32,cols[k],editBuf[start..start+editLen[k]]
+args main.setCell rowasi32,cols[k],editBuf[start..start+editLen[k]]
 0 ok.main.filterRows 1
 0 call.storage.TblScan 1
 1 call.storage.SqlCellAllowed 1
 1 call.storage.TblSetNull 1
-1 call.storage.TblSetCell 1
+1 ok.main.setCell 1
 1 return 1
+
+check main.setCell
+args storage.TblSetCell row,col,value
+0 call.storage.TblSetCell 1
+1 let.status=storage.TblSetCell(row,col,value) 2
+2 yes.status==0 3
+3 return 3
+2 not.status==0 4
+4 yes.status==full 5
+5 fail 5
+4 not.status==full 6
+6 fail 6
 
 check main.selectTable
 args main.cellField out,p,queryRows[r]asi32,cols[j]

@@ -609,6 +609,15 @@ func insertRow(s: []u8, legacy: bool) -> void ! (StmtErr | DbErr) {
     if !done(s) { fail StmtErr.Syntax }
 }
 
+// Keep page and long-text exhaustion distinct from a malformed value.
+func setCell(row: i32, col: i32, value: []u8) -> void ! (StmtErr | DbErr) {
+    let status = storage.TblSetCell(row,col,value)
+    if status == 0 { return }
+    let full = -storage.TBL_ERR_FULL
+    if status == full { fail DbErr.Full }
+    fail StmtErr.Refused
+}
+
 // The entire VALUES list shares one preview, one constraint check per
 // tuple and one WAL record. An error in any tuple rolls back all of them.
 func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtErr | DbErr) {
@@ -662,7 +671,7 @@ func insertTuple(s: []u8, legacy: bool, tid: i32, cols: []i32) -> void ! (StmtEr
                 if storage.TblSetCell(row,cols[i],b"") != 0 { fail StmtErr.Refused }
             } else if storage.TblSetNull(row,cols[i]) != 0 { fail StmtErr.Refused }
         } else {
-            if storage.TblSetCell(row,cols[i],v) != 0 { fail StmtErr.Refused; }
+            setCell(row,cols[i],v)?
         }
     }
     if !take(s,b")") { fail StmtErr.Syntax }
@@ -749,7 +758,7 @@ func editRows(s: []u8, deleting: bool, legacy: bool, rich: bool) -> void ! (Stmt
                     continue
                 }
                 let start = editOff[k]
-                if storage.TblSetCell(row as i32,cols[k],editBuf[start..start+editLen[k]]) != 0 { fail StmtErr.Refused; }
+                setCell(row as i32,cols[k],editBuf[start..start+editLen[k]])?
             }
         }
     }
