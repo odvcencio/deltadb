@@ -93,6 +93,103 @@ struct RowUndo {
 
 var undo: RowUndo
 
+// Per-member delta undo inside an outer savepoint so group commit validates
+// K concurrent writers in O(K) instead of replaying 0..used from scratch.
+const MEMBER_UNDO_CAP: usize = 65536
+const MEMBER_VAL_CAP: usize = 4194304
+
+struct MemberUndo {
+    active: bool,
+    overflow: bool,
+    count: usize,
+    bytes: usize,
+    saved_free: usize,
+    saved_limit: usize,
+    saved_tables: usize,
+    saved_indexes: usize,
+    saved_pool_len: usize,
+    low: usize,
+    rows: [65536]u32,
+    live: [65536]bool,
+    table: [65536]u8,
+    key: [65536]i64,
+    nulls: [65536]u32,
+    offsets: [65536]u32,
+    sizes: [65536]u16,
+    values: [4194304]u8,
+    popped: [65536]u32,
+}
+
+var memberUndo: MemberUndo
+
+func TblMemberBegin() {
+    memberUndo.active = true
+    memberUndo.overflow = false
+    memberUndo.count = 0
+    memberUndo.bytes = 0
+    memberUndo.low = g_tbl.free_count
+    memberUndo.saved_free = g_tbl.free_count
+    memberUndo.saved_limit = g_tbl.limit
+    memberUndo.saved_tables = g_tbl.tables
+    memberUndo.saved_indexes = g_tbl.indexes
+    memberUndo.saved_pool_len = g_tbl.text_pool_len
+}
+
+func TblMemberCommit() {
+    memberUndo.active = false
+    memberUndo.overflow = false
+    memberUndo.count = 0
+    memberUndo.bytes = 0
+}
+
+func TblMemberRollback() -> bool {
+    memberUndo.active = false
+    if memberUndo.overflow {
+        memberUndo.overflow = false
+        memberUndo.count = 0
+        memberUndo.bytes = 0
+        return false
+    }
+    g_tbl.indexes = memberUndo.saved_indexes
+    g_tbl.text_pool_len = memberUndo.saved_pool_len
+    var i = memberUndo.count
+    while i > 0 {
+        i -= 1
+        let r = memberUndo.rows[i] as usize
+        if g_tbl.row_used[r] { detach(r) }
+        if memberUndo.live[i] {
+            let t = memberUndo.table[i]
+            g_tbl.row_used[r] = true
+            g_tbl.row_tbl[r] = t
+            g_tbl.row_pk[r] = memberUndo.key[i]
+            g_tbl.nulls[r] = memberUndo.nulls[i]
+            g_tbl.counts[t] = g_tbl.counts[t] + 1
+            let at = memberUndo.offsets[i] as usize
+            storeRecord(r, memberUndo.values[at..at + (memberUndo.sizes[i] as usize)])
+            g_tbl.decoded[r] = 0
+            for c in 0..min(4, g_tbl.cols[t] as usize) {
+                refreshNumber(r * 32 + c, t as i32, c as i32, tbl_cell(r, c))
+            }
+            pk_link(r)
+            tbl_reindex(r, -1, false)
+        }
+    }
+    var j = memberUndo.low
+    while j < memberUndo.saved_free {
+        let idx = memberUndo.saved_free - 1 - j
+        if idx < MEMBER_UNDO_CAP {
+            g_tbl.free_rows[j] = memberUndo.popped[idx]
+        }
+        j += 1
+    }
+    g_tbl.free_count = memberUndo.saved_free
+    g_tbl.limit = memberUndo.saved_limit
+    g_tbl.tables = memberUndo.saved_tables
+    memberUndo.count = 0
+    memberUndo.bytes = 0
+    return true
+}
+
 func TblReset() {
     TblRelease()
     g_tbl.tables = 0
@@ -442,7 +539,31 @@ func TblDeleteRow(r: usize) {
 }
 
 func rememberRow(r: usize) {
-    if !undo.active || undo.seen[r] { return; }
+    if !undo.active { return; }
+    if memberUndo.active && !memberUndo.overflow {
+        let sz = pages.sizes[r] as usize
+        if memberUndo.count >= MEMBER_UNDO_CAP || (g_tbl.row_used[r] && memberUndo.bytes + sz > MEMBER_VAL_CAP) {
+            memberUndo.overflow = true
+        } else {
+            let m = memberUndo.count
+            memberUndo.rows[m] = r as u32
+            memberUndo.live[m] = g_tbl.row_used[r]
+            if g_tbl.row_used[r] {
+                memberUndo.table[m] = g_tbl.row_tbl[r]
+                memberUndo.key[m] = g_tbl.row_pk[r]
+                memberUndo.nulls[m] = g_tbl.nulls[r]
+                memberUndo.offsets[m] = memberUndo.bytes as u32
+                memberUndo.sizes[m] = pages.sizes[r]
+                if sz != 0 {
+                    let at = rowOffset(r)
+                    tbl_copy(memberUndo.values, memberUndo.bytes, pages.data[at..at + sz])
+                    memberUndo.bytes += sz
+                }
+            }
+            memberUndo.count = m + 1
+        }
+    }
+    if undo.seen[r] { return; }
     undo.seen[r] = true
     undo.rows[undo.count] = r as u32
     undo.count = undo.count+1
@@ -550,6 +671,15 @@ func TblInsert(tid: i32, pk: i64) -> i32 {
         if undo.active && g_tbl.free_count < undo.low {
             undo.low = g_tbl.free_count
             undo.popped[undo.low] = free as u32
+        }
+        if memberUndo.active && !memberUndo.overflow && g_tbl.free_count < memberUndo.low {
+            let idx = memberUndo.saved_free - 1 - g_tbl.free_count
+            if idx >= MEMBER_UNDO_CAP {
+                memberUndo.overflow = true
+            } else {
+                memberUndo.low = g_tbl.free_count
+                memberUndo.popped[idx] = free as u32
+            }
         }
     } else {
         if free == TBL_MAX_ROWS { return -TBL_ERR_FULL }

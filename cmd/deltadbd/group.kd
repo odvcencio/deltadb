@@ -101,7 +101,7 @@ func proposeRecord(kind: u8, payload: []u8) -> void ! (DbErr | storage.WalErr | 
 }
 
 func previewPrefix() -> void ! (StmtErr | DbErr) {
-    if batcher.collecting && batcher.used > 0 {
+    if batcher.collecting && !incrementalGroup && batcher.used > 0 {
         applyBatch(batcher.data[0..batcher.used])?
     }
 }
@@ -115,7 +115,7 @@ func groupResp(s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
     if !respWrites(kind) || cmd.Consumed != s.len {
         return wire.RespError(out, b"invalid frame")
     }
-    if !batcher.collecting {
+    if !batcher.collecting || incrementalGroup {
         return resp(s, &cmd, out)
     }
     storage.TblSavepoint()
@@ -136,21 +136,58 @@ func groupResp(s: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {
     return n
 }
 
-// Each statement observes the successful prefix. Its preview is undone
-// before attempting the next member, so a late uniqueness failure discards
-// only that statement. The durable log and published state remain unchanged.
+// Each statement observes the live accepted prefix in O(1) setup and rolls
+// back only its own mutations on failure. On member undo overflow, fall back
+// to replaying the accepted prefix from the outer savepoint.
 func stageMember(id: usize) uses /fs:rw, /clock:ro {
     let start = batcher.used
     let s = inbox[id].input[0..inbox[id].size]
     let out = inbox[id].output[0..512]
+    let useInc = incrementalGroup
+    let kvMark = savedCount
+    let vecBefore = stagedVectors
+    if useInc {
+        kvMemberMark = kvMark
+        kvMemberActive = true
+        storage.TblMemberBegin()
+    }
     var n: usize
     if id < 16 {
         n = groupResp(s, out)
     } else {
         n = pgMessage(id, 81, s, out)
     }
-    if n == 0 || out[0] == 69 || out[0] == 45 {
+    if useInc {
+        kvMemberActive = false
+    }
+    let failed = n == 0 || out[0] == 69 || out[0] == 45
+    if failed {
         batcher.used = start
+        if useInc {
+            let rolled = storage.TblMemberRollback()
+            undoKVTo(kvMark)
+            if !rolled || (stagedVectors && !vecBefore) {
+                let r1 = undoPreview()
+                if r1.err != 0 {
+                    halted = true
+                    inbox[id].reply = wire.RespError(out, b"restore failed")
+                    return
+                }
+                storage.TblSavepoint()
+                savedCount = 0
+                stagedVectors = false
+                if start > 0 {
+                    let r2 = applyBatch(batcher.data[0..start])
+                    if r2.err != 0 {
+                        halted = true
+                        inbox[id].reply = wire.RespError(out, b"restore failed")
+                        return
+                    }
+                }
+            }
+        }
+    } else if useInc {
+        storage.TblMemberCommit()
     }
     inbox[id].reply = n
 }
@@ -177,6 +214,40 @@ func publishGroup(lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | sto
     return 0
 }
 
+func commitMulti(lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    if peerCount == 0 {
+        if batcher.used > 0 {
+            let data = batcher.data[0..batcher.used]
+            let synced = appendRecord(9, data)
+            if synced.err != 0 {
+                let _u = undoPreview()
+                halted = true
+                synced?
+            }
+            storage.TblRelease()
+            if stagedVectors {
+                let vp = persistVectors(data)
+                if vp.err != 0 {
+                    halted = true
+                    vp?
+                }
+            }
+        } else {
+            storage.TblRelease()
+        }
+        return 0
+    }
+    let _u = undoPreview()
+    return publishGroup(lock, before)?
+}
+
+func finishFlush(multi: bool, lock: chan<u8>, before: u64) -> usize ! (StmtErr | DbErr | storage.WalErr | Errno) uses /net/tcp:rw, /clock:ro, /fs:rw {
+    if multi {
+        return commitMulti(lock, before)?
+    }
+    return publishGroup(lock, before)?
+}
+
 func flushGroup(first: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:rw {
     var space = GROUP_LIMIT
     batcher.count = 0
@@ -191,7 +262,15 @@ func flushGroup(first: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:r
     assert(batcher.count > 0 && batcher.ids[0] == first)
     let before = storage.WalDurableLSN()
     batcher.used = 0
-    batcher.collecting = batcher.count > 1
+    let multi = batcher.count > 1
+    batcher.collecting = multi
+    if multi {
+        incrementalGroup = true
+        preview = true
+        savedCount = 0
+        stagedVectors = false
+        storage.TblSavepoint()
+    }
     var writes: u64
     for j in 0..batcher.count {
         let start = batcher.used
@@ -201,7 +280,11 @@ func flushGroup(first: usize, lock: chan<u8>) uses /net/tcp:rw, /clock:ro, /fs:r
         }
     }
     batcher.collecting = false
-    let result = publishGroup(lock, before)
+    if multi {
+        incrementalGroup = false
+        preview = false
+    }
+    let result = finishFlush(multi, lock, before)
     if result.err == 0 && writes > 1 {
         batcher.commits += 1
         batcher.writes += writes

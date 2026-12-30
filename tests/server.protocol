@@ -260,19 +260,39 @@ args main.flushGroup id,lock
 5 return 5
 
 check main.flushGroup gate lock
-args main.publishGroup lock,before
+args main.finishFlush multi,lock,before
 args main.stageMember batcher.ids[j]
 0 call.storage.WalDurableLSN 1
 1 let.before=storage.WalDurableLSN() 3
 3 set.batcher.used=0 4
-4 set.batcher.collecting=batcher.count>1 5
+4 set.batcher.collecting=multi 5
 5 call.main.stageMember 5
 5 set.batcher.collecting=false 6
-6 call.main.publishGroup 7
-7 let.result=publishGroup(lock,before) 2
+6 call.main.finishFlush 7
+7 let.result=finishFlush(multi,lock,before) 2
 2 call.main.pgFinish 2
 2 set.inbox[id].reply=n 2
 2 return 2
+
+check main.finishFlush gate lock
+args main.commitMulti lock,before
+args main.publishGroup lock,before
+0 yes.multi 1
+0 not.multi 2
+1 ok.main.commitMulti 3
+2 ok.main.publishGroup 3
+3 return 3
+
+check main.commitMulti gate lock
+args main.appendRecord 9,data
+args main.publishGroup lock,before
+0 yes.peerCount==0 1
+0 not.peerCount==0 3
+1 yes.batcher.used>0 2
+1 not.batcher.used>0 4
+2 call.main.appendRecord 4
+3 ok.main.publishGroup 4
+4 return 4
 
 check main.publishGroup gate lock
 args main.settleProposal lock,before
