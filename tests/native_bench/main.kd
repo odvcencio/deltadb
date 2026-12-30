@@ -343,26 +343,55 @@ func benchMultimodel() -> void ! (client.ClientErr | Errno) uses /net:rw, /clock
     qe = text.Put(qExact, qe, qVec)
     qe = text.Put(qExact, qe, b"])")
     var qFast: [512]u8
-    var qf = text.Put(qFast, 0, b"SELECT VEC_SEARCH_FAST(0, 10, 2863311530, [")
+    var qf = text.Put(qFast, 0, b"SELECT VEC_SEARCH_FAST(0, 10, 0, [")
     qf = text.Put(qFast, qf, qVec)
     qf = text.Put(qFast, qf, b"])")
 
     let vOps: usize = 200
+    var exactIds: [10]u64
+    var fastIds: [10]u64
     var t0 = clock.mono_ns()
     for k in 0..vOps {
         let s = clock.mono_ns()
-        let _n = pc.QueryBuf(qExact[0..qe], g_frame[0..65536], g_row_big[0..4096])?
+        let n = pc.QueryBuf(qExact[0..qe], g_frame[0..65536], g_row_big[0..4096])?
         g_lat[k] = clock.mono_ns() - s
+        if k == 0 {
+            var pos: usize = 0
+            var row: client.PgRow
+            for idx in 0..10 {
+                if pos < n && client.PgIterRows(g_row_big[0..n], pos, &mut row) {
+                    exactIds[idx] = (text.ParseUint(g_row_big[row.start[0]..row.end[0]]) ?? 0u64)
+                    pos = row.next
+                }
+            }
+        }
     }
     printMetric("vec_search_10k", vOps, clock.mono_ns() - t0, 0, vOps)
 
     t0 = clock.mono_ns()
     for k in 0..vOps {
         let s = clock.mono_ns()
-        let _n = pc.QueryBuf(qFast[0..qf], g_frame[0..65536], g_row_big[0..4096])?
+        let n = pc.QueryBuf(qFast[0..qf], g_frame[0..65536], g_row_big[0..4096])?
         g_lat[k] = clock.mono_ns() - s
+        if k == 0 {
+            var pos: usize = 0
+            var row: client.PgRow
+            for idx in 0..10 {
+                if pos < n && client.PgIterRows(g_row_big[0..n], pos, &mut row) {
+                    fastIds[idx] = (text.ParseUint(g_row_big[row.start[0]..row.end[0]]) ?? 0u64)
+                    pos = row.next
+                }
+            }
+        }
     }
     printMetric("vec_search_fast_10k", vOps, clock.mono_ns() - t0, 0, vOps)
+    var hits: usize = 0
+    for fi in 0..10 {
+        for ei in 0..10 {
+            if fastIds[fi] == exactIds[ei] { hits += 1; break }
+        }
+    }
+    println("METRIC vec_search_fast_recall_at_10 hits={}/10", hits)
 
     // Hybrid Rel + FTS BM25 + Vector (1,000 papers).
     pc.Exec(b"CREATE TABLE papers (id INT PRIMARY KEY, topic TEXT NOT NULL, title TEXT NOT NULL)")?
