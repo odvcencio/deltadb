@@ -42,8 +42,6 @@ struct ServerState {
     valSize: [8192]usize,
     state: [8192]u8,
     expiresMs: [8192]u64,
-    vectors: [65536]u8,
-    vecSize: [64]usize,
 }
 
 struct Session {
@@ -346,11 +344,9 @@ func encode() -> usize ! (StmtErr | DbErr) {
         }
     }
     wire.WirePutU32LE(snapshot, 0, p as u32)
-    for j in 0..64 {
-        let n = db.vecSize[j]
-        wire.WirePutU16LE(snapshot, p, n as u16)
-        p = copyAt(snapshot, p+2, db.vectors[j*1024..j*1024+n])
-    }
+    let vlen = vector.VecEncodeSnapshot(snapshot[p..snapshot.len])
+    if vlen == 0 { fail DbErr.Full; }
+    p = p + vlen
     let size = storage.TblSnapshotEncode(snapshot[p..snapshot.len])
     if size == 0 { fail DbErr.Full; }
     return p+size
@@ -374,14 +370,19 @@ func decode(s: []u8, index: u64) -> void ! (StmtErr | DbErr) {
         applyRecord(10, s[p..p+size])?
         p = p+size
     }
-    for j in 0..64 {
-        db.vecSize[j] = 0
-        if p+2 > s.len { fail DbErr.BadRecord; }
-        let n = wire.WireGetU16LE(s, p) as usize
-        p = p+2
-        if p+n > s.len { fail DbErr.BadRecord; }
-        if n > 0 { applyRecord(8, s[p..p+n])?; }
-        p = p+n
+    if p+4 <= s.len && wire.WireGetU32LE(s, p) == vector.VEC_SNAP_MAGIC {
+        let used = vector.VecDecodeSnapshot(s[p..s.len])
+        if used < 0 { fail DbErr.BadRecord; }
+        p = p + (used as usize)
+    } else {
+        for j in 0..64 {
+            if p+2 > s.len { fail DbErr.BadRecord; }
+            let n = wire.WireGetU16LE(s, p) as usize
+            p = p+2
+            if p+n > s.len { fail DbErr.BadRecord; }
+            if n > 0 { applyRecord(8, s[p..p+n])?; }
+            p = p+n
+        }
     }
     if storage.TblSnapshotDecode(s[p..s.len]) != 0 { fail DbErr.BadRecord; }
     applied = config
@@ -403,7 +404,6 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
     storage.TxReset()
     vector.VecReset()
     for i in 0..KV_CAP { db.state[i] = KV_EMPTY; }
-    for j in 0..64 { db.vecSize[j] = 0; }
     if n > 0 { decode(snapshot[0..n as usize],storage.WalBaseLSN())?; }
     replayed = storage.WalBaseLSN()
     var off: u64 = 0
@@ -814,7 +814,7 @@ func upsert(s: []u8, validateOnly: bool) -> void ! StmtErr {
     if s.len > 1024 { fail StmtErr.TooLong; }
     if !take(s,b"vec_upsert") || !take(s,b"(") { fail StmtErr.Syntax; }
     let id = number(nextToken(s))?
-    if id >= 64 { fail StmtErr.BadValue; }
+    if id >= (vector.VEC_CAP as u64) { fail StmtErr.BadValue; }
     if !take(s,b",") { fail StmtErr.Syntax; }
     let norm = decimal(nextToken(s))?
     if norm < 0.0f32 { fail StmtErr.BadValue; }
@@ -830,13 +830,14 @@ func upsert(s: []u8, validateOnly: bool) -> void ! StmtErr {
     }
     if !take(s,b"]") || !take(s,b")") || !done(s) { fail StmtErr.Syntax; }
     if validateOnly { return; }
-    vector.VecPut(id as u32,codes,norm,meta)
     if preview {
-        stagedVectors = true
-        return
+        if !stagedVectors {
+            vector.VecBeginUndo()
+            stagedVectors = true
+        }
+        vector.VecSaveUndo(id as u32)
     }
-    db.vecSize[id] = s.len
-    for j in 0..s.len { db.vectors[(id as usize)*1024+j] = s[j]; }
+    vector.VecPut(id as u32,codes,norm,meta)
 }
 
 func validKV(s: []u8) -> bool {
@@ -1441,14 +1442,9 @@ func undoKVTo(mark: usize) {
 func undoPreview() -> void ! StmtErr {
     storage.TblUndo()
     undoKVTo(0)
-    // Only staged reads materialize vector changes. The durable commands
-    // stay untouched, including when a transaction adds a new vector.
     if stagedVectors {
-        vector.VecReset()
-        for i in 0..64 {
-            let n = db.vecSize[i]
-            if n > 0 { upsert(db.vectors[i*1024..i*1024+n],false)?; }
-        }
+        let _ok = vector.VecRollbackUndo()
+        stagedVectors = false
     }
 }
 
