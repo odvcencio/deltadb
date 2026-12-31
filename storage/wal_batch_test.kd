@@ -1,0 +1,127 @@
+pkg storage
+
+import deltadb.wire
+
+var wbTestBatch: [1024]u8
+
+var wbTestCopied: [4194313]u8
+
+var wbTestWide: [4194313]u8
+
+var wbTestLarge: [65456]u8
+
+func wbTestRecord(at: usize, seq: u64, term: u64) -> usize {
+    let n = wire.WireEncodeWal(wbTestBatch[at..], 5, seq, term, 0, 0, 0, 0, b"\x01kv")
+    assert(n == 83)
+    return at + n
+}
+
+func wbTestFullGroup() -> void ! (WalErr | Errno) uses /fs:rw {
+    wbTestWide[0] = 64
+    wire.WirePutU64LE(wbTestWide, 1, 4)
+    var pos: usize = 9
+    for i in 0..64 {
+        wbTestLarge[65455] = i as u8
+        let size = wire.WireEncodeWal(wbTestWide[pos..], 8, 6 + (i as u64), 4, 0, 0, 0, 0, wbTestLarge)
+        assert(size == 65536)
+        pos += size
+    }
+    assert(pos == wbTestWide.len)
+    let before = WalFsyncCount()
+    wbTestWide[0] = 65
+    assert(!WalAcceptBatch(5, 3, 4, 5, wbTestWide)?)
+    assert(WalFsyncCount() == before)
+    wbTestWide[0] = 64
+    assert(WalAcceptBatch(5, 3, 4, 5, wbTestWide)?)
+    assert(WalDurableLSN() == 69 && WalFsyncCount() == before + 1)
+    assert(WalCopyBatch(5, 69, wbTestCopied)? == pos)
+    for i in 0..pos {
+        assert(wbTestCopied[i] == wbTestWide[i])
+    }
+}
+
+test "wal batch validation atomic conflict truncate and corruption guard" {
+    var dirBuf: [512]u8
+    let path = ckTestUniqueDir(dirBuf[..], b"walbatch")
+    assert(!fs.exists(path))
+    let _opened = WalOpenMode(path, true)?
+    defer WalClose()
+    assert(WalAppendDurable(5, 1, b"\x01kv")? == 1)
+    assert(WalAppendDurable(5, 1, b"\x01old")? == 2)
+    let bytes = WalBytes()
+    let syncs = WalFsyncCount()
+    wbTestBatch[0] = 3
+    wire.WirePutU64LE(wbTestBatch, 1, 3)
+    let two = wbTestRecord(9, 2, 2)
+    let three = wbTestRecord(two, 3, 2)
+    let end = wbTestRecord(three, 4, 3)
+    for n in 0..end {
+        assert(!WalAcceptBatch(1, 1, 3, 1, wbTestBatch[0..n])?)
+    }
+    wbTestBatch[end - 1] = 0
+    assert(!WalAcceptBatch(1, 1, 3, 1, wbTestBatch[0..end])?)
+    wbTestRecord(three, 4, 3)
+    assert(!WalAcceptBatch(1, 1, 3, 1, wbTestBatch[0..end + 1])?)
+    assert(!WalAcceptBatch(1, 1, 3, 2, wbTestBatch[0..end])?)
+    assert(!WalAcceptBatch(1, 1, 2, 1, wbTestBatch[0..end])?)
+    assert(!WalAcceptBatch(1, 2, 3, 1, wbTestBatch[0..end])?)
+    wbTestRecord(two, 5, 2)
+    assert(!WalAcceptBatch(1, 1, 3, 1, wbTestBatch[0..end])?)
+    wbTestRecord(two, 3, 1)
+    assert(!WalAcceptBatch(1, 1, 3, 1, wbTestBatch[0..end])?)
+    wbTestRecord(two, 3, 2)
+    assert(WalBytes() == bytes && WalFsyncCount() == syncs)
+    assert(WalTermAt(2)? == 1)
+    assert(WalAcceptBatch(1, 1, 3, 1, wbTestBatch[0..end])?)
+    assert(WalTermAt(2)? == 2 && WalTermAt(4)? == 3)
+    let now = WalFsyncCount()
+    assert(now == syncs + 2 && WalDurableLSN() == 4)
+    assert(WalAcceptBatch(1, 1, 3, 4, wbTestBatch[0..end])?)
+    assert(WalFsyncCount() == now)
+    assert(WalCopyBatch(1, 4, wbTestCopied)? == end)
+    for i in 0..end {
+        assert(wbTestBatch[i] == wbTestCopied[i])
+    }
+    wbTestBatch[0] = 4
+    let extended = wbTestRecord(end, 5, 3)
+    assert(WalAcceptBatch(1, 1, 3, 4, wbTestBatch[0..extended])?)
+    assert(WalFsyncCount() == now + 1)
+    let _reopened = WalOpenMode(path, true)?
+    assert(WalDurableLSN() == 5 && WalCorruptSkipped() == 0)
+    assert(WalTermAt(5)? == 3)
+    wbTestFullGroup()?
+    let _after = WalOpenMode(path, true)?
+    assert(WalDurableLSN() == 69 && WalCorruptSkipped() == 0)
+    assert(WalTermAt(69)? == 4)
+    var filename: [4096]u8
+    let dir = path.bytes()
+    let suffix = b"/active.wal"
+    assert(dir.len + suffix.len <= filename.len)
+    for i in 0..dir.len {
+        filename[i] = dir[i]
+    }
+    for j in 0..suffix.len {
+        filename[dir.len + j] = suffix[j]
+    }
+    let file = fs.open_rw(filename[0..dir.len + suffix.len].as_str())?
+    defer fs.close(file)
+    let length = fs.fsize(file)?
+    var kind: u8
+    var seq: u64
+    var term: u64
+    let first = WalReadNext(0, &mut kind, &mut seq, &mut term, wbTestCopied)?
+    assert(first > 0 && seq == 1)
+    assert(fs.pwrite(file, 80, b"X")? == 1)
+    fs.fsync(file)?
+    let gap = WalReadNext(0, &mut kind, &mut seq, &mut term, wbTestCopied)
+    assert(gap.err != 0 && WalDurableLSN() == 69 && fs.fsize(file)? == length)
+    let blocked = WalAppendDurable(5, 4, b"bad")
+    assert(blocked.err != 0)
+    assert(fs.pwrite(file, 80, b"\x01")? == 1)
+    fs.fsync(file)?
+    let _clean = WalOpenMode(path, true)?
+    assert(WalCorruptSkipped() == 0 && WalDurableLSN() == 69)
+    fs.truncate(file, length - 1)?
+    let short = WalReadNext(0, &mut kind, &mut seq, &mut term, wbTestCopied)
+    assert(short.err != 0 && WalDurableLSN() == 69 && fs.fsize(file)? == length - 1)
+}

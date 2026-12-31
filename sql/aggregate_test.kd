@@ -1,0 +1,106 @@
+pkg sql
+
+import deltadb.storage
+
+func aggTestCompare(q: QirQuery) {
+    var query = q
+    query.covering = false
+    let n = QirExec(&query, 10)
+    assert(n == 0 || n == 1)
+    let value = QirOutVal(0)
+    query.covering = true
+    assert(QirExec(&query, 10) == n)
+    if n == 1 {
+        assert(QirOutID(0) == 0 && QirOutVal(0) == value)
+    }
+}
+
+func aggTestSweep() {
+    let limits: [10]i64 = [-9223372036854775807i64, -7, -1, 0, 10, 310, 320, 640, 641, 9223372036854775807i64]
+    for count in 0..2 {
+        var q: QirQuery
+        q.table_id = 1
+        q.filter_col = 1
+        q.sum_only = count == 0
+        q.count_only = count == 1
+        for op in 0..4 {
+            q.filter_op = op as u8
+            for cutoff in limits {
+                q.filter_val = cutoff
+                aggTestCompare(q)
+            }
+        }
+        q.filter_val = 10
+        q.filter_op = 2
+        q.offset_n = 1
+        aggTestCompare(q)
+        q.offset_n = 0
+        q.has_limit = true
+        aggTestCompare(q)
+        q.has_limit = false
+        q.filter_col = 2
+        aggTestCompare(q)
+        q.filter_col = 3
+        aggTestCompare(q)
+    }
+}
+
+test "covering aggregate matches mvcc scan across demo updates and historical reads" {
+    QirReset()
+    aggTestSweep()
+    QirSeedDemo()
+    aggTestSweep()
+    var q: QirQuery
+    assert(DsqlParse(b"select sum(amount) from orders cover where amount >= 320", &mut q) == 0)
+    assert(q.covering && q.sum_only)
+    let latest = storage.MvccGetAsOf(1, 32, 0xffffffffffffffffu64)
+    assert(latest == 320)
+    let before = storage.MvccLastHlc()
+    assert(before > 0)
+    q.cache_ttl_ms = 50
+    assert(QirExec(&q, 11) == 1 && QirOutVal(0) == 15840)
+    assert(QirExec(&q, 12) == 1 && QirLastCacheHit())
+    let tx = storage.MvccTxBegin(13)
+    assert(tx >= 0)
+    assert(storage.MvccTxDelete(tx, 1, 32, 13) == 0)
+    assert(storage.MvccTxPut(tx, 1, 0, 0, 13) == 0)
+    assert(storage.MvccTxPut(tx, 1, 1023, 800, 13) == 0)
+    assert(storage.MvccTxPut(tx, 1, 63, (-7i64) as u64, 13) == 0)
+    assert(storage.MvccTxCommit(tx, 13) > 0)
+    assert(QirExec(&q, 14) == 1 && !QirLastCacheHit())
+    assert(QirOutVal(0) == 15690)
+    var historical = q
+    historical.as_of_hlc = before
+    historical.cache_ttl_ms = 0
+    aggTestCompare(historical)
+    assert(QirOutVal(0) == 15840)
+    var count: QirQuery
+    assert(DsqlParse(b"select count(*) from orders cover where amount >= 320", &mut count) == 0)
+    assert(count.covering && count.count_only)
+    assert(QirExec(&count, 15) == 1 && QirOutVal(0) == 32)
+    aggTestSweep()
+}
+
+test "covering aggregate matches mvcc scan across all eight lane tail sizes" {
+    QirReset()
+    var filled: usize
+    let sizes: [13]usize = [1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 257, 511, 1024]
+    for n in sizes {
+        while filled < n {
+            let tx = storage.MvccTxBegin(100)
+            assert(tx >= 0)
+            let stop = min(n, filled + 64)
+            while filled < stop {
+                let key = ((filled * 103) % 1024) as u64
+                var v = ((filled * 73) % 1500) as i64 - 500
+                if filled == 2 {
+                    v = 9223372036854775807i64
+                }
+                assert(storage.MvccTxPut(tx, 1, key, v as u64, 100) == 0)
+                filled += 1
+            }
+            assert(storage.MvccTxCommit(tx, 100) > 0)
+        }
+        aggTestSweep()
+    }
+}

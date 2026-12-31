@@ -1,0 +1,10 @@
+[package]
+name = "deltadb_bench_search"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+deltadb = { path = "../.." }
+
+[capabilities]
+allow = ["/env:ro", "/fs:rw", "/clock:ro", "/io/stdout:wo"]

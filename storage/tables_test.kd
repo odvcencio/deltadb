@@ -1,0 +1,234 @@
+pkg storage
+
+import (
+    deltadb.wire
+    std.text
+)
+
+// Buffers live outside the fiber stack. A full 32 MiB blob slab holds
+// 1024 maximum-length (32 KiB) TEXT values. Inline values <= 96 B consume zero slab space.
+var tblTestWide: [32769]u8
+
+var tblTestFullSnapshot: [34000000]u8
+
+test "tables indexes joins and crc validated snapshots" {
+    TblReset()
+    let a: i32 = TblCreate(b"items", false)
+    let b: i32 = TblCreate(b"tags", false)
+    assert(a == 0 && b == 1 && TblCount() == 2)
+    assert(TblCreate(b"items", false) == -4207 && TblCreate(b"items", true) == a)
+    assert(TblAddCol(a, b"id", 1, true) == 0 && TblAddCol(a, b"tag", 2, false) == 1)
+    assert(TblAddCol(b, b"name", 2, false) == 0 && TblAddCol(b, b"rank", 3, false) == 1)
+    assert(TblAddCol(b, b"valid", 4, false) == 2 && TblFindCol(b, b"valid") == 2)
+    assert(TblColPgOid(a, 0) == 20 && TblColPgOid(a, 1) == 25)
+    assert(TblColPgOid(b, 1) == 700 && TblColPgOid(b, 2) == 16)
+    let x: i32 = TblInsert(a, 1)
+    let y: i32 = TblInsert(a, 2)
+    assert(x == 0 && y == 1 && TblInsert(a, 1) == -23505)
+    assert(TblSetCell(x, 1, b"82") == 0 && TblSetCell(y, 1, b"missing") == 0)
+    let z: i32 = TblInsert(b, -1)
+    let w: i32 = TblInsert(b, 2)
+    assert(TblSetCell(z, 0, b"82") == 0 && TblSetCell(w, 0, b"9795") == 0)
+    var left: [8]u32
+    var right: [8]i32
+    var buf: [256]u8
+    assert(TblSelectEq(b, 0, b"82", left) == 1 && !TblLastUsedIndex())
+    let seq: usize = TblExplain(b, 0, buf)
+    assert(TblEqual(buf[0..seq], b"SeqScan on tags"))
+    assert(TblSelectJoin(a, 1, b, 0, false, left, right) == 1 && right[0] == z)
+    let loop: usize = TblExplainJoin(a, 1, b, 0, false, buf)
+    assert(TblEqual(buf[0..loop], b"Inner Nested Loop on items -> SeqScan on tags"))
+    let ix: i32 = TblCreateIndex(b"by_name", b, 0, false)
+    assert(ix == 0 && TblFindIndex(b, 0) == ix && IdxLookup(ix, b"82", left) == 1)
+    assert(TblSelectEq(b, 0, b"82", left) == 1 && TblLastUsedIndex())
+    let plan: usize = TblExplain(b, 0, buf)
+    assert(TblEqual(buf[0..plan], b"IndexScan on tags(by_name)"))
+    let join: usize = TblExplainJoin(a, 1, b, 0, true, buf)
+    assert(TblEqual(buf[0..join], b"Left Index Nested Loop on items -> IndexScan on tags(by_name)"))
+    assert(TblSelectJoin(a, 1, b, 0, true, left, right) == 2 && TblLastUsedIndex())
+    assert(left[0] == 0 && right[0] == z && left[1] == 1 && right[1] == -1)
+    assert(IdxStart(b"82") == IdxStart(b"9795"))
+    assert(TblDeleteWhere(b, 0, b"82") == 1 && IdxLookup(ix, b"82", left) == 0)
+    assert(IdxLookup(ix, b"9795", left) == 1 && left[0] == (w as u32))
+    assert(TblInsert(b, 3) == z && IdxLookup(ix, b"", left) == 1)
+    assert(TblSetCell(z, 0, b"9795") == 0 && IdxLookup(ix, b"", left) == 0)
+    assert(TblUpdateWhere(b, 0, b"9795", 0, b"82") == 2 && IdxLookup(ix, b"9795", left) == 0)
+    assert(TblSelectJoin(a, 1, b, 0, false, left, right) == 2 && right[0] != right[1])
+    assert(TblSetCell(z, 0, b"other") == 0 && TblDeleteWhere(b, 0, b"other") == 1)
+    var data: [1024]u8
+    let n: usize = TblSnapshotEncode(data)
+    assert(n >= 14 && wire.WireGetU32LE(data, 0) == 0x31534254)
+    var tiny: [13]u8
+    assert(TblSnapshotEncode(tiny) == 0 && TblSnapshotDecode(tiny) == -58030)
+    // A name change is structurally valid and must fail on CRC alone.
+    data[13] ^= 1
+    assert(TblSnapshotDecode(data[0..n]) == -58030 && TblFind(b"items") == a)
+    data[13] ^= 1
+    data[10] = 9
+    wire.WirePutU32LE(data, n - 4, wire.WireCrc(data[0..n - 4]))
+    assert(TblSnapshotDecode(data[0..n]) == -58030 && TblRowCount(a) == 2)
+    data[10] = 2
+    wire.WirePutU32LE(data, n - 4, wire.WireCrc(data[0..n - 4]))
+    TblReset()
+    assert(TblSnapshotDecode(data[0..n]) == 0 && TblCount() == 2)
+    assert(TblFind(b"tags") == b && TblFindCol(a, b"tag") == 1 && TblRowCount(b) == 1)
+    assert(TblInsert(b, 2) == -23505 && TblGetCell(w, 0, buf) == 2 && TblEqual(buf[0..2], b"82"))
+    assert(TblSelectEq(b, 0, b"82", left) == 1 && TblLastUsedIndex() && left[0] == (w as u32))
+    let restored: usize = TblExplain(b, 0, buf)
+    assert(TblEqual(buf[0..restored], b"IndexScan on tags(by_name)"))
+    var copy: [1024]u8
+    assert(TblSnapshotEncode(copy) == n && TblEqual(copy[0..n], data[0..n]))
+    assert(TblSetCell(-1, 0, b"x") == -4201 && TblGetCell(8192, 0, buf) == 0)
+}
+
+test "restore preserves colliding primary keys and v1 snapshots" {
+    TblReset()
+    let t = TblCreate(b"t", false)
+    assert(TblAddCol(t, b"v", 1, false) == 0)
+    assert(TblInsert(t, 0) == 0 && TblInsert(t, 10946) == 1)
+    assert(TblSetCell(0, 0, b"-0") == 0 && TblSetCell(1, 0, b"001") == 0)
+    var rows: [2]u32
+    assert(TblSelectEq(t, 0, b"000", rows) == 1 && rows[0] == 0)
+    var data: [128]u8
+    let n = TblSnapshotEncode(data)
+    assert(n == 54 && wire.WireGetU16LE(data, 4) == 2 && TblSnapshotDecode(data[0..n]) == 0)
+    // A v1 row uses one byte for the length instead of four.
+    var legacy: [48]u8
+    for i in 0..18 {
+        legacy[i] = data[i]
+    }
+    wire.WirePutU16LE(legacy, 4, 1)
+    for i in 0..2 {
+        for j in 0..12 {
+            legacy[18 + i * 13 + j] = data[18 + i * 16 + j]
+        }
+        legacy[18 + i * 13 + 12] = data[18 + i * 16 + 15]
+    }
+    wire.WirePutU32LE(legacy, 44, wire.WireCrc(legacy[0..44]))
+    assert(TblSnapshotDecode(legacy) == 0)
+    assert(TblCreateIndex(b"idx", t, 0, false) == 0)
+    // TBS1 header + two four-byte schema entries + first row + slot/table.
+    let pk: usize = 10 + 4 + 4 + 16 + 3
+    assert(wire.WireGetU64LE(data, pk) == 10946)
+    wire.WirePutU64LE(data, pk, 0)
+    wire.WirePutU32LE(data, n - 4, wire.WireCrc(data[0..n - 4]))
+    assert(TblSnapshotDecode(data[0..n]) == -58030)
+    assert(TblSelectEq(t, 0, b"01", rows) == 1 && TblLastUsedIndex() && rows[0] == 1)
+    assert(TblInsert(t, 10946) == -23505)
+}
+
+test "blob slab fills cleanly rolls back partial updates and validates snapshot restore" {
+    TblReset()
+    let t = TblCreate(b"wide", false)
+    assert(TblAddCol(t, b"value", COL_TEXT, false) == 0)
+    assert(TblAddCol(t, b"tail", COL_TEXT, false) == 1)
+    let cap = TBL_VAL_CAP
+    tblTestWide[0] = 65
+    tblTestWide[cap - 1] = 90
+    let chunk = tblTestWide[0..cap]
+    for i in 0..1023 {
+        assert(TblInsert(t, i as i64) == (i as i32) && TblSetCell(i as i32, 0, chunk) == 0)
+    }
+    for i in 1023..1025 {
+        assert(TblInsert(t, i as i64) == (i as i32) && TblSetCell(i as i32, 0, b"x") == 0)
+    }
+    // Only one 32 KiB chunk remains. A two-row update must change neither row.
+    assert(TblUpdateWhere(t, 0, b"x", 0, chunk) == -53100)
+    var ids: [2]u32
+    assert(TblSelectEq(t, 0, b"x", ids) == 2)
+    assert(TblSetCell(1023, 0, chunk) == 0 && TblSetCell(1024, 0, tblTestWide[0..97]) == -53100)
+    assert(TblUpdateWhere(t, 0, b"x", 0, b"y") == 1)
+    assert(TblSetCell(1024, 1, b"7") == 0)
+    let n = TblSnapshotEncode(tblTestFullSnapshot)
+    assert(n >= 9 && TblSnapshotDecode(tblTestFullSnapshot[0..n]) == 0)
+    assert(TblSelectEq(t, 0, b"y", ids) == 1 && ids[0] == 1024)
+    assert(TblGetCell(1023, 0, tblTestWide) == cap && tblTestWide[0] == 65 && tblTestWide[cap - 1] == 90)
+    // Grow the last one-byte value past the 96-byte inline limit, retaining a
+    // valid CRC. Rejection must preserve the current table and index.
+    assert(TblSetCell(1024, 0, b"keep") == 0 && TblCreateIndex(b"ix", t, 0, false) == 0)
+    assert(n + 96 <= tblTestFullSnapshot.len)
+    wire.WirePutU32LE(tblTestFullSnapshot, n - 9, 97)
+    for i in 0..96 {
+        tblTestFullSnapshot[n - 5 + i] = 48
+    }
+    tblTestFullSnapshot[n + 91] = 55
+    wire.WirePutU32LE(tblTestFullSnapshot, n + 92, wire.WireCrc(tblTestFullSnapshot[0..n + 92]))
+    assert(TblSnapshotDecode(tblTestFullSnapshot[0..n + 96]) == -58030)
+    assert(IdxLookup(0, b"keep", ids) == 1 && ids[0] == 1024)
+    // The same 97 bytes in an INT column normalize to a single byte.
+    let tailType: usize = 10 + 7 + 8
+    assert(tblTestFullSnapshot[tailType] == COL_TEXT)
+    tblTestFullSnapshot[tailType] = COL_INT
+    wire.WirePutU32LE(tblTestFullSnapshot, n + 92, wire.WireCrc(tblTestFullSnapshot[0..n + 92]))
+    assert(TblSnapshotDecode(tblTestFullSnapshot[0..n + 96]) == 0)
+    assert(TblSelectEq(t, 1, b"7", ids) == 1 && ids[0] == 1024)
+    assert(TblUpdateWhere(t, 1, b"7", 1, tblTestFullSnapshot[n - 5..n + 92]) == 1)
+}
+
+test "signed integer comparisons savepoint undo and decimal round trip" {
+    TblReset()
+    let t = TblCreate(b"ints", false)
+    assert(TblAddCol(t, b"v", 1, false) == 0)
+    assert(TblInsert(t, 10) == 0 && TblInsert(t, 20) == 1)
+    assert(TblCompareInt(0, 1, 0) == 0)
+    assert(TblSetCell(0, 0, b"-9223372036854775808") == 0)
+    assert(TblCompareInt(0, 1, 0) == 1)
+    assert(TblSetCell(1, 0, b"9223372036854775807") == 0)
+    assert(TblCompareInt(0, 1, 0) == -1)
+    var data: [128]u8
+    let n = TblSnapshotEncode(data)
+    TblSavepoint()
+    assert(TblSetCell(0, 0, b"-0") == 0 && TblSetCell(1, 0, b"+000") == 0)
+    assert(TblCompareInt(0, 1, 0) == 0)
+    assert(TblSetCell(0, 0, b"42") == 0 && TblCompareInt(0, 1, 0) == 1)
+    TblUndo()
+    assert(TblCompareInt(0, 1, 0) == -1)
+    assert(TblSetCell(0, 0, b"1") == 0 && TblSetCell(1, 0, b"-1") == 0)
+    assert(TblCompareInt(0, 1, 0) == 1)
+    assert(n != 0 && TblSnapshotDecode(data[0..n]) == 0)
+    assert(TblCompareInt(0, 1, 0) == -1)
+    var out: [20]u8
+    for i in 0..10001 {
+        let len = text.FmtU64(i as u64, out)
+        assert(len != 0 && (len <= 1 || out[0] != 48))
+        let decoded = text.ParseU64(out[0..len])
+        assert(!decoded.is_none() && (decoded ?? text.Parsed.{ val: 0u64, consumed: 0 }).val == (i as u64))
+        out[0] = 88
+        assert(text.FmtU64(i as u64, out[0..len - 1]) == 0 && out[0] == 88)
+    }
+    assert(text.FmtU64(0xffffffffffffffffu64, out) == 20)
+    assert(TblEqual(out, b"18446744073709551615"))
+}
+
+test "order 64 btree insert range delete and empty collapse" {
+    BTreeReset()
+    let t = BTreeCreate()
+    assert(t >= 0)
+    for i in 0..20000 {
+        let key = ((i as i64) * 7919) % 20000
+        assert(BTreeInsert(t, key, i as u32))
+    }
+    assert(BTreeCount(t) == 20000)
+    assert(BTreeGetUnique(t, 0) == 0 && BTreeGetUnique(t, 7919) == 1 && BTreeGetUnique(t, 20001) == -1)
+    var out: [32]u32
+    let asc = BTreeRange(t, 100, false, 110, true, true, true, false, 2, 5, out)
+    assert(asc == 5)
+    let desc = BTreeRange(t, 0, false, 0, false, false, false, true, 0, 10, out)
+    assert(desc == 10 && out[0] == (BTreeGetUnique(t, 19999) as u32))
+    assert(BTreeCountRange(t, 5000, false, 6000, true, true, true) == 1000)
+    for i in 0..20000 {
+        let key = ((i as i64) * 7919) % 20000
+        if (key & 1) == 0 {
+            assert(BTreeDelete(t, key, i as u32))
+        }
+    }
+    assert(BTreeCount(t) == 10000 && BTreeGetUnique(t, 0) == -1 && BTreeGetUnique(t, 1) >= 0)
+    assert(BTreeCountRange(t, 5000, false, 6000, true, true, true) == 500)
+    for i in 0..20000 {
+        let key = ((i as i64) * 7919) % 20000
+        if (key & 1) == 1 {
+            assert(BTreeDelete(t, key, i as u32))
+        }
+    }
+    assert(BTreeCount(t) == 0 && BTreeRange(t, 0, false, 0, false, false, false, false, 0, 10, out) == 0)
+}

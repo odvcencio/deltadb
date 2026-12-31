@@ -1,0 +1,13 @@
+[package]
+name = "deltadbd"
+version = "0.8.1"
+edition = "2026"
+
+[dependencies]
+deltadb = { path = "../.." }
+
+[targets]
+enabled = ["native"]
+
+[capabilities]
+allow = ["/env:ro", "/net/tcp:rw", "/fs:rw", "/clock:ro", "/io/stdout:wo", "/io/stderr:wo"]

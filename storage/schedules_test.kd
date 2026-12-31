@@ -1,0 +1,361 @@
+pkg storage
+
+const SCH_EMPTY: usize = 0
+
+const SCH_WRITING_A: usize = 1
+
+const SCH_DURABLE_A: usize = 2
+
+const SCH_WRITING_B: usize = 3
+
+const SCH_DURABLE_B: usize = 4
+
+const SCH_SENT_A: usize = 8
+
+const SCH_SENT_B: usize = 16
+
+const SCH_COUNTED_A: usize = 32
+
+const SCH_COUNTED_B: usize = 64
+
+const SCH_CORRECT: usize = 0
+
+const SCH_EARLY_REPLY: usize = 1
+
+const SCH_IGNORE_TERM: usize = 2
+
+const SCH_IGNORE_LOG: usize = 3
+
+const SCH_FORGET_VOTE: usize = 4
+
+func schStep(s: usize, event: usize, ballots: bool, fault: usize) -> usize {
+    let phase = s & 7
+    let history = s - phase
+    if event == 0 || event == 1 {
+        if phase == SCH_WRITING_A || phase == SCH_WRITING_B {
+            return s
+        }
+        let a = phase == SCH_DURABLE_A
+        let b = phase == SCH_DURABLE_B
+        if ballots {
+            var vote: u64
+            if a {
+                vote = 1
+            }
+            if b {
+                vote = 2
+            }
+            if fault == SCH_FORGET_VOTE {
+                vote = 0
+            }
+            if !RaftGrant(2, vote, (event as u64) + 1, 0, 0, 0, 0) {
+                return s
+            }
+        } else if event == 0 {
+            var term: u64 = 1
+            if b {
+                term = 2
+            }
+            if fault != SCH_IGNORE_TERM && !RaftMayReceive(term, 1, 1) {
+                return s
+            }
+        } else {
+            var last: u64
+            if a {
+                last = 1
+            }
+            if fault != SCH_IGNORE_LOG && !RaftGrant(2, 0, 2, last, last, 0, 0) {
+                return s
+            }
+        }
+        if event == 0 && !a {
+            return history | SCH_WRITING_A
+        }
+        if event == 1 && !b {
+            return history | SCH_WRITING_B
+        }
+    }
+    if event == 2 && (phase == SCH_WRITING_A || phase == SCH_WRITING_B) {
+        return s + 1
+    }
+    if event == 3 && (phase == SCH_WRITING_A || phase == SCH_WRITING_B) {
+        return history | SCH_EMPTY
+    }
+    if event == 4 {
+        if phase == SCH_DURABLE_A || (fault == SCH_EARLY_REPLY && phase == SCH_WRITING_A) {
+            return s | SCH_SENT_A
+        }
+        if phase == SCH_DURABLE_B || (fault == SCH_EARLY_REPLY && phase == SCH_WRITING_B) {
+            return s | SCH_SENT_B
+        }
+    }
+    if event == 5 && (s & SCH_SENT_A) != 0 {
+        return s | SCH_COUNTED_A
+    }
+    if event == 6 && (s & SCH_SENT_B) != 0 {
+        return s | SCH_COUNTED_B
+    }
+    return s
+}
+
+func schClosure(ballots: bool, fault: usize) -> usize {
+    var queue: [128]usize
+    var visited: [128]bool
+    var front: usize
+    var end: usize = 1
+    visited[0] = true
+    var possible: usize
+    while front < end {
+        let s = queue[front]
+        front += 1
+        possible |= 1 << (s >> 5)
+        for event in 0..7 {
+            let n = schStep(s, event, ballots, fault)
+            if fault == SCH_CORRECT {
+                if (n & SCH_SENT_A) != 0 {
+                    assert((n & 7) == SCH_DURABLE_A)
+                }
+                if (n & SCH_SENT_B) != 0 {
+                    assert((n & 7) == SCH_DURABLE_B)
+                }
+                assert((n & (SCH_SENT_A | SCH_SENT_B)) != (SCH_SENT_A | SCH_SENT_B))
+                assert((n & s & 120) == (s & 120))
+            }
+            if !visited[n] {
+                visited[n] = true
+                queue[end] = n
+                end += 1
+            }
+        }
+    }
+    return possible
+}
+
+func schReachable(possible: usize, a: u64, b: u64) -> bool {
+    for i in 0..5 {
+        let pair = ((a >> i) & 1) | (((b >> i) & 1) << 1)
+        if (possible & (1 << pair)) == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func schCertificates(possible: usize) {
+    var cases: usize
+    var schedules: usize
+    var disjoint: usize
+    var bypasses: usize
+    var old: [32]bool
+    var joint: [32]bool
+    var final: [32]bool
+    for x in 1..32 {
+        for y in 1..32 {
+            if (x & y) == 0 {
+                disjoint += 1
+            }
+            for r in 0..32 {
+                let mask = r as u64
+                old[r] = VoterQuorum(x as u64, 0, mask)
+                joint[r] = VoterQuorum(x as u64, y as u64, mask)
+                final[r] = VoterQuorum(y as u64, 0, mask)
+                assert(joint[r] == (old[r] && final[r]))
+            }
+            assert(joint[31] && !joint[0])
+            for a in 0..32 {
+                for b in 0..32 {
+                    cases += 1
+                    if !schReachable(possible, a as u64, b as u64) {
+                        continue
+                    }
+                    schedules += 1
+                    assert(!(old[a] && old[b]))
+                    assert(!(old[a] && joint[b]))
+                    assert(!(joint[a] && joint[b]))
+                    assert(!(joint[a] && final[b]))
+                    assert(!(final[a] && final[b]))
+                    if old[a] && final[b] {
+                        bypasses += 1
+                    }
+                }
+            }
+        }
+    }
+    assert(cases == 984064 && schedules == 233523 && disjoint == 180)
+    assert(bypasses == 4280)
+}
+
+func schConfigurationGraph() {
+    var reached: [1024]bool
+    var queue: [1024]usize
+    var head: usize
+    var end: usize = 1
+    queue[0] = 32
+    reached[32] = true
+    var edges: usize
+    var stable: usize
+    while head < end {
+        let code = queue[head]
+        head += 1
+        let old = (code / 32) as u64
+        let next = (code % 32) as u64
+        if next == 0 {
+            stable += 1
+        }
+        for candidate in 0..1024 {
+            let current = (candidate / 32) as u64
+            let target = (candidate % 32) as u64
+            let accepted = RaftConfigStep(7, 7, 9, old, next, current, target, 31)
+            let start = current == old && StartChange(7, 7, next != 0, 8, 8, old, target)
+            let finish = current == next && target == 0 && FinishChange(7, 8, 8, next)
+            assert(accepted == (start || finish))
+            if !accepted {
+                continue
+            }
+            edges += 1
+            if !reached[candidate] {
+                reached[candidate] = true
+                queue[end] = candidate
+                end += 1
+            }
+            assert(!RaftConfigStep(7, 6, 9, old, next, current, target, 31))
+            assert(!RaftConfigStep(9, 7, 9, current, target, current, target, 31))
+            assert(!StartChange(9, 9, target != 0, 8, 9, current, old))
+            assert(!FinishChange(9, 8, 9, target))
+        }
+    }
+    assert(stable == 31 && end == 961 && edges == 1860)
+}
+
+var schQuorums: [1024]u64
+
+var schDisjoint: [32]u64
+
+var schHistoryMasks: [32768]u64
+
+var schEligible: [1024]u64
+
+var schEdges: [1024][31]usize
+
+var schDegree: [1024]usize
+
+func schCarryForward() {
+    for mask in 0..32 {
+        schDisjoint[mask] = 0
+        for other in 0..32 {
+            if (mask & other) == 0 {
+                schDisjoint[mask] |= 1u64 << other
+            }
+        }
+    }
+    for c in 0..1024 {
+        schQuorums[c] = 0
+        schEligible[c] = 0
+        schDegree[c] = 0
+    }
+    for loc in 0..schHistoryMasks.len {
+        schHistoryMasks[loc] = 0
+    }
+    for c in 32..1024 {
+        let old = c / 32
+        let next = c % 32
+        if old == next {
+            continue
+        }
+        for votes in 1..32 {
+            if VoterQuorum(old as u64, next as u64, votes as u64) {
+                schQuorums[c] |= 1u64 << votes
+            }
+        }
+    }
+    for c in 32..1024 {
+        if schQuorums[c] == 0 {
+            continue
+        }
+        schEligible[c] = schQuorums[c]
+        for d in 32..1024 {
+            if !RaftConfigStep(7, 7, 9, (c / 32) as u64, (c % 32) as u64, (d / 32) as u64, (d % 32) as u64, 31) {
+                continue
+            }
+            schEligible[c] |= schQuorums[d]
+            schEdges[c][schDegree[c]] = d
+            schDegree[c] += 1
+        }
+        for signed in 1..32 {
+            if (schQuorums[c] & (1u64 << signed)) != 0 {
+                schHistoryMasks[c * 32 + signed] = schEligible[c]
+            }
+        }
+    }
+    var changed = true
+    var lost = false
+    while changed {
+        changed = false
+        for c in 32..1024 {
+            for copies in 1..32 {
+                let seen = schHistoryMasks[c * 32 + copies]
+                if seen == 0 {
+                    continue
+                }
+                assert((seen & schDisjoint[copies]) == 0)
+                for i in 0..schDegree[c] {
+                    let d = schEdges[c][i]
+                    for signed in 1..32 {
+                        if (schQuorums[d] & (1u64 << signed)) == 0 {
+                            continue
+                        }
+                        if (seen & schDisjoint[signed]) != 0 {
+                            lost = true
+                        }
+                        let loc = d * 32 + (copies | signed)
+                        let combined = schHistoryMasks[loc] | seen | schEligible[d]
+                        if combined != schHistoryMasks[loc] {
+                            schHistoryMasks[loc] = combined
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var states: usize
+    var pairs: usize
+    var earlier: usize
+    for loc in 0..schHistoryMasks.len {
+        if schHistoryMasks[loc] == 0 {
+            continue
+        }
+        states += 1
+        for votes in 1..32 {
+            let bit = 1u64 << votes
+            if (schHistoryMasks[loc] & bit) == 0 {
+                continue
+            }
+            pairs += 1
+            if (schEligible[loc / 32] & bit) == 0 {
+                earlier += 1
+            }
+        }
+    }
+    assert(lost)
+    assert(states == 7266 && pairs == 211591 && earlier == 115125)
+}
+
+test "single position raft schedule closure detects all four missing guards" {
+    let top = 0xffffffffffffffffu64
+    assert(!RaftGrant(0, 0, 1, 0, 0, 0, 0))
+    assert(RaftGrant(1, 0, 1, 0, 0, 0, 0))
+    assert(RaftGrant(top, 0, 1, top - 1, top, top - 1, top))
+    assert(!RaftGrant(top, 0, 1, top - 1, top, top, top))
+    assert(RaftMayReceive(top, top, top))
+    let append = schClosure(false, SCH_CORRECT)
+    let ballot = schClosure(true, SCH_CORRECT)
+    assert(append == 7 && ballot == 7)
+    assert(schReachable(schClosure(false, SCH_EARLY_REPLY), 31, 31))
+    assert(schReachable(schClosure(false, SCH_IGNORE_TERM), 31, 31))
+    assert(schReachable(schClosure(false, SCH_IGNORE_LOG), 31, 31))
+    assert(schReachable(schClosure(true, SCH_FORGET_VOTE), 31, 31))
+    schCertificates(append)
+    schConfigurationGraph()
+    schCarryForward()
+}

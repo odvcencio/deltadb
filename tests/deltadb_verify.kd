@@ -2,7 +2,7 @@
 // Use standalone Kuda with checked unsigned subtraction in verify blocks.
 //   kuda verify --json tests/deltadb_verify.kd
 //   kuda test tests/deltadb_verify.kd
-//   kuda run tests/native_replica
+//   kuda test raft
 pkg tests
 
 @fsm(initial = Open, terminal = "Committed | Aborted")

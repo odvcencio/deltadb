@@ -30,51 +30,71 @@ func triFindActive(key: u32, create: bool) -> i32 {
     return id as i32
 }
 
-func triSeenInsert(key: u32, gen: u32) -> bool {
+const TRI_SEEN_PROBES: usize = 128
+
+// Returns 1 = newly inserted, 0 = duplicate, -1 = probe table full.
+func triSeenInsert(key: u32, gen: u32) -> i32 {
     var slot = ((key * 2654435761u32) >> 16u32) as usize
-    for _p in 0..32 {
+    for _p in 0..TRI_SEEN_PROBES {
         let s = slot & 65535
         if g_srch.tri_seen_mark[s] != gen {
             g_srch.tri_seen_mark[s] = gen
             g_srch.tri_seen_key[s] = key
-            return true
+            return 1
         }
-        if g_srch.tri_seen_key[s] == key { return false }
+        if g_srch.tri_seen_key[s] == key { return 0 }
         slot += 1
     }
-    return false
+    return -1
 }
 
-func triIndexDoc(docId: u32, normBytes: []u8) {
-    if normBytes.len < 3 { return }
+// Indexes all distinct trigrams of normBytes for docId, recording rollback info
+// for any existing trigram (< savedTriCount). Returns false on capacity exhaustion.
+func triIndexDoc(docId: u32, normBytes: []u8, savedTriCount: usize) -> bool {
+    if normBytes.len < 3 { return true }
     g_srch.tri_seen_gen += 1
+    if g_srch.tri_seen_gen == 0 {
+        for k in 0..65536 { g_srch.tri_seen_mark[k] = 0 }
+        g_srch.tri_seen_gen = 1
+    }
     let gen = g_srch.tri_seen_gen
     var i: usize = 0
     while i + 3 <= normBytes.len {
         let key = triPack(normBytes[i], normBytes[i + 1], normBytes[i + 2])
-        if triSeenInsert(key, gen) {
+        let ins = triSeenInsert(key, gen)
+        if ins < 0 { return false }
+        if ins == 1 {
             let tidx = triFindActive(key, true)
-            if tidx >= 0 && g_srch.tri_post_used + 1 < SRC_MAX_TRI_POSTS {
-                let tu = tidx as usize
-                let tail = g_srch.tri_post_tail[tu]
-                if tail == 0 || g_srch.tri_doc[(tail - 1) as usize] != docId {
-                    g_srch.tri_post_used += 1
-                    let node = g_srch.tri_post_used as u32
-                    let ni = (node - 1) as usize
-                    g_srch.tri_doc[ni] = docId
-                    g_srch.tri_post_next[ni] = 0
-                    if tail == 0 {
-                        g_srch.tri_post_head[tu] = node
-                    } else {
-                        g_srch.tri_post_next[(tail - 1) as usize] = node
-                    }
-                    g_srch.tri_post_tail[tu] = node
-                    g_srch.tri_df[tu] += 1
+            if tidx < 0 { return false }
+            let tu = tidx as usize
+            let tail = g_srch.tri_post_tail[tu]
+            if tail == 0 || g_srch.tri_doc[(tail - 1) as usize] != docId {
+                if g_srch.tri_post_used + 1 >= SRC_MAX_TRI_POSTS { return false }
+                if tu < savedTriCount {
+                    if g_srch.rb_tri_n >= SRC_MAX_TRIS { return false }
+                    let rn = g_srch.rb_tri_n
+                    g_srch.rb_tri_id[rn] = tu as u32
+                    g_srch.rb_tri_head[rn] = g_srch.tri_post_head[tu]
+                    g_srch.rb_tri_tail[rn] = tail
+                    g_srch.rb_tri_n = rn + 1
                 }
+                g_srch.tri_post_used += 1
+                let node = g_srch.tri_post_used as u32
+                let ni = (node - 1) as usize
+                g_srch.tri_doc[ni] = docId
+                g_srch.tri_post_next[ni] = 0
+                if tail == 0 {
+                    g_srch.tri_post_head[tu] = node
+                } else {
+                    g_srch.tri_post_next[(tail - 1) as usize] = node
+                }
+                g_srch.tri_post_tail[tu] = node
+                g_srch.tri_df[tu] += 1
             }
         }
         i += 1
     }
+    return true
 }
 
 func triTotalDf(key: u32) -> u32 {

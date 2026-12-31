@@ -117,6 +117,35 @@ func NormalizeUtf8(src: []u8, mut dst: []mut u8) -> usize {
     return out
 }
 
+// Lowercases valid UTF-8 scalars, returning -1 if dst cannot hold the full output.
+func NormalizeUtf8Checked(src: []u8, mut dst: []mut u8) -> i64 {
+    var i: usize = 0
+    var out: usize = 0
+    while i < src.len {
+        if out >= dst.len { return -1 }
+        let b = src[i]
+        if b < 0x80 {
+            dst[out] = lowerAsciiByte(b)
+            out += 1
+            i += 1
+            continue
+        }
+        let cpOpt = text.NextCodepoint(src, i)
+        if cpOpt.err == 0 && cpOpt.val.next > i {
+            let lo = text.LowerUnicode(cpOpt.val.value)
+            let nx = encodeUtf8(lo, dst, out)
+            if nx == out { return -1 }
+            out = nx
+            i = cpOpt.val.next
+        } else {
+            dst[out] = b
+            out += 1
+            i += 1
+        }
+    }
+    return out as i64
+}
+
 func srchBytesEq(a: []u8, b: []u8) -> bool {
     if a.len != b.len { return false }
     for i in 0..a.len {

@@ -1,0 +1,119 @@
+pkg storage
+
+import (
+    deltadb.wire
+    std.text
+)
+
+var ckTestExpected: [1051609]u8
+
+var ckTestActual: [1051609]u8
+
+var ckTestPage: [8192]u8
+
+func ckTestUniqueDir(mut buf: []mut u8, tag: []u8) -> str uses /env:ro, /clock:ro {
+    let parent = os.env("TMPDIR") ?? "/tmp"
+    var dig: [24]u8
+    var p = text.Put(buf, 0, str.as_bytes(parent))
+    p = text.Put(buf, p, b"/ddb-storage-")
+    p = text.Put(buf, p, tag)
+    p = text.Put(buf, p, b"-")
+    p = text.Put(buf, p, text.FormatU64(os.pid() as u64, dig[..]) ?? b"0")
+    p = text.Put(buf, p, b"-")
+    p = text.Put(buf, p, text.FormatU64(clock.mono_ns() as u64, dig[..]) ?? b"0")
+    return buf[0..p].as_str()
+}
+
+func ckTestCheck(path: str, n: usize) -> void ! (WalErr | Errno) uses /fs:rw {
+    let got = WalLoadCheckpoint(path, ckTestActual)?
+    assert(got == n as i64)
+    assert(TblEqual(ckTestExpected[0..n], ckTestActual[0..n]))
+}
+
+func ckTestRejected(path: str) uses /fs:rw {
+    let result = WalLoadCheckpoint(path, ckTestActual)
+    assert(result.err != 0)
+}
+
+test "paged checkpoint framing detects swapped corrupted and truncated pages" {
+    var dirBuf: [512]u8
+    let path = ckTestUniqueDir(dirBuf[..], b"ckpt")
+    assert(!fs.exists(path))
+    var filename: [4096]u8
+    let dir = str.as_bytes(path)
+    let suffix = b"/state.snap"
+    assert(dir.len + suffix.len < filename.len)
+    for i in 0..dir.len {
+        filename[i] = dir[i]
+    }
+    for i in 0..suffix.len {
+        filename[dir.len + i] = suffix[i]
+    }
+    let name = filename[0..dir.len + suffix.len].as_str()
+    for i in 0..ckTestExpected.len {
+        ckTestExpected[i] = (i * 37 + i / 8192) as u8
+    }
+    let _fd = WalOpen(path)?
+    defer WalClose()
+    assert(WalAppendDurable(5, 1, b"\x01kv")? == 1)
+    for i in 0..4 {
+        var n: usize = 1048575
+        if i == 1 {
+            n = 1048576
+        }
+        if i == 2 {
+            n = 129 * 8152
+        }
+        if i == 3 {
+            n = ckTestExpected.len
+        }
+        WalCompactCheckpoint(path, "state.snap", 1, ckTestExpected[0..n])?
+        ckTestCheck(path, n)?
+        let _reopen = WalOpen(path)?
+        assert(WalBaseLSN() == 1 && WalDurableLSN() == 1)
+    }
+    let file = fs.open_rw(name)?
+    defer fs.close(file)
+    let length = fs.fsize(file)?
+    assert(length == 130 * 8192)
+    assert(fs.pread(file, 8192, ckTestPage)? == 8192)
+    assert(wire.WireGetU32LE(ckTestPage, 0) == 0x33504e53)
+    assert(fs.pwrite(file, 16384, ckTestPage)? == 8192)
+    ckTestRejected(path)
+    wire.WirePutU32LE(ckTestPage, 32, 2)
+    wire.WirePutU32LE(ckTestPage, 8188, wire.WireCrc(ckTestPage[0..8188]))
+    assert(fs.pwrite(file, 16384, ckTestPage)? == 8192)
+    ckTestRejected(path)
+    WalCompactCheckpoint(path, "state.snap", 1, ckTestExpected)?
+    let next = fs.open_rw(name)?
+    defer fs.close(next)
+    assert(fs.pread(next, length - 8192, ckTestPage)? == 8192)
+    for i in 0..4 {
+        var at: usize = 0
+        if i == 1 {
+            at = 36
+        }
+        if i == 2 {
+            at = 8187
+        }
+        if i == 3 {
+            at = 8191
+        }
+        ckTestPage[at] ^= 1
+        assert(fs.pwrite(next, length - 8192, ckTestPage)? == 8192)
+        ckTestRejected(path)
+        ckTestPage[at] ^= 1
+    }
+    ckTestPage[8187] = 1
+    wire.WirePutU32LE(ckTestPage, 8188, wire.WireCrc(ckTestPage[0..8188]))
+    assert(fs.pwrite(next, length - 8192, ckTestPage)? == 8192)
+    ckTestRejected(path)
+    ckTestPage[8187] = 0
+    wire.WirePutU32LE(ckTestPage, 8188, wire.WireCrc(ckTestPage[0..8188]))
+    assert(fs.pwrite(next, length - 8192, ckTestPage)? == 8192)
+    ckTestCheck(path, ckTestExpected.len)?
+    fs.truncate(next, length - 1)?
+    ckTestRejected(path)
+    let bad = WalOpen(path)
+    assert(bad.err != 0)
+}

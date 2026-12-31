@@ -1,0 +1,317 @@
+pkg raft
+
+import deltadb.storage
+
+const LV_NO_REDIRECT: u8 = 1
+
+const LV_NO_FALLBACK: u8 = 2
+
+const LV_NO_RETREAT: u8 = 3
+
+struct LvProgress {
+    prev: u64,
+    common: u64,
+    floor: u64,
+    last: u64,
+    base: u64,
+    limit: u32,
+    single: bool,
+    legacy: bool,
+}
+
+func lvProductive(p: LvProgress, hint: u64, fault: u8) -> bool {
+    var budget = p.limit
+    if p.single {
+        budget = 1
+    }
+    let window = ReplCatchupWindow(p.prev, p.last, p.base, budget)
+    let snapshot = window.status == CatchupStatus.NeedSnapshot
+    let batch = !snapshot && window.through - p.prev > 1
+    var probe = p.prev
+    if snapshot {
+        probe = p.base
+    }
+    let unknown = p.prev > p.common
+    let unsupported = p.legacy && batch
+    if !unsupported && probe >= p.floor && (snapshot || !unknown) {
+        if storage.RaftTargetAck(1, window.through, p.last) {
+            return true
+        }
+        return window.through <= p.last && storage.RaftCloser(p.prev, !unknown, p.single, window.through, true, p.single)
+    }
+    var rejected = hint
+    if unsupported {
+        rejected = p.prev
+    } else if probe < p.floor {
+        rejected = p.floor
+    }
+    let canAdvance = storage.RaftRedirect(probe, rejected, p.floor, p.base, p.last)
+    var next = storage.RaftRetry(p.prev, p.single, batch, rejected, !snapshot, canAdvance && fault != LV_NO_REDIRECT)
+    if storage.RaftTargetAck(0, next.index, p.last) {
+        return false
+    }
+    if fault == LV_NO_FALLBACK {
+        next.single = p.single
+    }
+    if fault == LV_NO_RETREAT && next.index < p.prev {
+        next.index = p.prev
+    }
+    return next.index <= p.last && storage.RaftCloser(p.prev, !unknown, p.single, next.index, next.index <= p.common, next.single)
+}
+
+const LV_CAMPAIGN: usize = 0
+
+const LV_BARRIER: usize = 1
+
+const LV_JOINT: usize = 2
+
+const LV_FINAL: usize = 3
+
+const LV_REPLACEMENT: usize = 4
+
+const LV_NEXT_BARRIER: usize = 5
+
+const LV_CLIENT: usize = 6
+
+const LV_REPLY: usize = 7
+
+const LV_NEW_CLIENT: usize = 8
+
+const LV_NEW_REPLY: usize = 9
+
+const LV_DONE: usize = 10
+
+func lvEdge(stage: usize) -> u64 {
+    return 1u64 << stage
+}
+
+func lvRound(old: u64, next: u64, online: u64, term: u64, index: u64) -> bool {
+    if !storage.VoterQuorum(old, next, online) {
+        return false
+    }
+    let before = index - 1
+    if !storage.RaftCanCommit(term, term, before, index, index) {
+        return false
+    }
+    let cert = storage.RaftCertified(term, term, term, index, index)
+    return storage.RaftRelease(before, index, false, false, 0, 0, cert) && storage.RaftRelease(before, index, true, true, index, index, false) && storage.RaftApplyStep(before, before, index, index) && storage.RaftLogCut(0, index, index, index, index, index, index, index)
+}
+
+func lvElect(voters: u64, online: u64, term: u64, last: u64) -> bool {
+    var found = false
+    for seat in 1..6 {
+        let id = seat as u64
+        let member = (storage.VoterBit(id) & voters & online) != 0
+        if !member {
+            continue
+        }
+        let canRun = storage.CanCampaign(member, term - 1, 0xffffffffffffffffu64)
+        if !storage.RaftDue(5, 5, canRun) || !storage.RaftGrant(term, 0, id, term - 1, last, term - 1, last) {
+            return false
+        }
+        found = true
+    }
+    return found && storage.VoterQuorum(voters, 0, online)
+}
+
+func lvHandoff(old: u64, next: u64, online: u64, timely: bool, suppressElection: bool) -> bool {
+    var edges: [11]u64
+    if lvElect(old, online, 2, 1) {
+        edges[LV_CAMPAIGN] = lvEdge(LV_BARRIER)
+    }
+    if storage.RaftNeedsBarrier(2, 1, 1) && lvRound(old, 0, online, 2, 2) {
+        if next == 0 {
+            edges[LV_BARRIER] = lvEdge(LV_CLIENT)
+        } else {
+            edges[LV_BARRIER] = lvEdge(LV_JOINT)
+        }
+    }
+    var final = old
+    var index: u64 = 3
+    if next != 0 {
+        final = next
+        index = 5
+        if storage.StartChange(0, 0, false, 2, 2, old, next) && storage.RaftConfigStep(0, 0, 3, old, 0, old, next, 31) && timely && lvRound(old, next, online, 2, 3) {
+            edges[LV_JOINT] = lvEdge(LV_FINAL)
+        }
+        if storage.FinishChange(3, 3, 3, next) && storage.RaftConfigStep(3, 3, 4, old, next, next, 0, 31) && lvRound(next, 0, online, 2, 4) {
+            if (old & online & next) != 0 {
+                edges[LV_FINAL] |= lvEdge(LV_CLIENT)
+            }
+            if (old & online & next) != (old & online) {
+                edges[LV_FINAL] |= lvEdge(LV_REPLACEMENT)
+            }
+        }
+        if !suppressElection && lvElect(next, online, 3, 4) {
+            edges[LV_REPLACEMENT] = lvEdge(LV_NEXT_BARRIER)
+        }
+        if storage.RaftNeedsBarrier(3, 4, 4) && lvRound(next, 0, online, 3, 5) {
+            edges[LV_NEXT_BARRIER] = lvEdge(LV_NEW_CLIENT)
+        }
+    }
+    if timely && lvRound(final, 0, online, 2, index) {
+        edges[LV_CLIENT] = lvEdge(LV_REPLY)
+    }
+    if storage.RaftReplyCut(2, 2, index, index, index, true, false) {
+        edges[LV_REPLY] = lvEdge(LV_DONE)
+    }
+    if timely && lvRound(final, 0, online, 3, 6) {
+        edges[LV_NEW_CLIENT] = lvEdge(LV_NEW_REPLY)
+    }
+    if storage.RaftReplyCut(3, 3, 6, 6, 6, true, false) {
+        edges[LV_NEW_REPLY] = lvEdge(LV_DONE)
+    }
+    var won = lvEdge(LV_DONE)
+    while true {
+        let before = won
+        for stage in 0..LV_DONE {
+            let successors = edges[stage]
+            if successors != 0 && (successors & won) == successors {
+                won |= lvEdge(stage)
+            }
+        }
+        if before == won {
+            break
+        }
+    }
+    return (won & lvEdge(LV_CAMPAIGN)) != 0
+}
+
+func lvReachable(old: u64, next: u64, available: u64) -> bool {
+    var won: [32]bool
+    for i in 0..32 {
+        let ready = (i as u64) & available
+        won[i] = storage.VoterQuorum(old, next, ready)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..32 {
+            if won[i] {
+                continue
+            }
+            var enabled = false
+            var all = true
+            for bit in 0..5 {
+                let j = i | (1 << bit)
+                if i == j || ((j as u64) & available) == ((i as u64) & available) {
+                    continue
+                }
+                enabled = true
+                if !won[j] {
+                    all = false
+                }
+            }
+            if enabled && all {
+                won[i] = true
+                changed = true
+            }
+        }
+    }
+    return won[0]
+}
+
+func lvMajority(group: u64, available: u64) -> bool {
+    var balance: i32
+    for bit in 0..5 {
+        let voter = 1u64 << bit
+        if (group & voter) != 0 {
+            if (available & voter) != 0 {
+                balance += 1
+            } else {
+                balance -= 1
+            }
+        }
+    }
+    return balance > 0
+}
+
+test "all 535788 probe turns progress and stalled variants fail" {
+    var turns: usize
+    var p: LvProgress
+    for end in 0..9 {
+        p.last = end as u64
+        for base in 0..end + 1 {
+            p.base = base as u64
+            for common in 0..end + 1 {
+                p.common = common as u64
+                for floor in 0..common + 1 {
+                    p.floor = floor as u64
+                    for cursor in 0..end + 1 {
+                        p.prev = cursor as u64
+                        for choice in 0..4 {
+                            p.single = (choice & 1) != 0
+                            p.legacy = (choice & 2) != 0
+                            for budget in 1..10 {
+                                p.limit = budget as u32
+                                for length in min(common, cursor)..cursor + 1 {
+                                    assert(lvProductive(p, length as u64, 0))
+                                    turns += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    p = LvProgress.{ prev: 0, common: 4, floor: 4, last: 12, limit: 4 }
+    assert(!lvProductive(p, 0, LV_NO_REDIRECT))
+    p.legacy = true
+    assert(!lvProductive(p, 0, LV_NO_FALLBACK))
+    p = LvProgress.{ prev: 12, common: 4, floor: 4, last: 12, limit: 4 }
+    assert(!lvProductive(p, 4, LV_NO_RETREAT))
+    p = LvProgress.{ prev: 0, common: 4, floor: 4, last: 0xffffffffffffffffu64, limit: 64 }
+    assert(lvProductive(p, 0, 0))
+    p.prev = p.last - 1
+    p.common = p.prev
+    assert(lvProductive(p, p.prev, 0))
+    assert(turns == 535788)
+}
+
+test "all 30752 five node election and handoff quorum combinations" {
+    var live: usize
+    var blocked: usize
+    var changes: usize
+    assert(!storage.RaftGrant(4, 0, 1, 1, 1, 0, 0))
+    assert(!storage.RaftTimerStep(5, 7, true, false))
+    assert(storage.RaftDue(5, 5, storage.CanCampaign(true, 4, 0xffffffffffffffffu64)))
+    assert(storage.RaftGrant(5, 0, 2, 0, 0, 1, 1))
+    assert(storage.RaftGrant(5, 0, 2, 1, 1, 1, 1))
+    for i in 1..32 {
+        for j in 0..32 {
+            if i == j {
+                continue
+            }
+            let old = i as u64
+            let next = j as u64
+            for k in 0..32 {
+                let available = k as u64
+                let possible = lvMajority(old, available) && (j == 0 || lvMajority(next, available))
+                assert(lvReachable(old, next, available) == possible)
+                assert(lvHandoff(old, next, available, true, false) == possible)
+                if !possible {
+                    blocked += 1
+                    continue
+                }
+                live += 1
+                assert(storage.RaftCanCommit(5, 5, 1, 2, 2))
+                if j != 0 {
+                    assert(storage.StartChange(1, 1, false, 1, 1, old, next))
+                    assert(storage.FinishChange(2, 2, 2, next))
+                    assert(storage.VoterQuorum(next, 0, available))
+                    assert((next & available) != 0)
+                    changes += 1
+                }
+            }
+        }
+    }
+    assert(!lvHandoff(7, 24, 31, true, true))
+    assert(!lvHandoff(7, 6, 31, true, true))
+    assert(!lvHandoff(7, 6, 31, false, false))
+    assert(lvHandoff(7, 15, 31, true, true))
+    assert(live == 7266 && changes == 6880 && blocked == 23486)
+    assert(!storage.VoterQuorum(31, 0, 3) && !storage.VoterQuorum(31, 0, 5))
+    assert(storage.VoterQuorum(31, 0, 7))
+    assert(!storage.CanCampaign(true, 9, 9))
+}

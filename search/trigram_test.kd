@@ -1,0 +1,66 @@
+pkg search
+
+import std.text
+
+test "trigram substring pruning and regex alternation" {
+    var ids: [64]u64
+    var scores: [64]f32
+    SearchReset()
+    SearchSetCodeMode(true)
+    for i in 0..200 {
+        var doc: [128]u8
+        var dig: [16]u8
+        var p = text.Put(doc[..], 0, b"filler record number ")
+        p = text.Put(doc[..], p, text.FormatU64(i as u64, dig[..]) ?? b"0")
+        p = text.Put(doc[..], p, b" common payload bytes")
+        if i == 42 {
+            p = text.Put(doc[..], p, b" TblSetRowInline needle")
+        } else if i == 117 {
+            p = text.Put(doc[..], p, b" alpha_one target")
+        } else if i == 188 {
+            p = text.Put(doc[..], p, b" beta_two target")
+        }
+        assert(SearchIndexDocMem(i as u64, doc[0..p]) >= 0)
+    }
+    let ns = SearchSubstring(b"RowInl", false, 10, ids[..], scores[..])
+    assert(ns == 1 && ids[0] == 42 && SearchLastCandidates() < 10)
+    let ncs = SearchSubstring(b"rowinl", true, 10, ids[..], scores[..])
+    assert(ncs == 0)
+    let nr1 = SearchRegex(b"Tbl[A-Za-z]+Inline", false, 10, ids[..], scores[..])
+    assert(nr1 == 1 && ids[0] == 42 && SearchLastCandidates() < 10)
+    let nr2 = SearchRegex(b"alpha_one|beta_two", false, 10, ids[..], scores[..])
+    assert(nr2 == 2 && SearchLastCandidates() < 10)
+}
+
+test "triSeenInsert distinguishes new duplicate and probe table full" {
+    SearchReset()
+    g_srch.tri_seen_gen += 1
+    let gen = g_srch.tri_seen_gen
+    // First insert returns 1, repeat returns 0.
+    assert(triSeenInsert(0x00414243u32, gen) == 1)
+    assert(triSeenInsert(0x00414243u32, gen) == 0)
+    // Saturate all TRI_SEEN_PROBES slots starting from a target key's home slot.
+    let targetKey: u32 = 0x00123456u32
+    let startSlot = ((targetKey * 2654435761u32) >> 16u32) as usize
+    for p in 0..TRI_SEEN_PROBES {
+        let s = (startSlot + p) & 65535
+        g_srch.tri_seen_mark[s] = gen
+        g_srch.tri_seen_key[s] = 0x00700000u32 + (p as u32)
+    }
+    // Must return -1 (full), NEVER 0 (duplicate).
+    assert(triSeenInsert(targetKey, gen) == -1)
+    // Place targetKey inside its own probe window and verify it returns 0 (duplicate).
+    g_srch.tri_seen_key[(startSlot + 5) & 65535] = targetKey
+    assert(triSeenInsert(targetKey, gen) == 0)
+}
+
+test "normalize utf8 checked rejects output overflow" {
+    var out: [4]u8
+    assert(NormalizeUtf8Checked(b"abcd", out[..]) == 4)
+    assert(NormalizeUtf8Checked(b"abcde", out[..]) == -1)
+    // U+023A (2 bytes: 0xc8 0xba) lowercases to U+2C65 (3 bytes).
+    var small: [2]u8
+    assert(NormalizeUtf8Checked(b"\xc8\xba", small[..]) == -1)
+    var fit: [3]u8
+    assert(NormalizeUtf8Checked(b"\xc8\xba", fit[..]) == 3)
+}

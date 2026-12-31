@@ -1,0 +1,82 @@
+pkg embed
+
+import (
+    deltadb.storage
+    deltadb.search
+    std.text
+)
+
+func testUniqueEmbedDir(mut buf: []mut u8, tag: []u8) -> str uses /env:ro, /clock:ro {
+    let parent = os.env("TMPDIR") ?? "/tmp"
+    var dig: [24]u8
+    var p = text.Put(buf, 0, str.as_bytes(parent))
+    p = text.Put(buf, p, b"/ddb-embed-")
+    p = text.Put(buf, p, tag)
+    p = text.Put(buf, p, b"-")
+    p = text.Put(buf, p, text.FormatU64(os.pid() as u64, dig[..]) ?? b"0")
+    p = text.Put(buf, p, b"-")
+    p = text.Put(buf, p, text.FormatU64(clock.mono_ns() as u64, dig[..]) ?? b"0")
+    return buf[0..p].as_str()
+}
+
+func testWriteAllModels(dir: str) -> void ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    var db = Open(dir)?
+    defer Close(&mut db)
+    Put(&mut db, b"greeting", b"hello embedded")?
+    let tid = CreateTable(&mut db, b"notes")?
+    let _c0 = AddCol(&mut db, tid, b"id", storage.COL_INT, true, true)?
+    let _c1 = AddCol(&mut db, tid, b"title", storage.COL_TEXT, true, false)?
+    let r0 = InsertRow(&mut db, tid, 42)?
+    SetCell(&mut db, r0, 0, b"42")?
+    SetCell(&mut db, r0, 1, b"Pure Kuda Search")?
+    assert(IndexDocChecked(&mut db, 42, b"Caf\xc3\xa9 pure kuda embedded search engine")? >= 0)
+    assert(IndexDocChecked(&mut db, 43, b"unrelated image rendering pipeline")? >= 0)
+    var c42: [32]u8
+    var c43: [32]u8
+    for i in 0..32 {
+        c42[i] = 15
+        c43[i] = 1
+    }
+    PutVector(&mut db, 42, c42[..], 1.0f32, 1)
+    PutVector(&mut db, 43, c43[..], 1.0f32, 1)
+    Checkpoint(&mut db)?
+}
+
+func testVerifyAllModels(dir: str) -> void ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    var out: [256]u8
+    var ids: [8]u64
+    var scs: [8]f32
+    var db2 = Open(dir)?
+    defer Close(&mut db2)
+    let gn2 = Get(&db2, b"greeting", out[..])
+    assert(gn2 == 14 && text.Equal(out[0..gn2], b"hello embedded"))
+    let t2 = storage.TblFind(b"notes")
+    assert(t2 >= 0 && RowCount(t2) == 1)
+    var rows: [8]u32
+    assert(SelectEq(t2, 0, b"42", rows[..]) == 1)
+    let cn = GetCell(t2, rows[0] as i32, 1, out[..])
+    assert(cn == 16 && text.Equal(out[0..cn], b"Pure Kuda Search"))
+    assert(Search(b"caf\xc3\xa9", 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    assert(SearchPhrase(b"embedded search engine", 0, 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    assert(SearchSubstring(b"embed", false, 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    assert(SearchRegex(b"kuda [a-z]+ search", false, 5, ids[..], scs[..]) == 1 && ids[0] == 42)
+    let hlen = Highlight(42, b"embedded", b"<b>", b"</b>", 200, out[..])
+    assert(hlen > 0 && search.SimdFindSub(out[0..hlen], b"<b>embedded</b>") >= 0)
+    var qlut: [512]f32
+    for d in 0..32 {
+        for j in 0..16 {
+            qlut[d * 16 + j] = (j as f32) - 7.5f32
+        }
+    }
+    var vids: [4]u32
+    var vscs: [4]f32
+    assert(SearchVector(qlut[..], 0, vids[..], vscs[..]) == 2 && vids[0] == 42)
+    assert(SearchHybrid(b"search", qlut[..], 0, 2, 60.0f32, ids[..], scs[..]) == 2 && ids[0] == 42)
+}
+
+test "checkpoint preserves all four models across close and reopen" {
+    var pathBuf: [512]u8
+    let dir = testUniqueEmbedDir(pathBuf[..], b"persist")
+    testWriteAllModels(dir)?
+    testVerifyAllModels(dir)?
+}

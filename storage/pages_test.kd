@@ -1,0 +1,108 @@
+pkg storage
+
+import (
+    deltadb.wire
+    std.text
+)
+
+var pgTestSnapshot: [41943040]u8
+
+var pgTestRows: [1048576]u32
+
+var pgTestSeen: [1048576]bool
+
+func pgTestCheckValues() {
+    var buf: [32]u8
+    let n = TBL_MAX_ROWS
+    assert(TblRowCount(0) == n as u32)
+    assert(TblScan(0, pgTestRows) == n)
+    for r in 0..n {
+        assert(pgTestRows[r] == r as u32)
+        let v = text.FormatU64(r as u64, buf) ?? b""
+        assert(TblEqual(TblCellView(r as i32, 0), v))
+        assert(TblIsNull(r as i32, 1) == (r % 7 == 0))
+        pgTestSeen[r] = false
+    }
+    let count = IdxLookup(0, b"hot", pgTestRows)
+    assert(count == (n - (n + 6) / 7) as u32)
+    for i in 0..count {
+        let r = pgTestRows[i] as usize
+        assert(r < n && !pgTestSeen[r] && r % 7 != 0)
+        pgTestSeen[r] = true
+    }
+    assert(TblSelectIntRange(0, 0, 65534, 65537, false, true, pgTestRows) == 3)
+    assert(pgTestRows[0] == 65534 && pgTestRows[1] == 65535 && pgTestRows[2] == 65536)
+}
+
+func pgTestCheckBudget() {
+    TblReset()
+    TblSetPageBudget(67108864)
+    let budget = TblPageBudget()
+    assert(TblCreate(b"full", false) == 0)
+    assert(TblAddCol(0, b"a", 2, false) == 0)
+    assert(TblAddCol(0, b"b", 2, false) == 1)
+    let value = b"12345678901234567890123456789012"
+    for i in 0..TBL_MAX_ROWS {
+        let r = TblInsert(0, i as i64)
+        assert(r == i as i32 && TblSetCell(r, 0, value) == 0)
+    }
+    assert(TblPageBytes() == budget && TblPageCount() == 8192)
+    assert(TblSetCell(0, 1, value) == -53100)
+    TblDeleteRow(17)
+    assert(TblUpdateWhere(0, 1, b"", 1, value) == -53100)
+    assert(TblCellView(0, 1).len == 0 && TblPageBytes() == budget - 64)
+    assert(TblSetCell(0, 1, value) == 0)
+    assert(TblPageBytes() == budget)
+    for i in 0..TBL_MAX_ROWS {
+        TblDeleteRow(i)
+    }
+    assert(TblPageBytes() == 0 && TblPageCount() == 0)
+    TblSetPageBudget(PAGE_BUDGET)
+}
+
+test "paged row slots wide indexes v4 snapshot and page budget exhaustion" {
+    TblReset()
+    assert(TblCreate(b"t", false) == 0)
+    assert(TblAddCol(0, b"p", 1, true) == 0 && TblAddCol(0, b"v", 2, false) == 1)
+    assert(TblCreateIndex(b"x", 0, 1, false) == 0)
+    let n = TBL_MAX_ROWS
+    var buf: [32]u8
+    for i in 0..n {
+        let r = TblInsert(0, i as i64)
+        assert(r == i as i32)
+        let key = text.FormatU64(i as u64, buf) ?? b""
+        assert(TblSetCell(r, 0, key) == 0)
+        if i % 7 == 0 {
+            assert(TblSetNull(r, 1) == 0)
+        } else {
+            assert(TblSetCell(r, 1, b"hot") == 0)
+        }
+    }
+    assert(TblInsert(0, n as i64) == -53100)
+    assert(TblInsert(0, 1000000) == -23505)
+    pgTestCheckValues()
+    let used = TblPageCount()
+    let bytes = TblPageBytes()
+    TblSavepoint()
+    for i in 0..32768 {
+        let r = i * 31
+        TblDeleteRow(r)
+        assert(TblInsert(0, (n + i) as i64) == r as i32)
+        assert(TblSetCell(r as i32, 1, b"larger cell to force relocation") == 0)
+    }
+    TblUndo()
+    assert(TblPageCount() == used && TblPageBytes() == bytes)
+    pgTestCheckValues()
+    let size = TblSnapshotEncode(pgTestSnapshot)
+    assert(size != 0 && wire.WireGetU16LE(pgTestSnapshot, 4) == 4 && wire.WireGetU32LE(pgTestSnapshot, 8) == n as u32)
+    TblReset()
+    assert(TblPageCount() == 0 && TblPageBytes() == 0)
+    assert(TblSnapshotDecode(pgTestSnapshot[0..size]) == 0)
+    pgTestCheckValues()
+    let first = 12 + 4 * 4
+    wire.WirePutU16LE(pgTestSnapshot, first, 16)
+    wire.WirePutU32LE(pgTestSnapshot, size - 4, wire.WireCrc(pgTestSnapshot[0..size - 4]))
+    assert(TblSnapshotDecode(pgTestSnapshot[0..size]) == -58030)
+    pgTestCheckValues()
+    pgTestCheckBudget()
+}

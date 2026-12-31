@@ -1,0 +1,73 @@
+pkg embed
+
+import (
+    deltadb.search
+    std.text
+)
+
+func isSearchFull(r: i32 ! (EmbedErr | search.SearchErr | Errno)) -> bool {
+    return match r {
+        search.SearchErr.Full => true,
+        _ => false,
+    }
+}
+
+func isErrnoNotFull(r: i32 ! (EmbedErr | search.SearchErr | Errno)) -> bool {
+    return match r {
+        .Errno(_) => true,
+        _ => false,
+    }
+}
+
+test "in memory kv and search work without filesystem" {
+    var mem = OpenMemory()
+    defer Close(&mut mem)
+    Put(&mut mem, b"app", b"deltadb")?
+    var out: [256]u8
+    let gn = Get(&mem, b"app", out[..])
+    assert(gn == 7 && text.Equal(out[0..gn], b"deltadb"))
+    assert(IndexDoc(&mut mem, 1, b"local embedded search without server") >= 0)
+    var ids: [8]u64
+    var scs: [8]f32
+    assert(Search(b"embedded search", 5, ids[..], scs[..]) == 1 && ids[0] == 1)
+}
+
+var embOversizedDoc: [70000]u8
+
+test "IndexDocChecked surfaces SearchErr.Full on oversized doc" {
+    var mem = OpenMemory()
+    defer Close(&mut mem)
+    assert(IndexDocChecked(&mut mem, 1, b"kept document")? >= 0)
+    for i in 0..embOversizedDoc.len {
+        embOversizedDoc[i] = 97
+    }
+    assert(IndexDoc(&mut mem, 1, embOversizedDoc[..]) < 0)
+    assert(isSearchFull(IndexDocChecked(&mut mem, 1, embOversizedDoc[..])))
+    var ids: [8]u64
+    var scs: [8]f32
+    assert(Search(b"kept", 5, ids[..], scs[..]) == 1 && ids[0] == 1)
+}
+
+var embPadDoc: [32768]u8
+
+test "IndexDocChecked preserves storage Errno instead of collapsing to Full" {
+    var pathBuf: [512]u8
+    let dir = testUniqueEmbedDir(pathBuf[..], b"errfid")
+    var db = Open(dir)?
+    defer Close(&mut db)
+    for i in 0..embPadDoc.len {
+        embPadDoc[i] = 97
+    }
+    // Remove search dir after open so flush fails with ENOENT (Errno, NOT SearchErr.Full).
+    var sp: [600]u8
+    var sl = text.Put(sp[..], 0, str.as_bytes(dir))
+    sl = text.Put(sp[..], sl, b"/search")
+    fs.rmdir(sp[0..sl].as_str())
+    // Stage 109 * 32 KiB = 3,571,712 B (> 85% of 4 MiB); next call triggers flush -> Errno(2).
+    for i in 0..109 {
+        assert(IndexDocChecked(&mut db, (i + 1) as u64, embPadDoc[..])? >= 0)
+    }
+    let res = IndexDocChecked(&mut db, 200, embPadDoc[..])
+    assert(isErrnoNotFull(res))
+    assert(!isSearchFull(res))
+}
