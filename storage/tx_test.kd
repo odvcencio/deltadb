@@ -1,0 +1,124 @@
+pkg storage
+
+import deltadb.wire
+
+test "tx staging rollback and ssi conflict detection" {
+    TxReset()
+    var buf: [64]u8
+    let s: i32 = TxBegin()
+    let k: u64 = TxHashBytes(b"hello")
+    assert(k == 0xa430d84680aabd0b && TxActive(s) && !TxActive(-1))
+    assert(TxStagePut(s, TX_KEY_KV, 0, k, b"first") == 0 && TxStagePut(s, TX_KEY_KV, 0, k, b"new") == 0)
+    assert(TxLookupStaged(s, TX_KEY_KV, 0, k, buf) == 3 && TblEqual(buf[0..3], b"new"))
+    assert(TxStageDel(s, TX_KEY_KV, 0, k) == 0 && TxLookupStaged(s, TX_KEY_KV, 0, k, buf) == -2)
+    assert(TxStageVec(s, 7, 123) == 0 && TxWriteCount(s) == 2)
+    assert(TxLookupStaged(s, TX_KEY_VEC, 0, 7, buf) == 8 && wire.WireGetU64LE(buf, 0) == 123)
+    TxRollback(s)
+    assert(TxCommitSeq() == 0 && !TxActive(s) && TxWriteCount(s) == 0 && TxAborts() == 0)
+    let a: i32 = TxBegin()
+    let b: i32 = TxBegin()
+    assert(TxLookupStaged(a, TX_KEY_KV, 0, k, buf) == -1)
+    for i in 0..2 {
+        assert(TxReadTrack(a, TX_KEY_ROW, 1, (i + 1) as u64) == 0)
+        assert(TxReadTrack(b, TX_KEY_ROW, 1, (i + 1) as u64) == 0)
+    }
+    assert(TxReadTrack(b, TX_KEY_ROW, 1, 2) == 0 && TxReadCount(b) == 2)
+    assert(TxStagePut(a, TX_KEY_ROW, 1, 1, b"a") == 0 && TxStagePut(b, TX_KEY_ROW, 1, 2, b"b") == 0)
+    assert(TxCommitCheckSsi(a) == 0 && TxCommitCheckSsi(b) == 40001)
+    assert(TxCommits() == 1 && TxAborts() == 1 && !TxActive(b) && TxCommitCheckSsi(b) == -1)
+    let v: i32 = TxBegin()
+    let u: i32 = TxBegin()
+    assert(TxReadTrack(v, TX_KEY_VEC, 0, 0) == 0 && TxStageVec(u, 7, 9) == 0)
+    assert(TxCommitCheckSsi(u) == 0 && TxCommitCheckSsi(v) == 40001)
+    let scan: i32 = TxBegin()
+    let writer: i32 = TxBegin()
+    assert(TxReadTrack(scan, TX_KEY_TBL, 2, 0) == 0 && TxStageDel(writer, TX_KEY_ROW, 2, 8) == 0)
+    assert(TxCommitCheckSsi(writer) == 0 && TxCommitCheckSsi(scan) == 40001)
+    let p: i32 = TxBegin()
+    let q: i32 = TxBegin()
+    assert(TxStageDel(p, TX_KEY_KV, 0, k) == 0 && TxStagePut(q, TX_KEY_KV, 0, k, b"x") == 0)
+    assert(TxCommitCheckSsi(p) == 0 && TxCommitCheckSsi(q) == 40001)
+}
+
+test "tx slot read version gc blob reclaim and table capacity" {
+    TxReset()
+    for i in 0..TX_MAX_SLOTS {
+        assert(TxBegin() == (i as i32))
+    }
+    assert(TxBegin() == -2)
+    for i in 0..TX_MAX_READS {
+        assert(TxReadTrack(39, 1, 0, i as u64) == 0)
+    }
+    assert(TxReadTrack(39, 1, 0, (TX_MAX_READS + 1) as u64) == -2)
+    TxReset()
+    let reader = TxBegin()
+    for i in 0..128 {
+        let s: i32 = TxBegin()
+        for j in 0..128 {
+            assert(TxStageDel(s, 1, 0, (i * 128 + j) as u64) == 0)
+        }
+        assert(TxStageDel(s, 1, 0, 16385) == -2 && TxCommitCheckSsi(s) == 0)
+    }
+    let slot: i32 = TxBegin()
+    assert(TxStageDel(slot, 1, 0, 16384) == 0 && TxCommitCheckSsi(slot) == -2 && TxCommits() == 128)
+    TxRollback(slot)
+    TxRollback(reader)
+    assert(TxGcReclaimed() >= 16384)
+    let bigTx = TxBegin()
+    var bigVal: [512]u8
+    for i in 0..512 {
+        bigVal[i] = ((i * 7 + 3) & 255) as u8
+    }
+    assert(TxStagePut(bigTx, 1, 0, 42, bigVal) == 0)
+    var bigOut: [512]u8
+    assert(TxLookupStaged(bigTx, 1, 0, 42, bigOut) == 512 && TblEqual(bigVal, bigOut))
+    TxRollback(bigTx)
+    TblReset()
+    let bt: i32 = TblCreate(b"blobs", false)
+    assert(TblAddCol(bt, b"txt", 2, false) == 0)
+    let br: i32 = TblInsert(bt, 1)
+    var blobVal: [200]u8
+    for i in 0..200 {
+        blobVal[i] = 65 + (i % 26) as u8
+    }
+    for iter in 0..5000 {
+        blobVal[0] = (65 + (iter % 26)) as u8
+        assert(TblSetCell(br, 0, blobVal) == 0)
+    }
+    assert(TblBlobBytes() <= 512)
+    TblReset()
+    let t: i32 = TblCreate(b"full", false)
+    assert(TblAddCol(t, b"v", 2, false) == 0 && TblCreateIndex(b"ix", t, 0, false) == 0)
+    for i in 0..8192 {
+        assert(TblInsert(t, i as i64) == (i as i32))
+    }
+    assert(TblInsert(t, 8192) == 8192 && TblUpdateWhere(t, 0, b"", 0, b"v") == 8193)
+    assert(TblDeleteWhere(t, 0, b"v") == 8193 && TblRowCount(t) == 0)
+}
+
+test "table index and tx staging boundary conditions" {
+    TblReset()
+    let t: i32 = TblCreate(b"t", false)
+    assert(TblAddCol(t, b"c", 2, false) == 0 && TblAddCol(t, b"d", 2, false) == 1)
+    assert(TblCreateIndex(b"c1", t, 0, false) == 0 && TblCreateIndex(b"c2", t, 0, false) == 1)
+    assert(TblCreateIndex(b"d1", t, 1, false) == 2 && TblCreateIndex(b"d1", t, 1, true) == 2)
+    let r: i32 = TblInsert(t, -5)
+    var large: [65]u8
+    assert(TblSetCell(r, 0, large) == 0 && TblSetCell(r, 0, tblTestWide) == -53100)
+    var ids: [2]u32
+    var rhs: [1]i32
+    assert(IdxLookup(1, large, ids) == 1 && TblInsert(t, 2) >= 0)
+    assert(TblSelectJoin(t, 1, t, 1, false, ids, rhs) == 1 && rhs[0] == r)
+    assert(TblDeleteWhere(t, 0, large) == 1 && IdxLookup(1, large, ids) == 0)
+    assert(IdxLookup(2, b"", ids) == 1 && ids[0] == 1)
+    TxReset()
+    let a: i32 = TxBegin()
+    let b: i32 = TxBegin()
+    assert(TxStageVec(a, 3, 1) == 0 && TxStageVec(b, 3, 2) == 0)
+    assert(TxCommitCheckSsi(a) == 0 && TxCommitCheckSsi(b) == 40001)
+    let x: i32 = TxBegin()
+    let y: i32 = TxBegin()
+    assert(TxStagePut(x, 1, 0, 3, large) == 0 && TxWriteCount(x) == 1)
+    assert(TxStageDel(x, 1, 0, 3) == 0 && TxStageDel(y, 1, 0, 16387) == 0)
+    assert(TxCommitCheckSsi(x) == 0 && TxCommitCheckSsi(y) == 0)
+}

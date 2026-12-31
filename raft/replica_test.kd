@@ -1,0 +1,149 @@
+pkg raft
+
+func replTestQuorum(peers: [5]u64) -> u64 {
+    var sorted: [5]u64
+    for i in 0..5 {
+        var j = i
+        while j > 0 && sorted[j - 1] > peers[i] {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = peers[i]
+    }
+    return sorted[2]
+}
+
+func replTestTrace(seed: u64) -> u64 {
+    var state = seed
+    var term: u64 = 1
+    var peers: [5]u64
+    var blocked: [5]bool
+    var appended: u64
+    var durable: u64
+    var published: u64
+    var stale: u64
+    ReplReset(7, term)
+    for i in 0..2048 {
+        state = (state * 48271) % 2147483647
+        let event = state % 12
+        let slot = (1 + (state / 12) % 4) as u32
+        let count = (state / 48) % 23
+        if event < 4 {
+            appended += 1
+            assert(ReplAppend(i as u64, state) == appended)
+        } else if event == 4 {
+            let until = durable + count
+            durable = min(until, appended)
+            peers[0] = durable
+            assert(ReplFlushDurable(until) == durable)
+        } else if event == 5 {
+            blocked[slot] = !blocked[slot]
+            ReplSetPartition(slot, blocked[slot])
+        } else if event == 6 {
+            term += 1
+            assert(ReplStepTerm(term))
+            for j in 1..5 {
+                peers[j] = min(peers[j], published)
+            }
+        } else if event == 7 {
+            let ack = peers[slot] + count
+            let rc = ReplAckPeer(slot, term, ack)
+            if blocked[slot] {
+                assert(rc == -2)
+            } else {
+                assert(rc == 0)
+                peers[slot] = min(ack, durable)
+            }
+        } else if event == 8 {
+            let old = ReplCatchupBatch(slot, term - 1, 1)
+            assert(old.status == CatchupStatus.StaleTerm && old.copied == 0 && old.matched == peers[slot])
+            stale += 1
+        } else {
+            let step = ReplCatchupBatch(slot, term, count as u32)
+            assert(step.durable == durable)
+            let start = peers[slot]
+            if blocked[slot] {
+                assert(step.status == CatchupStatus.Partitioned && step.copied == 0 && step.matched == start)
+            } else if start < durable && appended - start > 256 {
+                assert(step.status == CatchupStatus.NeedSnapshot && step.copied == 0 && step.matched == start)
+            } else {
+                peers[slot] = min(start + count, durable)
+                assert(step.copied == (peers[slot] - start) as u32 && step.matched == peers[slot])
+                if peers[slot] == durable {
+                    assert(step.status == CatchupStatus.Current)
+                } else {
+                    assert(step.status == CatchupStatus.More)
+                }
+            }
+        }
+        let votes = replTestQuorum(peers)
+        assert(votes >= published)
+        published = votes
+        assert(ReplAppendLSN() == appended && ReplDurableLSN() == durable)
+        assert(ReplPublishedLSN() == published && ReplReplicatedLSN() == published)
+        assert(ReplStaleRejects() == stale && ReplInvariantsOk())
+    }
+    return published
+}
+
+test "catchup batch boundaries ring eviction and snapshot install" {
+    ReplReset(7, 3)
+    let current = ReplCatchupBatch(1, 3, 0)
+    assert(current.status == CatchupStatus.Current && current.copied == 0)
+    for i in 0..256 {
+        assert(ReplAppend(0, i as u64) == (i as u64) + 1)
+    }
+    assert(ReplFlushDurable(200) == 200)
+    let before = ReplCatchupBatch(1, 3, 0)
+    assert(before.status == CatchupStatus.More && before.copied == 0 && before.matched == 0)
+    let page = ReplCatchupBatch(1, 3, 7)
+    assert(page.status == CatchupStatus.More && page.copied == 7 && page.matched == 7)
+    assert(ReplAppend(0, 256) == 257)
+    let lost = ReplCatchupBatch(2, 3, 1)
+    assert(lost.status == CatchupStatus.NeedSnapshot && lost.copied == 0)
+    assert(lost.matched == 0 && lost.durable == 200)
+    assert(ReplCatchupPeer(2, 3) == 0)
+    assert(ReplPublishedLSN() == 0)
+    assert(ReplAckPeer(2, 3, 1) == 0)
+    assert(ReplPublishedLSN() == 1)
+    assert(ReplFlushDurable(257) == 257)
+    assert(ReplCatchupPeer(2, 3) == 256)
+    assert(ReplPublishedLSN() == 7)
+    let rest = ReplCatchupBatch(1, 3, 0xffffffffu32)
+    assert(rest.status == CatchupStatus.Current && rest.copied == 250)
+    assert(rest.matched == 257 && rest.durable == 257)
+    assert(ReplPublishedLSN() == 257 && ReplInvariantsOk())
+    ReplReset(7, 3)
+    assert(RaftHandleRPC(InstallSnapshot, 4, 8, 20, 4, 20, b"state") == 0)
+    let snap = ReplCatchupBatch(1, 4, 5)
+    assert(snap.status == CatchupStatus.NeedSnapshot && snap.durable == 20)
+    assert(ReplInvariantsOk())
+}
+
+test "catchup rejects invalid peers stale or future terms and partitions" {
+    ReplReset(7, 3)
+    assert(ReplAppend(1, 11) == 1)
+    assert(ReplFlushDurable(2) == 1)
+    assert(ReplCatchupBatch(0, 3, 1).status == CatchupStatus.InvalidPeer)
+    assert(ReplCatchupBatch(5, 3, 1).status == CatchupStatus.InvalidPeer)
+    assert(ReplCatchupBatch(1, 2, 1).status == CatchupStatus.StaleTerm)
+    assert(ReplCatchupBatch(1, 4, 1).status == CatchupStatus.FutureTerm)
+    assert(ReplStaleRejects() == 1)
+    ReplSetPartition(1, true)
+    assert(ReplCatchupBatch(1, 3, 1).status == CatchupStatus.Partitioned)
+    ReplSetPartition(1, false)
+    assert(ReplCatchupPeer(1, 3) == 1)
+    assert(ReplPublishedLSN() == 0)
+    assert(ReplStepTerm(4))
+    assert(ReplCatchupBatch(1, 4, 1).copied == 1)
+    assert(ReplCatchupBatch(2, 4, 1).copied == 1)
+    assert(ReplPublishedLSN() == 1 && ReplInvariantsOk())
+}
+
+test "five node quorum model matches randomized replication traces" {
+    var total: u64
+    for i in 1..33 {
+        total += replTestTrace(i as u64)
+    }
+    assert(total > 0)
+}

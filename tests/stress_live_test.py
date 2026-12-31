@@ -380,7 +380,7 @@ def main():
     parser.add_argument("--wal-example", type=Path, action="append",
                         help="compiled examples/wal program, repeat to compare backends")
     parser.add_argument("--pipeline-client", type=Path,
-                        help="compiled tests/native_pipeline client")
+                        help="compiled bench/pipeline client")
     args = parser.parse_args()
     if bool(args.pipeline_client) != ("native" in (args.suite or ())):
         parser.error("use --suite native and --pipeline-client together")

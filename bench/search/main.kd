@@ -1,0 +1,101 @@
+// Scalability & latency benchmark for standalone deltadb.search (>40K distinct terms).
+pkg main
+
+import (
+    deltadb.search
+    std.text
+)
+
+func putStr(mut dst: []mut u8, pos: usize, s: []u8) -> usize {
+    return text.Put(dst, pos, s)
+}
+
+func main() -> void ! (search.SearchErr | Errno) uses /env:ro, /fs:rw, /clock:ro, /io/stdout:wo {
+    var ids: [64]u64
+    var scores: [64]f32
+    var pathBuf: [512]u8
+    var dig: [24]u8
+    let parent = os.env("TMPDIR") ?? "/tmp"
+    var pl = putStr(pathBuf[..], 0, str.as_bytes(parent))
+    pl = putStr(pathBuf[..], pl, b"/ddb-search-bench-")
+    pl = putStr(pathBuf[..], pl, text.FormatU64(os.pid() as u64, dig[..]) ?? b"0")
+    pl = putStr(pathBuf[..], pl, b"-")
+    pl = putStr(pathBuf[..], pl, text.FormatU64(clock.mono_ns() as u64, dig[..]) ?? b"0")
+    let dir = pathBuf[0..pl].as_str()
+    search.SearchOpen(dir)?
+    let nDocs: usize = 2000
+    let tIngest = clock.mono_ns()
+    var docBuf: [1024]u8
+    for d in 0..nDocs {
+        var p: usize = 0
+        for j in 0..22 {
+            if j > 0 {
+                p = putStr(docBuf[..], p, b" ")
+            }
+            p = putStr(docBuf[..], p, b"tok")
+            p = putStr(docBuf[..], p, text.FormatU64(d as u64, dig[..]) ?? b"0")
+            p = putStr(docBuf[..], p, b"w")
+            p = putStr(docBuf[..], p, text.FormatU64(j as u64, dig[..]) ?? b"0")
+        }
+        if d == 777 {
+            p = putStr(docBuf[..], p, b" quantum phoenix engine needlephrase")
+        }
+        if d == 1555 {
+            p = putStr(docBuf[..], p, b" quantum deleted phoenix record")
+        }
+        if d == 1888 {
+            p = putStr(docBuf[..], p, b" regex_marker_42 special")
+        }
+        assert(search.SearchIndexDoc(d as u64, docBuf[0..p]) >= 0)
+        if d == 600 || d == 1200 || d == 1700 {
+            search.SearchFlush()?
+        }
+    }
+    let ingestNs = clock.mono_ns() - tIngest
+    let totalTerms = search.SearchTotalTerms()
+    assert(totalTerms >= 40000)
+    assert(search.SearchSegmentCount() >= 3)
+    assert(search.SearchDeleteDoc(1555))
+    let tComp = clock.mono_ns()
+    search.SearchCompact()?
+    let compMs = (clock.mono_ns() - tComp) / 1_000_000
+    assert(search.SearchSegmentCount() == 1)
+    search.SearchClose()
+    let tReopen = clock.mono_ns()
+    search.SearchOpen(dir)?
+    let reopenUs = (clock.mono_ns() - tReopen) / 1_000
+    assert(search.SearchSegmentCount() == 1)
+    assert(search.SearchLiveDocs() == 1999)
+    assert(search.SearchTotalTerms() >= 40000)
+    assert(search.SearchBm25(b"tok1999w21", 10, ids[..], scores[..]) == 1 && ids[0] == 1999)
+    assert(search.SearchBm25(b"tok777w0", 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(search.SearchPhrase(b"quantum phoenix engine", 0, 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(search.SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(search.SearchSubstring(b"marker_42", false, 10, ids[..], scores[..]) == 1 && ids[0] == 1888)
+    assert(search.SearchRegex(b"regex_marker_[0-9]+", false, 10, ids[..], scores[..]) == 1 && ids[0] == 1888)
+    let qOps: usize = 200
+    var t0 = clock.mono_ns()
+    for _k in 0..qOps {
+        let _r = search.SearchBm25(b"tok777w15", 10, ids[..], scores[..])
+    }
+    let bm25Us = (clock.mono_ns() - t0) / 1000 / (qOps as i64)
+    t0 = clock.mono_ns()
+    for _k in 0..qOps {
+        let _r = search.SearchPhrase(b"quantum phoenix engine", 0, 10, ids[..], scores[..])
+    }
+    let phraseUs = (clock.mono_ns() - t0) / 1000 / (qOps as i64)
+    t0 = clock.mono_ns()
+    for _k in 0..qOps {
+        let _r = search.SearchSubstring(b"marker_42", false, 10, ids[..], scores[..])
+    }
+    let subUs = (clock.mono_ns() - t0) / 1000 / (qOps as i64)
+    t0 = clock.mono_ns()
+    for _k in 0..qOps {
+        let _r = search.SearchRegex(b"regex_marker_[0-9]+", false, 10, ids[..], scores[..])
+    }
+    let rxUs = (clock.mono_ns() - t0) / 1000 / (qOps as i64)
+    let ingMs = ingestNs / 1_000_000
+    println("  OK docs={} total_terms={} ingest_ms={} compact_ms={} reopen_us={}", nDocs, totalTerms, ingMs, compMs, reopenUs)
+    println("  BENCH bm25_avg_us={} phrase_avg_us={} trigram_substr_avg_us={} trigram_regex_avg_us={}", bm25Us, phraseUs, subUs, rxUs)
+    search.SearchClose()
+}

@@ -1,0 +1,57 @@
+// Covering aggregate latency benchmark (10,000 queries across table sizes).
+pkg main
+
+import (
+    deltadb.sql
+    deltadb.storage
+)
+
+func timed(query: sql.QirQuery, rows: usize) uses /clock:ro, /io/stdout:wo {
+    var q = query
+    var total: i64
+    let start = clock.mono_ns()
+    for i in 0..10000 {
+        q.filter_val = (i % 651) as i64
+        assert(sql.QirExec(&q, 15) == 1)
+        total += sql.QirOutVal(0)
+    }
+    println("{} rows, 10000 queries in {} ns, checksum {}", rows, clock.mono_ns() - start, total)
+}
+
+func main() uses /clock:ro, /io/stdout:wo {
+    sql.QirReset()
+    sql.QirSeedDemo()
+    var q: sql.QirQuery
+    assert(sql.DsqlParse(b"select sum(amount) from orders cover where amount >= 320", &mut q) == 0)
+    q.cache_ttl_ms = 0
+    timed(q, 65)
+    sql.QirReset()
+    var filled: usize
+    let sizes: [13]usize = [1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 257, 511, 1024]
+    for n in sizes {
+        while filled < n {
+            let tx = storage.MvccTxBegin(100)
+            assert(tx >= 0)
+            let stop = min(n, filled + 64)
+            while filled < stop {
+                let key = ((filled * 103) % 1024) as u64
+                var v = ((filled * 73) % 1500) as i64 - 500
+                if filled == 2 {
+                    v = 9223372036854775807i64
+                }
+                assert(storage.MvccTxPut(tx, 1, key, v as u64, 100) == 0)
+                filled += 1
+            }
+            assert(storage.MvccTxCommit(tx, 100) > 0)
+        }
+        if n == 8 || n == 257 || n == 1024 {
+            var bq: sql.QirQuery
+            bq.table_id = 1
+            bq.covering = true
+            bq.filter_col = 1
+            bq.filter_op = 2
+            bq.sum_only = true
+            timed(bq, n)
+        }
+    }
+}

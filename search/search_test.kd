@@ -1,0 +1,286 @@
+pkg search
+
+import (
+    deltadb.vector
+    std.text
+)
+
+func testMakeLut(w: f32, mut out: []mut f32) {
+    for d in 0..32 {
+        for j in 0..16 {
+            out[d * 16 + j] = w * ((j as f32) - 7.5f32)
+        }
+    }
+}
+
+func testUniqueDir(mut buf: []mut u8, tag: []u8) -> str uses /env:ro, /clock:ro {
+    let parent = os.env("TMPDIR") ?? "/tmp"
+    var dig: [24]u8
+    var p = text.Put(buf, 0, str.as_bytes(parent))
+    p = text.Put(buf, p, b"/ddb-search-")
+    p = text.Put(buf, p, tag)
+    p = text.Put(buf, p, b"-")
+    p = text.Put(buf, p, text.FormatU64(os.pid() as u64, dig[..]) ?? b"0")
+    p = text.Put(buf, p, b"-")
+    p = text.Put(buf, p, text.FormatU64(clock.mono_ns() as u64, dig[..]) ?? b"0")
+    return buf[0..p].as_str()
+}
+
+func testFillHighDiversity32K(seed: u64, marker: []u8, mut dst: []mut u8) -> usize {
+    // 32 KiB deterministic high-diversity alphanumeric text with spaced words and a unique marker.
+    let target: usize = 32768
+    var state = seed * 6364136223846793005u64 + 1442695040888963407u64
+    var p: usize = 0
+    var wordLen: usize = 0
+    let reserve = marker.len + 2
+    while p + reserve < target {
+        if wordLen == 11 {
+            dst[p] = 32
+            p += 1
+            wordLen = 0
+            continue
+        }
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let v = ((state >> 33) % 36u64) as u8
+        if v < 26 {
+            dst[p] = 97 + v
+        } else {
+            dst[p] = 48 + (v - 26)
+        }
+        p += 1
+        wordLen += 1
+    }
+    dst[p] = 32
+    p += 1
+    p = text.Put(dst, p, marker)
+    while p < target {
+        dst[p] = 32
+        p += 1
+    }
+    return p
+}
+
+test "unicode case folding cjk and code mode tokenization" {
+    var ids: [64]u64
+    var scores: [64]f32
+    SearchReset()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDocMem(1, b"Caf\xc3\xa9 espresso \xc3\x9cber fast") >= 0)
+    assert(SearchIndexDocMem(2, b"\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82 \xd0\xbc\xd0\xb8\xd1\x80 engine") >= 0)
+    assert(SearchIndexDocMem(3, b"\xe3\x83\x87\xe3\x83\xbc\xe3\x82\xbf\xe3\x83\x99\xe3\x83\xbc\xe3\x82\xb9\xe6\xa4\x9c\xe7\xb4\xa2 pure kuda") >= 0)
+    assert(SearchIndexDocMem(4, b"func parse_utf8_token(buf) returns tok") >= 0)
+    assert(SearchBm25(b"caf\xc3\xa9", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+    assert(SearchBm25(b"\xc3\xbcber", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+    assert(SearchBm25(b"\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82", 10, ids[..], scores[..]) == 1 && ids[0] == 2)
+    assert(SearchBm25(b"\xe6\xa4\x9c\xe7\xb4\xa2", 10, ids[..], scores[..]) == 1 && ids[0] == 3)
+    assert(SearchBm25(b"parse_utf8_token", 10, ids[..], scores[..]) == 1 && ids[0] == 4)
+}
+
+test "positional phrase slop and boolean exclusion" {
+    var ids: [64]u64
+    var scores: [64]f32
+    SearchReset()
+    assert(SearchIndexDocMem(10, b"deltadb uses lock free seqlock reads across fsync") >= 0)
+    assert(SearchIndexDocMem(11, b"seqlock free lock reversed order should miss") >= 0)
+    assert(SearchIndexDocMem(12, b"lock very free seqlock gap one token") >= 0)
+    assert(SearchPhrase(b"lock free seqlock", 0, 10, ids[..], scores[..]) == 1 && ids[0] == 10)
+    assert(SearchPhrase(b"lock free seqlock", 1, 10, ids[..], scores[..]) == 2)
+    assert(SearchQuery(b"\"lock free seqlock\"", 10, ids[..], scores[..]) == 1 && ids[0] == 10)
+    assert(SearchQuery(b"seqlock -reversed", 10, ids[..], scores[..]) == 2)
+}
+
+test "snippet extraction and highlighting" {
+    var hl: [512]u8
+    SearchReset()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDocMem(42, b"filler record number 42 common payload bytes TblSetRowInline needle") >= 0)
+    let hlen = SearchHighlight(42, b"tblsetrowinline needle", b"<mark>", b"</mark>", 200, hl[..])
+    assert(hlen > 0)
+    assert(SimdFindSub(hl[0..hlen], b"<mark>TblSetRowInline</mark>") >= 0)
+    assert(SimdFindSub(hl[0..hlen], b"<mark>needle</mark>") >= 0)
+}
+
+test "hybrid bm25 and vector rrf ranking" {
+    var ids: [64]u64
+    var scores: [64]f32
+    SearchReset()
+    vector.VecReset()
+    assert(SearchIndexDocMem(1, b"distributed database raft consensus") >= 0)
+    assert(SearchIndexDocMem(2, b"vector search turboquant quantization") >= 0)
+    assert(SearchIndexDocMem(3, b"hybrid database vector search engine") >= 0)
+    var c1: [32]u8
+    var c2: [32]u8
+    var c3: [32]u8
+    for i in 0..32 {
+        c1[i] = 2
+        c2[i] = 12
+        c3[i] = 15
+    }
+    vector.VecPut(1, c1[..], 1.0f32, 1)
+    vector.VecPut(2, c2[..], 1.0f32, 1)
+    vector.VecPut(3, c3[..], 1.0f32, 1)
+    var qlut: [512]f32
+    testMakeLut(1.0f32, qlut[..])
+    let nh = SearchHybridRrf(b"database vector", qlut[..], 0, 3, 60.0f32, ids[..], scores[..])
+    assert(nh == 3 && ids[0] == 3)
+}
+
+var testBigDocA: [32768]u8
+
+var testBigDocB: [32768]u8
+
+var testExpandDoc: [44000]u8
+
+func testWrite32K(dir: str, nA: usize, nB: usize) -> void ! (SearchErr | Errno) uses /fs:rw {
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDoc(1, testBigDocA[0..nA]) >= 0)
+    assert(SearchIndexDoc(2, testBigDocB[0..nB]) >= 0)
+    SearchFlush()?
+    assert(SearchIndexDoc(3, b"small companion doc omega_token") >= 0)
+    SearchCompact()?
+}
+
+func testReopen32K(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [16]u64
+    var scores: [16]f32
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchLiveDocs() == 3)
+    assert(SearchSubstring(b"HighDivMarkerAlpha", true, 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+    assert(SearchSubstring(b"highdivmarkerbeta", false, 10, ids[..], scores[..]) == 1 && ids[0] == 2)
+    assert(SearchRegex(b"needle_32k_[a-z]+", false, 10, ids[..], scores[..]) == 2)
+    assert(SearchBm25(b"needle_32k_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+    assert(SearchBm25(b"needle_32k_beta", 10, ids[..], scores[..]) == 1 && ids[0] == 2)
+    assert(SearchBm25(b"omega_token", 10, ids[..], scores[..]) == 1 && ids[0] == 3)
+}
+
+test "32k high diversity docs survive flush compact and reopen" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"32k")
+    let nA = testFillHighDiversity32K(101, b"HighDivMarkerAlpha needle_32k_alpha", testBigDocA[..])
+    let nB = testFillHighDiversity32K(202, b"HighDivMarkerBeta needle_32k_beta", testBigDocB[..])
+    assert(nA == 32768 && nB == 32768)
+    testWrite32K(dir, nA, nB)?
+    testReopen32K(dir)?
+}
+
+test "capacity exhaustion rolls back cleanly and preserves existing docs" {
+    var ids: [16]u64
+    var scores: [16]f32
+    var txtOut: [256]u8
+    SearchReset()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDocMem(100, b"sharedterm original_keep_alpha") >= 0)
+    assert(SearchIndexDocMem(200, b"sharedterm original_keep_beta") >= 0)
+    let preActDocs = g_srch.act_doc_count
+    let preActText = g_srch.act_text_used
+    let preTermCount = g_srch.term_count
+    let preTermUsed = g_srch.term_used
+    let prePostUsed = g_srch.post_used
+    let prePosUsed = g_srch.pos_used
+    let preTriCount = g_srch.tri_count
+    let preTriPostUsed = g_srch.tri_post_used
+    let preDocNext = g_srch.doc_next_id
+    let preLive = g_srch.live_docs
+    let preTokens = g_srch.total_tokens
+    // 1. Exhaust SRC_MAX_TERMS mid-document (after existing "sharedterm" gets touched).
+    g_srch.term_count = SRC_MAX_TERMS
+    assert(SearchIndexDocMem(300, b"sharedtermbrandnewtermthatfails") < 0)
+    assert(g_srch.term_count == SRC_MAX_TERMS)
+    assert(g_srch.term_used == preTermUsed)
+    assert(g_srch.post_used == prePostUsed)
+    assert(g_srch.pos_used == prePosUsed)
+    assert(g_srch.tri_count == preTriCount)
+    assert(g_srch.tri_post_used == preTriPostUsed)
+    assert(g_srch.act_doc_count == preActDocs)
+    assert(g_srch.act_text_used == preActText)
+    assert(g_srch.doc_next_id == preDocNext)
+    assert(g_srch.live_docs == preLive)
+    assert(g_srch.total_tokens == preTokens)
+    // Failed UPDATE of existing extId 100 must NOT lose doc 100!
+    assert(SearchIndexDocMem(100, b"sharedterm brandnew_update_fails") < 0)
+    assert(SearchLiveDocs() == 2)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    let got100 = SearchGetDocText(100, txtOut[..])
+    assert(got100 == 30 && text.Equal(txtOut[0..got100], b"sharedterm original_keep_alpha"))
+    g_srch.term_count = preTermCount
+    // 2. Exhaust SRC_MAX_POSTS mid-document.
+    g_srch.post_used = SRC_MAX_POSTS - 1
+    assert(SearchIndexDocMem(100, b"sharedterm update_post_exhausted") < 0)
+    assert(g_srch.post_used == SRC_MAX_POSTS - 1)
+    assert(g_srch.term_count == preTermCount)
+    assert(g_srch.term_used == preTermUsed)
+    assert(g_srch.pos_used == prePosUsed)
+    assert(g_srch.doc_next_id == preDocNext)
+    assert(g_srch.live_docs == preLive)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.post_used = prePostUsed
+    // 3. Exhaust SRC_MAX_POS mid-document.
+    g_srch.pos_used = SRC_MAX_POS - 1
+    assert(SearchIndexDocMem(100, b"sharedterm update_pos_exhausted") < 0)
+    assert(g_srch.pos_used == SRC_MAX_POS - 1)
+    assert(g_srch.post_used == prePostUsed)
+    assert(g_srch.term_count == preTermCount)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.pos_used = prePosUsed
+    // 4. Exhaust SRC_MAX_TRIS after all terms succeeded (verifies cross-phase rollback!).
+    g_srch.tri_count = SRC_MAX_TRIS
+    assert(SearchIndexDocMem(100, b"sharedterm newterm_tri_exhausted") < 0)
+    assert(g_srch.tri_count == SRC_MAX_TRIS)
+    assert(g_srch.tri_post_used == preTriPostUsed)
+    assert(g_srch.term_count == preTermCount)
+    assert(g_srch.term_used == preTermUsed)
+    assert(g_srch.post_used == prePostUsed)
+    assert(g_srch.pos_used == prePosUsed)
+    assert(g_srch.act_doc_count == preActDocs)
+    assert(g_srch.act_text_used == preActText)
+    assert(g_srch.doc_next_id == preDocNext)
+    assert(g_srch.live_docs == preLive)
+    assert(g_srch.total_tokens == preTokens)
+    assert(SearchBm25(b"newterm_tri_exhausted", 10, ids[..], scores[..]) == 0)
+    assert(SearchBm25(b"sharedterm", 10, ids[..], scores[..]) == 2)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    assert(SearchSubstring(b"keep_alpha", false, 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.tri_count = preTriCount
+    // 5. Exhaust SRC_MAX_TRI_POSTS after all terms succeeded.
+    g_srch.tri_post_used = SRC_MAX_TRI_POSTS - 1
+    assert(SearchIndexDocMem(100, b"sharedterm newterm_tripost_full") < 0)
+    assert(g_srch.tri_post_used == SRC_MAX_TRI_POSTS - 1)
+    assert(g_srch.term_count == preTermCount)
+    assert(g_srch.post_used == prePostUsed)
+    assert(g_srch.live_docs == preLive)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.tri_post_used = preTriPostUsed
+}
+
+test "persistent index retries once after flush on active capacity failure" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"retry")
+    var ids: [16]u64
+    var scores: [16]f32
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDoc(1, b"surviving_before_retry alpha") >= 0)
+    // Simulate full active trigram table: SearchIndexDoc flushes and indexes cleanly.
+    g_srch.tri_count = SRC_MAX_TRIS
+    assert(SearchIndexDoc(2, b"retry_doc_marker beta") >= 0)
+    assert(SearchLiveDocs() == 2)
+    assert(SearchBm25(b"surviving_before_retry", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+    assert(SearchBm25(b"retry_doc_marker", 10, ids[..], scores[..]) == 1 && ids[0] == 2)
+    // Oversized UTF-8 expansion (U+023A Ⱥ: 2 bytes -> U+2C65 ⱥ: 3 bytes) exceeds 65536 norm_buf.
+    var p: usize = 0
+    while p + 2 <= testExpandDoc.len {
+        testExpandDoc[p] = 0xc8
+        testExpandDoc[p + 1] = 0xba
+        p += 2
+    }
+    assert(p == 44000)
+    // 22000 * 3 = 66000 > 65536 norm_buf -> must fail closed and preserve doc 1 & 2!
+    assert(SearchIndexDoc(1, testExpandDoc[0..p]) < 0)
+    assert(SearchLiveDocs() == 2)
+    assert(SearchBm25(b"surviving_before_retry", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+}

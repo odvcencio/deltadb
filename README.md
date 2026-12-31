@@ -27,7 +27,8 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `search/` | `index.kd`, `regex.kd`, `segment.kd`, `trigram.kd`, `unicode.kd` | Standalone scalable search engine (`deltadb.search`: Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, hybrid RRF) |
 | `embed/` | `embed.kd` | Local embedded DeltaDB API (`deltadb.embed`) with SQL, KV, vector, and search predicates |
-| `tests/` | `native_search`, `native_embed`, `native_wave2`, `deltadb_verify.kd`, `pure_tables_tx_test.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Pure-Kuda live TCP/search/embed/wave2 suites, formal state-machine verification, crash/partition simulation, table/tx tests, and WASM32/C23 parity checks |
+| `tests/` | `native_wave2`, `native_power_disk`, `deltadb_verify.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Live TCP wave2 & QEMU power-cut tools, formal state-machine verification, and WASM32/C23 parity checks |
+| `bench/` | `search`, `aggregate`, `client`, `million`, `pipeline` | Standalone search/aggregate/PGWire/pipeline benchmark programs |
 
 ### Errors
 
@@ -117,7 +118,7 @@ python3 tests/live_catchup_test.py ./deltadbd --nodes 5 --entries 512 --budget 3
 python3 tests/live_catchup_test.py ./deltadbd --snapshot --entries 256 --budget 8
 python3 tests/live_catchup_test.py ./deltadbd --partial-vote --entries 128 --budget 4
 python3 tests/live_catchup_test.py ./deltadbd --election
-kuda run tests/native_wal_batch -- "$(mktemp -d)/wal"
+kuda test ./storage
 ```
 
 ### In-memory model
@@ -148,8 +149,7 @@ without validating frames or casting a vote.
 
 `ReplCatchupPeer` still returns the number copied in a full pass. Neither
 call sends data over the network or installs a snapshot. Run
-`kuda test ./raft` for damaged frames and `kuda run tests/native_replica`
-for deterministic checks against a five-node quorum model.
+`kuda test ./raft` for damaged frames and deterministic five-node quorum checks.
 
 Use a Kuda build with symbolic byte verification for
 `kuda verify --json tests/deltadb_verify.kd`. Expect eight entries
@@ -220,12 +220,13 @@ kuda verify --json storage/raft_progress.kd
 kuda verify --json storage/values.kd
 kuda verify --json tests/deltadb_verify.kd
 kuda test ./storage
-kuda run tests/native_safety -- ./new-test-disk
-kuda run tests/native_histories
-kuda run tests/native_schedules
-kuda run tests/native_liveness
 kuda test ./raft
 kuda test ./cmd/deltadbd
+kuda test ./search
+kuda test ./embed
+kuda test ./client
+kuda test ./wire
+kuda test ./sql
 kuda build -o deltadbd ./cmd/deltadbd
 python3 tests/replication_safety_test.py ./deltadbd
 python3 tests/joint_consensus_test.py ./deltadbd
@@ -367,7 +368,7 @@ honors syncs and atomic rename.
 
 ### When progress is possible
 
-The [liveness model](tests/native_liveness) checks 535,788 completed
+The liveness tests in [raft/liveness_test.kd](raft/liveness_test.kd) check 535,788 completed
 probe turns. Search moves toward a matching prefix, a batch can fall
 back to single entries once per term, and a matched peer moves toward
 a fixed target. Timeouts can leave a turn unchanged. If a checkpoint
@@ -524,7 +525,8 @@ kuda verify --protocol tests/strategies.protocol sql
 kuda test ./storage
 kuda test ./cmd/deltadbd
 kuda test ./sql
-kuda run tests/native_aggregate
+kuda test ./sql
+kuda run bench/aggregate
 ```
 
 The [algebra checks](storage/algebra.kd) treat a result as a bag.
@@ -694,8 +696,8 @@ are Kuda source. Try the following programs without a running server.
 | [Frames](examples/frames/frames.kd) | Read a split RESP frame, echo a bulk value containing CRLF and advance to the next request. |
 | [Transactions](examples/transactions/transactions.kd) | Observe a serialization conflict and retry the transaction from a new snapshot. |
 | [Index churn](examples/churn/churn.kd) | Check 65,536 writes against an array, including rollbacks and 16 snapshot restores. |
-| [Client frames](tests/client_frames_test.kd) | Check truncated fields, exact fits and PostgreSQL null values without a server. |
-| [Engine tests](tests/pure_tables_tx_test.kd) | Fill the text pool, reject partial updates, restore v1 and v2 snapshots, and check transactions and wire boundaries. |
+| [Client frames](client/frames_test.kd) | Check truncated fields, exact fits and PostgreSQL null values without a server. |
+| [Engine tests](storage/tables_test.kd) | Fill the text pool, reject partial updates, restore v1 and v2 snapshots, and check transactions and wire boundaries. |
 
 Run from the project root. Each program exits with zero on success.
 
@@ -703,8 +705,7 @@ Run from the project root. Each program exits with zero on success.
 kuda build -o ./frames ./examples/frames && ./frames
 kuda build -o ./transactions ./examples/transactions && ./transactions
 kuda build -o ./churn ./examples/churn && ./churn
-kuda build -o ./tables-test tests/pure_tables_tx_test.kd && ./tables-test
-kuda build -o ./client-test client/client.kd tests/client_frames_test.kd && ./client-test
+kuda test ./storage ./wire ./client
 ```
 
 ### Compare covering aggregates with an MVCC scan
@@ -722,7 +723,7 @@ control (MVCC) scan, then prints times and checksums for 10,000 queries at
 each of four table sizes.
 
 ```sh
-kuda build -o ./aggregate tests/native_aggregate && ./aggregate
+kuda build -o ./aggregate bench/aggregate && ./aggregate
 ```
 
 ## Try indexed SQL on a live server
@@ -748,9 +749,8 @@ all 1,048,576 row slots or exhausting the storage budget returns `53100`.
 
 ## Reproduce the stress tests
 
-Run `kuda run tests/native_pages` to check all row IDs and exhaust the
-page budget. Run `kuda run tests/native_checkpoint -- "$(mktemp -d)/db"`
-to test checkpoint framing and corruption in a new directory.
+Run `kuda test ./storage` to check all row IDs, exhaust the
+page budget, and test checkpoint framing and corruption in isolated temp directories.
 
 For a live load, start a dedicated empty server on loopback. In another
 terminal, run the Kuda client below. The client uses ten writers and
@@ -758,11 +758,11 @@ checks affected rows, counts, indexed values and order. It creates the
 `ledger` table and leaves its data in place.
 
 ```sh
-kuda run tests/native_million -- load 127.0.0.1:5432
+kuda run bench/million -- load 127.0.0.1:5432
 # Restart the server on the same directory to exercise WAL recovery.
-kuda run tests/native_million -- checkpoint 127.0.0.1:5432
+kuda run bench/million -- checkpoint 127.0.0.1:5432
 # Restart once more to exercise checkpoint recovery.
-kuda run tests/native_million -- check 127.0.0.1:5432
+kuda run bench/million -- check 127.0.0.1:5432
 ```
 
 [The Python client](tests/stress_live_test.py) starts private servers on
@@ -797,13 +797,13 @@ and the last acknowledged write must survive a forced restart.
 ### Measure with a Kuda client
 
 The harness starts a private server and loads 16 distinct keys. The
-[Kuda client](tests/native_pipeline/native_pipeline.kd) sends pipelined PING, GET and
+[Kuda client](bench/pipeline/native_pipeline.kd) sends pipelined PING, GET and
 16-key MGET requests with one connection and then four. It checks every
 reply byte. Each line reports the median of five elapsed times in
 nanoseconds, including client work and network I/O.
 
 ```sh
-kuda build --target=native -o pipeline-client tests/native_pipeline
+kuda build --target=native -o pipeline-client bench/pipeline
 python3 tests/stress_live_test.py --binary ./deltadbd --suite native --pipeline-client ./pipeline-client
 ```
 

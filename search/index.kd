@@ -133,6 +133,16 @@ struct SearchStore {
     last_candidates: usize,
     norm_buf: [65536]u8,
     doc_tmp: [65536]u8,
+
+    // Per-doc rollback logs for existing terms/trigrams touched during srchIndexActive
+    rb_term_id: [65536]u32,
+    rb_term_head: [65536]u32,
+    rb_term_tail: [65536]u32,
+    rb_term_n: usize,
+    rb_tri_id: [65536]u32,
+    rb_tri_head: [65536]u32,
+    rb_tri_tail: [65536]u32,
+    rb_tri_n: usize,
 }
 
 var g_srch: SearchStore
@@ -263,15 +273,33 @@ func srchRegisterDoc(extId: u64) -> i32 {
     return id as i32
 }
 
-func SearchDeleteDoc(extId: u64) -> bool {
-    let d = srchFindExtDoc(extId)
-    if d < 0 { return false }
-    let du = d as usize
+func srchTombstoneDoc(du: usize) {
+    if g_srch.doc_live[du] != 1 { return }
     g_srch.doc_live[du] = 2 // tombstone
     if g_srch.live_docs > 0 { g_srch.live_docs -= 1 }
     let dl = g_srch.doc_len[du] as u64
     if g_srch.total_tokens >= dl { g_srch.total_tokens -= dl }
     else { g_srch.total_tokens = 0 }
+}
+
+func srchUnregisterLastDoc(id: u32) {
+    let du = id as usize
+    if (g_srch.doc_next_id as usize) == du + 1 {
+        let slot = srchHashU64(g_srch.doc_ext_id[du], SRC_EXT_HASH - 1)
+        g_srch.ext_head[slot] = g_srch.ext_next[du]
+        g_srch.ext_next[du] = 0
+        g_srch.doc_live[du] = 0
+        g_srch.doc_len[du] = 0
+        g_srch.doc_act_slot[du] = 0
+        g_srch.doc_next_id -= 1
+        if g_srch.live_docs > 0 { g_srch.live_docs -= 1 }
+    }
+}
+
+func SearchDeleteDoc(extId: u64) -> bool {
+    let d = srchFindExtDoc(extId)
+    if d < 0 { return false }
+    srchTombstoneDoc(d as usize)
     return true
 }
 
@@ -305,7 +333,8 @@ func srchFindActiveTerm(tok: []u8, create: bool) -> i32 {
     return id as i32
 }
 
-func srchAddActivePosting(tidx: usize, docId: u32, pos: u32) -> bool {
+func srchAddActivePosting(tidx: usize, docId: u32, pos: u32, savedTermCount: usize) -> bool {
+    if g_srch.pos_used + 1 >= SRC_MAX_POS { return false }
     let tail = g_srch.term_post_tail[tidx]
     var pNode: u32 = 0
     if tail != 0 && g_srch.post_doc[(tail - 1) as usize] == docId {
@@ -313,6 +342,14 @@ func srchAddActivePosting(tidx: usize, docId: u32, pos: u32) -> bool {
         g_srch.post_tf[(pNode - 1) as usize] += 1
     } else {
         if g_srch.post_used + 1 >= SRC_MAX_POSTS { return false }
+        if tidx < savedTermCount {
+            if g_srch.rb_term_n >= SRC_MAX_TERMS { return false }
+            let rn = g_srch.rb_term_n
+            g_srch.rb_term_id[rn] = tidx as u32
+            g_srch.rb_term_head[rn] = g_srch.term_post_head[tidx]
+            g_srch.rb_term_tail[rn] = tail
+            g_srch.rb_term_n = rn + 1
+        }
         g_srch.post_used += 1
         pNode = g_srch.post_used as u32
         let idx = (pNode - 1) as usize
@@ -329,22 +366,100 @@ func srchAddActivePosting(tidx: usize, docId: u32, pos: u32) -> bool {
         g_srch.term_post_tail[tidx] = pNode
         g_srch.term_df[tidx] += 1
     }
-    if g_srch.pos_used + 1 < SRC_MAX_POS {
-        g_srch.pos_used += 1
-        let pn = g_srch.pos_used as u32
-        let pidx = (pn - 1) as usize
-        g_srch.pos_val[pidx] = pos
-        g_srch.pos_next[pidx] = 0
-        let pui = (pNode - 1) as usize
-        let pt = g_srch.post_pos_tail[pui]
-        if pt == 0 {
-            g_srch.post_pos_head[pui] = pn
-        } else {
-            g_srch.pos_next[(pt - 1) as usize] = pn
-        }
-        g_srch.post_pos_tail[pui] = pn
+    g_srch.pos_used += 1
+    let pn = g_srch.pos_used as u32
+    let pidx = (pn - 1) as usize
+    g_srch.pos_val[pidx] = pos
+    g_srch.pos_next[pidx] = 0
+    let pui = (pNode - 1) as usize
+    let pt = g_srch.post_pos_tail[pui]
+    if pt == 0 {
+        g_srch.post_pos_head[pui] = pn
+    } else {
+        g_srch.pos_next[(pt - 1) as usize] = pn
     }
+    g_srch.post_pos_tail[pui] = pn
     return true
+}
+
+func srchRollbackActive(
+    docId: u32,
+    savedActDocs: usize,
+    savedActText: usize,
+    savedTermCount: usize,
+    savedTermUsed: usize,
+    savedPostUsed: usize,
+    savedPosUsed: usize,
+    savedTriCount: usize,
+    savedTriPostUsed: usize,
+    savedDocLen: u32
+) {
+    // 1. Roll back existing trigram posting lists touched by this doc
+    var rti = g_srch.rb_tri_n
+    while rti > 0 {
+        rti -= 1
+        let tu = g_srch.rb_tri_id[rti] as usize
+        let oldHead = g_srch.rb_tri_head[rti]
+        let oldTail = g_srch.rb_tri_tail[rti]
+        g_srch.tri_post_head[tu] = oldHead
+        g_srch.tri_post_tail[tu] = oldTail
+        if oldTail != 0 {
+            g_srch.tri_post_next[(oldTail - 1) as usize] = 0
+        }
+        if g_srch.tri_df[tu] > 0 {
+            g_srch.tri_df[tu] -= 1
+        }
+    }
+    g_srch.rb_tri_n = 0
+
+    // 2. Pop newly created trigrams in reverse order (LIFO hash-bucket pop)
+    var triId = g_srch.tri_count
+    while triId > savedTriCount {
+        triId -= 1
+        let key = g_srch.tri_key[triId]
+        let slot = triHashKey(key)
+        g_srch.tri_head[slot] = g_srch.tri_next[triId]
+    }
+    g_srch.tri_count = savedTriCount
+    g_srch.tri_post_used = savedTriPostUsed
+
+    // 3. Roll back existing term posting lists touched by this doc
+    var ri = g_srch.rb_term_n
+    while ri > 0 {
+        ri -= 1
+        let tidx = g_srch.rb_term_id[ri] as usize
+        let oldHead = g_srch.rb_term_head[ri]
+        let oldTail = g_srch.rb_term_tail[ri]
+        g_srch.term_post_head[tidx] = oldHead
+        g_srch.term_post_tail[tidx] = oldTail
+        if oldTail != 0 {
+            g_srch.post_next[(oldTail - 1) as usize] = 0
+        }
+        if g_srch.term_df[tidx] > 0 {
+            g_srch.term_df[tidx] -= 1
+        }
+    }
+    g_srch.rb_term_n = 0
+
+    // 4. Pop newly created terms in reverse order (LIFO hash-bucket pop)
+    var tid = g_srch.term_count
+    while tid > savedTermCount {
+        tid -= 1
+        let off = g_srch.term_off[tid] as usize
+        let len = g_srch.term_len[tid] as usize
+        let slot = srchHashBytes(g_srch.term_pool[off..off + len], SRC_TERM_HASH - 1)
+        g_srch.term_head[slot] = g_srch.term_next[tid]
+    }
+    g_srch.term_count = savedTermCount
+    g_srch.term_used = savedTermUsed
+    g_srch.post_used = savedPostUsed
+    g_srch.pos_used = savedPosUsed
+
+    // 5. Restore active doc staging slot and doc length
+    g_srch.act_doc_count = savedActDocs
+    g_srch.act_text_used = savedActText
+    g_srch.doc_act_slot[docId as usize] = 0
+    g_srch.doc_len[docId as usize] = savedDocLen
 }
 
 func srchNeedFlush() -> bool {
@@ -358,10 +473,32 @@ func srchNeedFlush() -> bool {
         g_srch.tri_post_used >= (SRC_MAX_TRI_POSTS * 85) / 100
 }
 
+// Returns docId on success, -1 on active-buffer capacity exhaustion (retryable after flush),
+// or -2 if docText exceeds single-document normalization/scratch bounds (permanent failure).
 func srchIndexActive(docId: u32, docText: []u8) -> i32 {
+    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 || docText.len > g_srch.doc_tmp.len {
+        return -2
+    }
+    let nlen = NormalizeUtf8Checked(docText, g_srch.norm_buf[..])
+    if nlen < 0 {
+        return -2
+    }
     if g_srch.act_doc_count >= SRC_ACTIVE_DOCS || g_srch.act_text_used + docText.len > SRC_ACTIVE_TEXT_CAP {
         return -1
     }
+
+    let savedActDocs = g_srch.act_doc_count
+    let savedActText = g_srch.act_text_used
+    let savedTermCount = g_srch.term_count
+    let savedTermUsed = g_srch.term_used
+    let savedPostUsed = g_srch.post_used
+    let savedPosUsed = g_srch.pos_used
+    let savedTriCount = g_srch.tri_count
+    let savedTriPostUsed = g_srch.tri_post_used
+    let savedDocLen = g_srch.doc_len[docId as usize]
+    g_srch.rb_term_n = 0
+    g_srch.rb_tri_n = 0
+
     let slot = g_srch.act_doc_count
     g_srch.act_doc_count += 1
     let off = g_srch.act_text_used
@@ -377,34 +514,64 @@ func srchIndexActive(docId: u32, docText: []u8) -> i32 {
     var tokens: u32 = 0
     while TokNext(docText, &mut it, &mut sp) {
         let tidx = srchFindActiveTerm(sp.buf[0..sp.len], true)
-        if tidx >= 0 {
-            let _ok = srchAddActivePosting(tidx as usize, docId, sp.pos)
-            tokens += 1
+        if tidx < 0 || !srchAddActivePosting(tidx as usize, docId, sp.pos, savedTermCount) {
+            srchRollbackActive(
+                docId,
+                savedActDocs, savedActText,
+                savedTermCount, savedTermUsed, savedPostUsed, savedPosUsed,
+                savedTriCount, savedTriPostUsed, savedDocLen
+            )
+            return -1
         }
+        tokens += 1
     }
-    g_srch.doc_len[docId as usize] = tokens
-    g_srch.total_tokens += tokens as u64
 
     // Index normalized UTF-8 trigrams for substring & regex acceleration
-    let nlen = NormalizeUtf8(docText, g_srch.norm_buf[..])
-    triIndexDoc(docId, g_srch.norm_buf[0..nlen])
+    if !triIndexDoc(docId, g_srch.norm_buf[0..(nlen as usize)], savedTriCount) {
+        srchRollbackActive(
+            docId,
+            savedActDocs, savedActText,
+            savedTermCount, savedTermUsed, savedPostUsed, savedPosUsed,
+            savedTriCount, savedTriPostUsed, savedDocLen
+        )
+        return -1
+    }
+
+    g_srch.rb_term_n = 0
+    g_srch.rb_tri_n = 0
+    g_srch.doc_len[docId as usize] = tokens
+    g_srch.total_tokens += tokens as u64
     return docId as i32
+}
+
+// Inserts docText for extId without tombstoning an existing extId until indexing succeeds.
+func srchTryIndexDoc(extId: u64, docText: []u8) -> i32 {
+    let oldId = srchFindExtDoc(extId)
+    let id = srchRegisterDoc(extId)
+    if id < 0 { return -1 }
+    let rc = srchIndexActive(id as u32, docText)
+    if rc < 0 {
+        srchUnregisterLastDoc(id as u32)
+        return rc
+    }
+    if oldId >= 0 {
+        srchTombstoneDoc(oldId as usize)
+    }
+    return id
 }
 
 // Pure in-memory indexing (zero /fs capability required).
 func SearchIndexDocMem(extId: u64, docText: []u8) -> i32 {
-    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 { return -1 }
-    if srchFindExtDoc(extId) >= 0 {
-        SearchDeleteDoc(extId)
-    }
-    let id = srchRegisterDoc(extId)
-    if id < 0 { return -1 }
-    return srchIndexActive(id as u32, docText)
+    let rc = srchTryIndexDoc(extId, docText)
+    if rc < 0 { return -1 }
+    return rc
 }
 
 // Persistent indexing with automatic LSM segment flush & compaction.
+// If active capacity is exhausted while active docs exist, rolls back cleanly,
+// flushes + compacts once, and retries on the empty active buffer.
 func SearchIndexDoc(extId: u64, docText: []u8) -> i32 uses /fs:rw {
-    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 { return -1 }
+    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 || docText.len > g_srch.doc_tmp.len { return -1 }
     if g_srch.has_dir && (srchNeedFlush() || g_srch.act_text_used + docText.len > SRC_ACTIVE_TEXT_CAP) {
         let fl = SearchFlush()
         if fl.err != 0 { return -1 }
@@ -413,12 +580,17 @@ func SearchIndexDoc(extId: u64, docText: []u8) -> i32 uses /fs:rw {
             if cp.err != 0 { return -1 }
         }
     }
-    if srchFindExtDoc(extId) >= 0 {
-        SearchDeleteDoc(extId)
+    let r = srchTryIndexDoc(extId, docText)
+    if r >= 0 { return r }
+    if r == -1 && g_srch.has_dir && g_srch.act_doc_count > 0 {
+        let fl = SearchFlush()
+        if fl.err != 0 { return -1 }
+        let cp = SearchCompact()
+        if cp.err != 0 { return -1 }
+        let r2 = srchTryIndexDoc(extId, docText)
+        if r2 >= 0 { return r2 }
     }
-    let id = srchRegisterDoc(extId)
-    if id < 0 { return -1 }
-    return srchIndexActive(id as u32, docText)
+    return -1
 }
 
 func srchGetDocTextSlice(docId: u32, mut dst: []mut u8) -> usize {

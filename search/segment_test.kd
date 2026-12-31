@@ -1,0 +1,123 @@
+pkg search
+
+import std.text
+
+func testWrite70Flushes(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var dig: [16]u8
+    var docBuf: [128]u8
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    // 70 flushes exceeds SRC_MAX_SEGS (64), exercising SearchFlush -> searchCompactDiskOnly!
+    for i in 0..70 {
+        var p = text.Put(docBuf[..], 0, b"flushdoc_")
+        p = text.Put(docBuf[..], p, text.FormatU64(i as u64, dig[..]) ?? b"0")
+        p = text.Put(docBuf[..], p, b" common_payload_word")
+        if i == 0 || i == 33 || i == 63 || i == 69 {
+            p = text.Put(docBuf[..], p, b" anchor_keep")
+        }
+        if i == 10 || i == 65 {
+            p = text.Put(docBuf[..], p, b" anchor_drop")
+        }
+        assert(SearchIndexDoc(i as u64, docBuf[0..p]) >= 0)
+        SearchFlush()?
+    }
+    // Delete one pre-compaction doc (10) and one post-compaction doc (65).
+    assert(SearchDeleteDoc(10))
+    assert(SearchDeleteDoc(65))
+    assert(SearchLiveDocs() == 68)
+    assert(SearchSegmentCount() <= SRC_MAX_SEGS)
+    SearchCompact()?
+    assert(SearchSegmentCount() == 1)
+}
+
+func testReopen70Flushes(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [16]u64
+    var scores: [16]f32
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchSegmentCount() == 1)
+    assert(SearchLiveDocs() == 68)
+    assert(SearchBm25(b"flushdoc_0", 10, ids[..], scores[..]) == 1 && ids[0] == 0)
+    assert(SearchBm25(b"flushdoc_33", 10, ids[..], scores[..]) == 1 && ids[0] == 33)
+    assert(SearchBm25(b"flushdoc_63", 10, ids[..], scores[..]) == 1 && ids[0] == 63)
+    assert(SearchBm25(b"flushdoc_69", 10, ids[..], scores[..]) == 1 && ids[0] == 69)
+    assert(SearchBm25(b"flushdoc_10", 10, ids[..], scores[..]) == 0)
+    assert(SearchBm25(b"flushdoc_65", 10, ids[..], scores[..]) == 0)
+    assert(SearchBm25(b"anchor_drop", 10, ids[..], scores[..]) == 0)
+    assert(SearchBm25(b"anchor_keep", 10, ids[..], scores[..]) == 4)
+    assert(SearchSubstring(b"flushdoc_69", false, 10, ids[..], scores[..]) == 1 && ids[0] == 69)
+    assert(SearchSubstring(b"flushdoc_10", false, 10, ids[..], scores[..]) == 0)
+}
+
+test "70 flushes compact cleanly without mutual recursion and survive reopen" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"70flush")
+    testWrite70Flushes(dir)?
+    testReopen70Flushes(dir)?
+}
+
+func testWriteMultiSeg(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [16]u64
+    var scores: [16]f32
+    var dig: [16]u8
+    var docBuf: [512]u8
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    for d in 0..300 {
+        var p: usize = 0
+        for j in 0..8 {
+            if j > 0 {
+                p = text.Put(docBuf[..], p, b" ")
+            }
+            p = text.Put(docBuf[..], p, b"tok")
+            p = text.Put(docBuf[..], p, text.FormatU64(d as u64, dig[..]) ?? b"0")
+            p = text.Put(docBuf[..], p, b"w")
+            p = text.Put(docBuf[..], p, text.FormatU64(j as u64, dig[..]) ?? b"0")
+        }
+        if d == 77 {
+            p = text.Put(docBuf[..], p, b" quantum phoenix engine needlephrase")
+        }
+        if d == 155 {
+            p = text.Put(docBuf[..], p, b" quantum deleted phoenix record")
+        }
+        if d == 288 {
+            p = text.Put(docBuf[..], p, b" regex_marker_42 special")
+        }
+        assert(SearchIndexDoc(d as u64, docBuf[0..p]) >= 0)
+        if d == 99 || d == 199 || d == 260 {
+            SearchFlush()?
+        }
+    }
+    assert(SearchTotalTerms() >= 2400)
+    assert(SearchSegmentCount() >= 3)
+    assert(SearchDeleteDoc(155))
+    assert(SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 77)
+    SearchCompact()?
+    assert(SearchSegmentCount() == 1)
+}
+
+func testReopenMultiSeg(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [16]u64
+    var scores: [16]f32
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchSegmentCount() == 1)
+    assert(SearchLiveDocs() == 299)
+    assert(SearchBm25(b"tok299w7", 10, ids[..], scores[..]) == 1 && ids[0] == 299)
+    assert(SearchBm25(b"tok77w0", 10, ids[..], scores[..]) == 1 && ids[0] == 77)
+    assert(SearchPhrase(b"quantum phoenix engine", 0, 10, ids[..], scores[..]) == 1 && ids[0] == 77)
+    assert(SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 77)
+    assert(SearchSubstring(b"marker_42", false, 10, ids[..], scores[..]) == 1 && ids[0] == 288)
+    assert(SearchRegex(b"regex_marker_[0-9]+", false, 10, ids[..], scores[..]) == 1 && ids[0] == 288)
+}
+
+test "multi segment flush compaction and cold reopen preserve phrase and regex" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"multiseg")
+    testWriteMultiSeg(dir)?
+    testReopenMultiSeg(dir)?
+}

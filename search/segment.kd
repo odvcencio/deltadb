@@ -19,6 +19,7 @@ enum SearchErr {
     Io,
     Corrupt,
     BadPath,
+    Full,
 }
 
 struct SegWriter {
@@ -484,7 +485,7 @@ func saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
 func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     if !g_srch.has_dir || g_srch.act_doc_count == 0 { return }
     if g_srch.seg_count >= SRC_MAX_SEGS {
-        SearchCompact()?
+        searchCompactDiskOnly()?
     }
     let segId = g_srch.next_seg_id
     g_srch.next_seg_id += 1
@@ -672,14 +673,10 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     saveManifest()?
 }
 
-// Streaming K-way merge compaction across all mapped disk segments.
-// Drops tombstoned docs while preserving sorted order and unbounded dictionary size.
-func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
-    if !g_srch.has_dir { return }
-    if g_srch.act_doc_count > 0 {
-        SearchFlush()?
-    }
-    if g_srch.seg_count <= 1 { return }
+// Streaming K-way merge compaction across existing mapped disk segments only.
+// Does NOT flush active memory, breaking SearchFlush <-> SearchCompact recursion.
+func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !g_srch.has_dir || g_srch.seg_count <= 1 { return }
 
     let nSegs = g_srch.seg_count
     let newSegId = g_srch.next_seg_id
@@ -1038,6 +1035,16 @@ func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
         let opl = segPath(opath[..], oname[0..onl])
         fs.unlink(opath[0..opl].as_str())
     }
+}
+
+// Flushes active memory (if any) and compacts all mapped disk segments into one.
+// Drops tombstoned docs while preserving sorted order and unbounded dictionary size.
+func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !g_srch.has_dir { return }
+    if g_srch.act_doc_count > 0 {
+        SearchFlush()?
+    }
+    searchCompactDiskOnly()?
 }
 
 func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {

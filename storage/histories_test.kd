@@ -1,0 +1,147 @@
+pkg storage
+
+var histCount: u64
+
+var histConflicting: u64
+
+var histElectionsChecked: u64
+
+var histRecoveries: u64
+
+var histHidden: u64
+
+func histLen(log: u64) -> u64 {
+    var n: u64
+    var bits = log
+    while bits != 0 {
+        bits >>= 8
+        n += 1
+    }
+    return n
+}
+
+func histPrefix(log: u64, count: u64) -> u64 {
+    return log >> ((histLen(log) - count) * 8)
+}
+
+func histContains(log: u64, required: u64) -> bool {
+    return histLen(log) >= histLen(required) && histPrefix(log, histLen(required)) == required
+}
+
+func histDeliver(log: u64, incoming: u64, chosen: u64) -> u64 {
+    if histContains(log, incoming) {
+        return log
+    }
+    if !histContains(incoming, log) {
+        histConflicting += 1
+    }
+    if histContains(log, chosen) {
+        assert(histContains(incoming, chosen))
+    }
+    return incoming
+}
+
+func histSettle(term: u64, first: u64, second: u64, third: u64, chosen: u64) {
+    var logs: [3]u64 = [first, second, third]
+    let known = histLen(chosen)
+    var elected = false
+    for id in 0..3 {
+        let old = logs[id]
+        let last = histLen(old)
+        var votes: usize
+        for i in 0..3 {
+            let log = logs[i]
+            if RaftGrant(term, 0, (id as u64) + 1, log & 255, histLen(log), old & 255, last) {
+                votes += 1
+            }
+        }
+        if !RaftMajority(votes, 3 - votes) {
+            continue
+        }
+        elected = true
+        assert(histContains(old, chosen))
+        var winner = old
+        if RaftNeedsBarrier(term, known, last) {
+            winner = (old << 8) | term
+        }
+        let target = histLen(winner)
+        var extra = false
+        for i in 0..3 {
+            if old == chosen && logs[i] != old && histContains(logs[i], old) {
+                extra = true
+            }
+            var restored = logs[i]
+            if !histContains(restored, winner) {
+                restored = winner
+            }
+            assert(restored == winner && histContains(restored, chosen))
+            assert(RaftRelease(known, target, true, true, target, histLen(restored), false))
+        }
+        if extra {
+            histHidden += 1
+        }
+        assert(RaftCanCommit(term, winner & 255, known, target, target))
+        let cert = RaftCertified(term, term, term, target, target)
+        assert(RaftRelease(known, target, false, false, 0, 0, cert))
+        for seq in known..target {
+            assert(RaftApplyStep(seq, seq, seq + 1, target))
+        }
+        assert(RaftLogCut(0, target, target, target, target, target, target, target))
+        histRecoveries += 1
+    }
+    assert(elected)
+}
+
+func histAdvance(term: u64, first: u64, second: u64, third: u64, chosen: u64) {
+    if term == 5 {
+        histSettle(term, first, second, third, chosen)
+        histCount += 1
+        return
+    }
+    var before: [3]u64 = [first, second, third]
+    for leader in 0..3 {
+        let old = before[leader]
+        let last = histLen(old)
+        var votes: usize
+        for voter in 0..3 {
+            let theirs = before[voter]
+            if RaftFresh(theirs & 255, histLen(theirs), old & 255, last) {
+                votes += 1
+            }
+        }
+        if !RaftMajority(votes, 3 - votes) {
+            continue
+        }
+        assert(histContains(old, chosen))
+        histElectionsChecked += 1
+        let log = (old << 8) | term
+        let end = last + 1
+        assert(RaftCanCommit(term, log & 255, histLen(chosen), end, end))
+        let a = before[(leader + 1) % 3]
+        let b = before[(leader + 2) % 3]
+        for x in 0..end + 1 {
+            let one = histDeliver(a, histPrefix(log, x), chosen)
+            for y in 0..end + 1 {
+                let two = histDeliver(b, histPrefix(log, y), chosen)
+                var next = chosen
+                if x == end || y == end {
+                    next = log
+                }
+                assert(histContains(log, next))
+                assert(histContains(one, next) || histContains(two, next))
+                histAdvance(term + 1, log, one, two, next)
+            }
+        }
+    }
+}
+
+test "exhaustive three member four term raft histories preserve chosen prefixes" {
+    histCount = 0
+    histConflicting = 0
+    histElectionsChecked = 0
+    histRecoveries = 0
+    histHidden = 0
+    histAdvance(1, 0, 0, 0, 0)
+    assert(histRecoveries == 793074 && histHidden == 192450)
+    assert(histCount == 353148 && histElectionsChecked == 18303 && histConflicting == 23340)
+}

@@ -260,6 +260,17 @@ func IndexDoc(db: &mut Db, extId: u64, docText: []u8) -> i32 uses /fs:rw {
     return search.SearchIndexDocMem(extId, docText)
 }
 
+func IndexDocChecked(db: &mut Db, extId: u64, docText: []u8) -> i32 ! (EmbedErr | search.SearchErr) uses /fs:rw {
+    if !db.open { fail EmbedErr.NotOpen }
+    let rc = if db.persistent {
+        search.SearchIndexDoc(extId, docText)
+    } else {
+        search.SearchIndexDocMem(extId, docText)
+    }
+    if rc < 0 { fail search.SearchErr.Full }
+    return rc
+}
+
 func DeleteDoc(db: &mut Db, extId: u64) -> bool {
     if !db.open { return false }
     return search.SearchDeleteDoc(extId)

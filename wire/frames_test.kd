@@ -1,0 +1,31 @@
+pkg wire
+
+func wireBytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+test "resp parsing integer and bulk encoding boundaries" {
+    let msg = b"*2\r\n$4\r\nPING\r\n$4\r\nx\r\nz\r\n"
+    var cmd: RespCommand
+    for i in 0..msg.len {
+        assert(RespParse(msg[0..i], &mut cmd) == 0 && !cmd.Invalid && cmd.Consumed == 0)
+    }
+    assert(RespParse(b"*1\r\n$16400\r\n", &mut cmd) == 0 && cmd.Invalid)
+    assert(RespParse(msg, &mut cmd) == RespPing && !cmd.Invalid && cmd.Consumed == msg.len)
+    var out: [24]u8
+    out[0] = 99
+    assert(RespInteger(out[0..22], -9223372036854775807i64 - 1) == 0 && out[0] == 99)
+    assert(RespInteger(out[0..23], -9223372036854775807i64 - 1) == 23)
+    assert(wireBytesEq(out[0..23], b":-9223372036854775808\r\n"))
+    assert(RespBulk(out[0..15], b"0123456789") == 0 && out[0] == 58)
+    assert(RespBulk(out[0..17], b"0123456789") == 17 && wireBytesEq(out[0..17], b"$10\r\n0123456789\r\n"))
+    assert(!PgwEq(b"[", b"{") && PgwEq(b"pInG", b"Ping"))
+}
