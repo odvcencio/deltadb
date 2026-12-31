@@ -2,6 +2,18 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## [0.9.0] - 2026-12-30
+
+### Fixed
+
+- **Search Flush/Compact Recursion & Durability (`#37`)**: extracted `searchCompactDiskOnly()` so `SearchFlush()` never recurses into `SearchCompact()`, preserves disk versions superseded by unflushed active replacements (`doc_on_disk` + `doc_superseded_by_act`), stages `segMapFile()` + manifest publication before clearing active state, never unlinks published segments on post-rename `sync_dir` failures, excludes pending replacement tombstones in `SearchSaveManifest()`, clears `doc_superseded_by_act` in `SearchDeleteDoc()`, and prunes obsolete tombstones before flushing in `SearchCompact()`.
+- **Fail-Closed Capacity-Checked Indexing (`#37`)**: added `NormalizeUtf8Checked()` (`norm_buf` 65536 B), tri-state `triSeenInsert()` with generation wraparound, full LIFO rollback across all active-index capacities (preserving prior docs on failed updates), single reactive retry after flush+compact, `pwriteAll()` short-write checks, deferred fd/temp cleanup, and `SearchIndexDocChecked()` / `embed.IndexDocChecked()` preserving `SearchErr`/`Errno`.
+
+### Changed
+
+- **Manifest Capability Isolation (`#37`)**: added `cmd/deltadbd/kuda.toml` isolating daemon permissions (`/env:ro`, `/net/tcp:rw`, `/fs:rw`, `/clock:ro`, `/io/stdout:wo`, `/io/stderr:wo`) and removed unrecognized `/db/main:rw` and daemon-only `/io/stderr:wo` from root `kuda.toml`.
+- **Go-Style Colocated Testing (`#37`)**: migrated legacy `tests/native_*` assertion dispatchers and `func main()` test files to 26 real colocated `*_test.kd` files across 8 packages (`kuda test ./...`: 62/62, `cmd/deltadbd`: 17/17, `66/66` verify blocks PROVED on Kuda v0.24.1).
+
 ## [0.8.1] - 2026-12-30
 
 ### Fixed
