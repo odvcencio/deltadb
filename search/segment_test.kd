@@ -219,3 +219,57 @@ test "compaction prunes 16500 tombstones so manifest stays reopenable" {
     defer SearchClose()
     assert(SearchLiveDocs() == 0)
 }
+
+func testWrite16500TombstonesPlusActive(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    SearchOpen(dir)?
+    defer SearchClose()
+    for i in 0..16500 {
+        assert(SearchIndexDoc(i as u64, b"tomb") >= 0)
+    }
+    SearchFlush()?
+    for i in 0..16500 {
+        assert(SearchDeleteDoc(i as u64))
+    }
+    // One active doc present alongside 16,500 disk tombstones (> 65,536 B manifest limit).
+    assert(SearchIndexDoc(99999, b"survivor_after_tomb_storm") >= 0)
+    SearchCompact()?
+    assert(SearchSegmentCount() == 1)
+}
+
+test "SearchCompact prunes 16500 tombstones before flushing active doc" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"tombsact")
+    var ids: [8]u64
+    var scores: [8]f32
+    testWrite16500TombstonesPlusActive(dir)?
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchLiveDocs() == 1)
+    assert(SearchBm25(b"survivor_after_tomb_storm", 10, ids[..], scores[..]) == 1 && ids[0] == 99999)
+    assert(SearchBm25(b"tomb", 10, ids[..], scores[..]) == 0)
+}
+
+func testStageSaveManifestPendingReplacement(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDoc(1, b"original_saved_manifest_doc") >= 0)
+    SearchFlush()?
+    assert(SearchIndexDoc(1, b"unflushed_replacement_doc") >= 0)
+    SearchSaveManifest()?
+}
+
+test "SearchSaveManifest does not tombstone durable doc before replacement flush" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"saveman")
+    var ids: [8]u64
+    var scores: [8]f32
+    testStageSaveManifestPendingReplacement(dir)?
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchLiveDocs() == 1)
+    assert(SearchBm25(b"original_saved_manifest_doc", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
+    assert(SearchBm25(b"unflushed_replacement_doc", 10, ids[..], scores[..]) == 0)
+}

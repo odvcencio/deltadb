@@ -462,7 +462,8 @@ func srchKeepDocInDiskCompact(d: usize) -> bool {
     return g_srch.doc_live[d] == 2 && g_srch.doc_superseded_by_act[d] == 1
 }
 
-func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit: bool) -> void ! (SearchErr | Errno) uses /fs:rw {
+func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit: bool, outRenamed: &mut bool) -> void ! (SearchErr | Errno) uses /fs:rw {
+    outRenamed[0] = false
     var tombs: u32 = 0
     let mask: u8 = if useNewDiskBit { 2 } else { 1 }
     for d in 0..(g_srch.doc_next_id as usize) {
@@ -511,11 +512,13 @@ func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit:
     fs.fsync(fd)?
     fs.rename(tmpStr, dstP[0..dl].as_str())?
     committed = true
+    outRenamed[0] = true
     fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
 }
 
 func saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
-    saveManifestWith(g_srch.seg_count, true, false)?
+    var renamed = false
+    saveManifestWith(g_srch.seg_count, false, false, &mut renamed)?
 }
 
 // Flushes active mutable buffer into an immutable CRC-protected DSI1 disk segment,
@@ -711,14 +714,16 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     var newSeg: DiskSeg
     segMapFile(pathStr, segId, &mut newSeg)?
     g_srch.segs[si] = newSeg
-    let manRes = saveManifestWith(si + 1, true, false)
-    if manRes.err != 0 {
+    var renamed = false
+    let manRes = saveManifestWith(si + 1, true, false, &mut renamed)
+    if manRes.err != 0 && !renamed {
         segUnmap(&mut g_srch.segs[si])
         manRes?
     }
+    // Once renamed, the manifest references this segment: never unlink it.
     published = true
 
-    // Commit point reached: active replacement is now durably on disk.
+    // Commit point reached: keep in-memory state consistent with the visible manifest.
     g_srch.seg_count = si + 1
     g_srch.total_disk_terms += outTerms
     for d in 0..(g_srch.doc_next_id as usize) {
@@ -732,6 +737,9 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
         g_srch.doc_act_slot[du] = 0
     }
     srchResetActive()
+    if manRes.err != 0 {
+        manRes?
+    }
 }
 
 // Streaming K-way merge compaction across existing mapped disk segments only.
@@ -1121,15 +1129,20 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     segMapFile(pathStr, newSegId, &mut newSeg)?
     let savedSeg0 = g_srch.segs[0]
     g_srch.segs[0] = newSeg
-    let manRes = saveManifestWith(1, false, true)
-    if manRes.err != 0 {
+    var renamed = false
+    let manRes = saveManifestWith(1, false, true, &mut renamed)
+    if manRes.err != 0 && !renamed {
         segUnmap(&mut g_srch.segs[0])
         g_srch.segs[0] = savedSeg0
+        for d in 0..(g_srch.doc_next_id as usize) {
+            g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] & 1
+        }
         manRes?
     }
+    // Once renamed, the manifest references this compacted segment: never unlink it.
     published = true
 
-    // Commit point reached: swap segment table, shift doc_on_disk bit 1 -> bit 0, and unlink old segments.
+    // Commit point reached: swap segment table and shift doc_on_disk bit 1 -> bit 0.
     var saved0Mut = savedSeg0
     segUnmap(&mut saved0Mut)
     for s in 1..nSegs { segUnmap(&mut g_srch.segs[s]) }
@@ -1137,6 +1150,10 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     g_srch.total_disk_terms = outTerms as usize
     for d in 0..(g_srch.doc_next_id as usize) {
         g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] >> 1
+    }
+    // Preserve old segment files if sync_dir failed after rename until directory durability is confirmed.
+    if manRes.err != 0 {
+        manRes?
     }
     for s in 0..nSegs {
         var oname: [64]u8
@@ -1147,14 +1164,17 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     }
 }
 
-// Flushes active memory (if any) and compacts all mapped disk segments into one.
-// Drops tombstoned docs while preserving sorted order and unbounded dictionary size.
+// Prunes obsolete disk tombstones first (preventing manifest overflow when active docs exist),
+// flushes active memory (if any), and compacts to a single segment.
 func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
     if !g_srch.has_dir { return }
+    searchCompactDiskOnly()?
     if g_srch.act_doc_count > 0 {
         SearchFlush()?
     }
-    searchCompactDiskOnly()?
+    if g_srch.seg_count > 1 {
+        searchCompactDiskOnly()?
+    }
 }
 
 func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
