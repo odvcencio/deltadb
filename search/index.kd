@@ -304,6 +304,17 @@ func SearchDeleteDoc(extId: u64) -> bool {
     let d = srchFindExtDoc(extId)
     if d < 0 { return false }
     srchTombstoneDoc(d as usize)
+    // Clear superseded flag on any prior disk version(s) of extId so an explicit delete
+    // is persisted by SearchSaveManifest() instead of resurrecting the old disk version.
+    let slot = srchHashU64(extId, SRC_EXT_HASH - 1)
+    var link = g_srch.ext_head[slot]
+    while link != 0 {
+        let k = (link - 1) as usize
+        if g_srch.doc_ext_id[k] == extId && g_srch.doc_superseded_by_act[k] == 1 {
+            g_srch.doc_superseded_by_act[k] = 0
+        }
+        link = g_srch.ext_next[k]
+    }
     return true
 }
 

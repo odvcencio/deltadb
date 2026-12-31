@@ -774,7 +774,12 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     var published = false
     defer {
         if fdOpen { fs.close(fd) }
-        if !published { fs.unlink(pathStr) }
+        if !published {
+            for d in 0..(g_srch.doc_next_id as usize) {
+                g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] & 1
+            }
+            fs.unlink(pathStr)
+        }
     }
     fs.truncate(fd, 0)?
     var w: SegWriter
@@ -1134,9 +1139,6 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     if manRes.err != 0 && !renamed {
         segUnmap(&mut g_srch.segs[0])
         g_srch.segs[0] = savedSeg0
-        for d in 0..(g_srch.doc_next_id as usize) {
-            g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] & 1
-        }
         manRes?
     }
     // Once renamed, the manifest references this compacted segment: never unlink it.

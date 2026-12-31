@@ -274,3 +274,28 @@ test "SearchSaveManifest does not tombstone durable doc before replacement flush
     assert(SearchBm25(b"original_saved_manifest_doc", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
     assert(SearchBm25(b"unflushed_replacement_doc", 10, ids[..], scores[..]) == 0)
 }
+
+func testStageReplaceDeleteSaveManifest(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchIndexDoc(1, b"durable_before_replace_delete") >= 0)
+    SearchFlush()?
+    assert(SearchIndexDoc(1, b"replacement_then_deleted") >= 0)
+    assert(SearchDeleteDoc(1))
+    SearchSaveManifest()?
+}
+
+test "replace then delete then SearchSaveManifest does not resurrect old doc" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"repdelsave")
+    var ids: [8]u64
+    var scores: [8]f32
+    testStageReplaceDeleteSaveManifest(dir)?
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchLiveDocs() == 0)
+    assert(SearchBm25(b"durable_before_replace_delete", 10, ids[..], scores[..]) == 0)
+    assert(SearchBm25(b"replacement_then_deleted", 10, ids[..], scores[..]) == 0)
+}
