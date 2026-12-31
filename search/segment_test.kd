@@ -223,6 +223,7 @@ test "compaction prunes 16500 tombstones so manifest stays reopenable" {
 func testWrite16500TombstonesPlusActive(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
     SearchOpen(dir)?
     defer SearchClose()
+    SearchSetCodeMode(true)
     for i in 0..16500 {
         assert(SearchIndexDoc(i as u64, b"tomb") >= 0)
     }
