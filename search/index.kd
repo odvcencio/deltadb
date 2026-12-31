@@ -44,6 +44,8 @@ struct DiskSeg {
 struct SearchStore {
     // Global doc registry (active + disk segments)
     doc_live: [131072]u8,
+    doc_on_disk: [131072]u8,           // bit 0 = committed on disk, bit 1 = staged in new compaction segment
+    doc_superseded_by_act: [131072]u8, // 1 = disk doc superseded by unflushed active replacement
     doc_len: [131072]u32,
     doc_ext_id: [131072]u64,
     ext_head: [262144]u32, // 1-based doc_id + 1
@@ -220,6 +222,8 @@ func SearchReset() {
     g_srch.tri_seen_gen = 0
     for i in 0..SRC_MAX_DOCS {
         g_srch.doc_live[i] = 0
+        g_srch.doc_on_disk[i] = 0
+        g_srch.doc_superseded_by_act[i] = 0
         g_srch.doc_len[i] = 0
         g_srch.doc_act_slot[i] = 0
         g_srch.ext_next[i] = 0
@@ -555,7 +559,11 @@ func srchTryIndexDoc(extId: u64, docText: []u8) -> i32 {
         return rc
     }
     if oldId >= 0 {
-        srchTombstoneDoc(oldId as usize)
+        let oldU = oldId as usize
+        if (g_srch.doc_on_disk[oldU] & 1) != 0 {
+            g_srch.doc_superseded_by_act[oldU] = 1
+        }
+        srchTombstoneDoc(oldU)
     }
     return id
 }
@@ -567,30 +575,35 @@ func SearchIndexDocMem(extId: u64, docText: []u8) -> i32 {
     return rc
 }
 
-// Persistent indexing with automatic LSM segment flush & compaction.
+// Persistent indexing preserving SearchErr and Errno (only capacity exhaustion yields SearchErr.Full).
 // If active capacity is exhausted while active docs exist, rolls back cleanly,
 // flushes + compacts once, and retries on the empty active buffer.
-func SearchIndexDoc(extId: u64, docText: []u8) -> i32 uses /fs:rw {
-    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 || docText.len > g_srch.doc_tmp.len { return -1 }
+func SearchIndexDocChecked(extId: u64, docText: []u8) -> i32 ! (SearchErr | Errno) uses /fs:rw {
+    if docText.len > SRC_ACTIVE_TEXT_CAP / 4 || docText.len > g_srch.doc_tmp.len {
+        fail SearchErr.Full
+    }
     if g_srch.has_dir && (srchNeedFlush() || g_srch.act_text_used + docText.len > SRC_ACTIVE_TEXT_CAP) {
-        let fl = SearchFlush()
-        if fl.err != 0 { return -1 }
+        SearchFlush()?
         if g_srch.seg_count >= 8 {
-            let cp = SearchCompact()
-            if cp.err != 0 { return -1 }
+            SearchCompact()?
         }
     }
     let r = srchTryIndexDoc(extId, docText)
     if r >= 0 { return r }
     if r == -1 && g_srch.has_dir && g_srch.act_doc_count > 0 {
-        let fl = SearchFlush()
-        if fl.err != 0 { return -1 }
-        let cp = SearchCompact()
-        if cp.err != 0 { return -1 }
+        SearchFlush()?
+        SearchCompact()?
         let r2 = srchTryIndexDoc(extId, docText)
         if r2 >= 0 { return r2 }
     }
-    return -1
+    fail SearchErr.Full
+}
+
+// Persistent indexing returning -1 on any failure (backwards-compatible wrapper).
+func SearchIndexDoc(extId: u64, docText: []u8) -> i32 uses /fs:rw {
+    let r = SearchIndexDocChecked(extId, docText)
+    if r.err != 0 { return -1 }
+    return r.val
 }
 
 func srchGetDocTextSlice(docId: u32, mut dst: []mut u8) -> usize {

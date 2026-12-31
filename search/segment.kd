@@ -446,42 +446,81 @@ func sortActiveTris(n: usize) {
     }
 }
 
-func saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
+func pwriteAll(fd: i32, off: u64, data: []u8) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var done: usize = 0
+    while done < data.len {
+        let n = fs.pwrite(fd, off + (done as u64), data[done..data.len])?
+        if n == 0 { fail SearchErr.Io }
+        done += n
+    }
+}
+
+func srchKeepDocInDiskCompact(d: usize) -> bool {
+    if d >= SRC_MAX_DOCS { return false }
+    if g_srch.doc_live[d] == 1 { return true }
+    // Preserve disk versions superseded by unflushed active replacements until the replacement is durable.
+    return g_srch.doc_live[d] == 2 && g_srch.doc_superseded_by_act[d] == 1
+}
+
+func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit: bool) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var tombs: u32 = 0
+    let mask: u8 = if useNewDiskBit { 2 } else { 1 }
+    for d in 0..(g_srch.doc_next_id as usize) {
+        if g_srch.doc_live[d] == 2 && (g_srch.doc_on_disk[d] & mask) != 0 {
+            if includePendingTombs || g_srch.doc_superseded_by_act[d] == 0 {
+                tombs += 1
+            }
+        }
+    }
+    let totalBytes = 16 + segCount * 4 + 4 + (tombs as usize) * 4 + 4
+    if totalBytes > g_srch.norm_buf.len { fail SearchErr.Full }
+
     var tmpP: [1200]u8
     var dstP: [1200]u8
     let tl = segPath(tmpP[..], b"manifest.tmp")
     let dl = segPath(dstP[..], b"manifest.dsm")
-    let fd = fs.open_rw(tmpP[0..tl].as_str())?
-    defer fs.close(fd)
+    let tmpStr = tmpP[0..tl].as_str()
+    let fd = fs.open_rw(tmpStr)?
+    var committed = false
+    defer {
+        fs.close(fd)
+        if !committed { fs.unlink(tmpStr) }
+    }
     fs.truncate(fd, 0)?
     var w: SegWriter
     w.fd = fd
     swPutU32(&mut w, MAN_MAGIC)?
     swPutU32(&mut w, g_srch.next_seg_id)?
     swPutU32(&mut w, g_srch.doc_next_id)?
-    swPutU32(&mut w, g_srch.seg_count as u32)?
-    for i in 0..g_srch.seg_count {
+    swPutU32(&mut w, segCount as u32)?
+    for i in 0..segCount {
         swPutU32(&mut w, g_srch.segs[i].segId)?
-    }
-    var tombs: u32 = 0
-    for d in 0..(g_srch.doc_next_id as usize) {
-        if g_srch.doc_live[d] == 2 { tombs += 1 }
     }
     swPutU32(&mut w, tombs)?
     for d in 0..(g_srch.doc_next_id as usize) {
-        if g_srch.doc_live[d] == 2 { swPutU32(&mut w, d as u32)? }
+        if g_srch.doc_live[d] == 2 && (g_srch.doc_on_disk[d] & mask) != 0 {
+            if includePendingTombs || g_srch.doc_superseded_by_act[d] == 0 {
+                swPutU32(&mut w, d as u32)?
+            }
+        }
     }
     swFlush(&mut w)?
     var crcB: [4]u8
     wire.WirePutU32LE(crcB[..], 0, w.crc)
-    let _nw = fs.pwrite(fd, w.pos, crcB[..])?
+    pwriteAll(fd, w.pos, crcB[..])?
     fs.fsync(fd)?
-    fs.rename(tmpP[0..tl].as_str(), dstP[0..dl].as_str())?
+    fs.rename(tmpStr, dstP[0..dl].as_str())?
+    committed = true
     fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
 }
 
+func saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
+    saveManifestWith(g_srch.seg_count, true, false)?
+}
+
 // Flushes active mutable buffer into an immutable CRC-protected DSI1 disk segment,
-// maps it zero-copy via fs.mmap_ro, updates manifest.dsm, and resets active memory.
+// maps it zero-copy via fs.mmap_ro, updates manifest.dsm, and resets active memory
+// ONLY after mapping and manifest publication succeed.
 func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     if !g_srch.has_dir || g_srch.act_doc_count == 0 { return }
     if g_srch.seg_count >= SRC_MAX_SEGS {
@@ -495,6 +534,12 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     let fpl = segPath(fpath[..], fname[0..fnl])
     let pathStr = fpath[0..fpl].as_str()
     let fd = fs.open_rw(pathStr)?
+    var fdOpen = true
+    var published = false
+    defer {
+        if fdOpen { fs.close(fd) }
+        if !published { fs.unlink(pathStr) }
+    }
     fs.truncate(fd, 0)?
     var w: SegWriter
     w.fd = fd
@@ -642,8 +687,7 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     wire.WirePutU64LE(hdr[..], 40, termStrBase)
     wire.WirePutU64LE(hdr[..], 48, textBase)
     wire.WirePutU64LE(hdr[..], 56, postBase)
-    let _hw = fs.pwrite(fd, 0, hdr[..])?
-    // Recompute exact CRC-32C over entire file [0..w.pos]
+    pwriteAll(fd, 0, hdr[..])?
     var crc: u32 = 0
     var rp: u64 = 0
     while rp < w.pos {
@@ -656,27 +700,55 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     }
     var crcB: [4]u8
     wire.WirePutU32LE(crcB[..], 0, crc)
-    let _cw = fs.pwrite(fd, w.pos, crcB[..])?
+    pwriteAll(fd, w.pos, crcB[..])?
     fs.fsync(fd)?
     fs.close(fd)
+    fdOpen = false
     fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
 
-    // Clear active doc slots & active buffers
+    // Stage mapping and publish manifest BEFORE clearing active state.
+    let si = g_srch.seg_count
+    var newSeg: DiskSeg
+    segMapFile(pathStr, segId, &mut newSeg)?
+    g_srch.segs[si] = newSeg
+    let manRes = saveManifestWith(si + 1, true, false)
+    if manRes.err != 0 {
+        segUnmap(&mut g_srch.segs[si])
+        manRes?
+    }
+    published = true
+
+    // Commit point reached: active replacement is now durably on disk.
+    g_srch.seg_count = si + 1
+    g_srch.total_disk_terms += outTerms
+    for d in 0..(g_srch.doc_next_id as usize) {
+        g_srch.doc_superseded_by_act[d] = 0
+    }
     for i in 0..g_srch.act_doc_count {
-        g_srch.doc_act_slot[g_srch.act_doc_id[i] as usize] = 0
+        let du = g_srch.act_doc_id[i] as usize
+        if g_srch.doc_live[du] == 1 {
+            g_srch.doc_on_disk[du] = g_srch.doc_on_disk[du] | 1
+        }
+        g_srch.doc_act_slot[du] = 0
     }
     srchResetActive()
-    let si = g_srch.seg_count
-    segMapFile(pathStr, segId, &mut g_srch.segs[si])?
-    g_srch.seg_count += 1
-    g_srch.total_disk_terms += outTerms
-    saveManifest()?
 }
 
 // Streaming K-way merge compaction across existing mapped disk segments only.
 // Does NOT flush active memory, breaking SearchFlush <-> SearchCompact recursion.
+// Preserves disk docs superseded by unflushed active replacements until the replacement is durable.
 func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
-    if !g_srch.has_dir || g_srch.seg_count <= 1 { return }
+    if !g_srch.has_dir || g_srch.seg_count == 0 { return }
+    if g_srch.seg_count == 1 {
+        var hasDroppable = false
+        for d in 0..(g_srch.doc_next_id as usize) {
+            if g_srch.doc_live[d] == 2 && (g_srch.doc_on_disk[d] & 1) != 0 && g_srch.doc_superseded_by_act[d] == 0 {
+                hasDroppable = true
+                break
+            }
+        }
+        if !hasDroppable { return }
+    }
 
     let nSegs = g_srch.seg_count
     let newSegId = g_srch.next_seg_id
@@ -690,6 +762,12 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     let fpl = segPath(fpath[..], fname[0..fnl])
     let pathStr = fpath[0..fpl].as_str()
     let fd = fs.open_rw(pathStr)?
+    var fdOpen = true
+    var published = false
+    defer {
+        if fdOpen { fs.close(fd) }
+        if !published { fs.unlink(pathStr) }
+    }
     fs.truncate(fd, 0)?
     var w: SegWriter
     w.fd = fd
@@ -697,25 +775,42 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     swWrite(&mut w, hdr[..])?
     let postBase = swPos(&w)
 
-    // Also write side temp files for term/tri dirs so we use O(1) RAM regardless of term count.
+    // Side temp files for term/tri dirs so we use O(1) RAM regardless of term count.
     var tdPath: [1200]u8
     var tsPath: [1200]u8
     var rdPath: [1200]u8
     let tdl = segPath(tdPath[..], b"compact_td.tmp")
     let tsl = segPath(tsPath[..], b"compact_ts.tmp")
     let rdl = segPath(rdPath[..], b"compact_rd.tmp")
-    let tdFd = fs.open_rw(tdPath[0..tdl].as_str())?
-    let tsFd = fs.open_rw(tsPath[0..tsl].as_str())?
-    let rdFd = fs.open_rw(rdPath[0..rdl].as_str())?
-    defer fs.close(tdFd)
-    defer fs.close(tsFd)
-    defer fs.close(rdFd)
+    let tdStr = tdPath[0..tdl].as_str()
+    let tsStr = tsPath[0..tsl].as_str()
+    let rdStr = rdPath[0..rdl].as_str()
+    let tdFd = fs.open_rw(tdStr)?
+    defer {
+        fs.close(tdFd)
+        fs.unlink(tdStr)
+    }
+    let tsFd = fs.open_rw(tsStr)?
+    defer {
+        fs.close(tsFd)
+        fs.unlink(tsStr)
+    }
+    let rdFd = fs.open_rw(rdStr)?
+    defer {
+        fs.close(rdFd)
+        fs.unlink(rdStr)
+    }
     fs.truncate(tdFd, 0)?
     fs.truncate(tsFd, 0)?
     fs.truncate(rdFd, 0)?
     var tdw: SegWriter; tdw.fd = tdFd
     var tsw: SegWriter; tsw.fd = tsFd
     var rdw: SegWriter; rdw.fd = rdFd
+
+    // Clear staging bit (bit 1) of doc_on_disk.
+    for d in 0..(g_srch.doc_next_id as usize) {
+        g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] & 1
+    }
 
     // 1. K-way merge term dictionaries
     var tCur: [64]usize
@@ -781,7 +876,7 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
             let ps = matchSegs[pm]
             let pdata = g_srch.segs[ps].data
             let tf = curTf[pm]
-            let live = (pickDoc as usize) < SRC_MAX_DOCS && g_srch.doc_live[pickDoc as usize] == 1
+            let live = srchKeepDocInDiskCompact(pickDoc as usize)
             if live {
                 swPutVarint(&mut w, pickDoc - prevDoc)?
                 prevDoc = pickDoc
@@ -869,7 +964,7 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
             let pm = pick as usize
             let ps = matchSegs[pm]
             let pdata = g_srch.segs[ps].data
-            if (pickDoc as usize) < SRC_MAX_DOCS && g_srch.doc_live[pickDoc as usize] == 1 {
+            if srchKeepDocInDiskCompact(pickDoc as usize) {
                 if !hasPrev || pickDoc != prevDoc {
                     swPutVarint(&mut w, pickDoc - prevDoc)?
                     prevDoc = pickDoc
@@ -914,8 +1009,12 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     let textBase = swPos(&w)
     var ddPath: [1200]u8
     let ddl = segPath(ddPath[..], b"compact_dd.tmp")
-    let ddFd = fs.open_rw(ddPath[0..ddl].as_str())?
-    defer fs.close(ddFd)
+    let ddStr = ddPath[0..ddl].as_str()
+    let ddFd = fs.open_rw(ddStr)?
+    defer {
+        fs.close(ddFd)
+        fs.unlink(ddStr)
+    }
     fs.truncate(ddFd, 0)?
     var ddw: SegWriter; ddw.fd = ddFd
     var dCur: [64]usize
@@ -935,7 +1034,7 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         let data = g_srch.segs[s].data
         let ent = (g_srch.segs[s].docDirOff as usize) + dCur[s] * 24
         dCur[s] += 1
-        if (pickDoc as usize) < SRC_MAX_DOCS && g_srch.doc_live[pickDoc as usize] == 1 {
+        if srchKeepDocInDiskCompact(pickDoc as usize) {
             let dlen = wire.WireGetU32LE(data, ent + 4)
             let extId = wire.WireGetU64LE(data, ent + 8)
             let trel = wire.WireGetU32LE(data, ent + 16) as usize
@@ -947,6 +1046,7 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
             swPutU64(&mut ddw, extId)?
             swPutU32(&mut ddw, textRelCur)?
             swPutU32(&mut ddw, tlen)?
+            g_srch.doc_on_disk[pickDoc as usize] = g_srch.doc_on_disk[pickDoc as usize] | 2
             textRelCur += tlen
             liveDocsOut += 1
         }
@@ -997,7 +1097,7 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     wire.WirePutU64LE(hdr[..], 40, termStrBase)
     wire.WirePutU64LE(hdr[..], 48, textBase)
     wire.WirePutU64LE(hdr[..], 56, postBase)
-    let _hw = fs.pwrite(fd, 0, hdr[..])?
+    pwriteAll(fd, 0, hdr[..])?
     var crc: u32 = 0
     rp = 0
     while rp < w.pos {
@@ -1010,24 +1110,34 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     }
     var crcB: [4]u8
     wire.WirePutU32LE(crcB[..], 0, crc)
-    let _cw = fs.pwrite(fd, w.pos, crcB[..])?
+    pwriteAll(fd, w.pos, crcB[..])?
     fs.fsync(fd)?
     fs.close(fd)
+    fdOpen = false
 
-    // Unlink temp files
-    fs.unlink(tdPath[0..tdl].as_str())
-    fs.unlink(tsPath[0..tsl].as_str())
-    fs.unlink(rdPath[0..rdl].as_str())
-    fs.unlink(ddPath[0..ddl].as_str())
-
-    // Swap segments atomically via manifest.dsm
+    // Map new segment and publish manifest BEFORE swapping out old segments.
+    // Omit pending-replacement tombstones so superseded durable docs remain live on crash before active flush.
     var newSeg: DiskSeg
     segMapFile(pathStr, newSegId, &mut newSeg)?
-    for s in 0..nSegs { segUnmap(&mut g_srch.segs[s]) }
+    let savedSeg0 = g_srch.segs[0]
     g_srch.segs[0] = newSeg
+    let manRes = saveManifestWith(1, false, true)
+    if manRes.err != 0 {
+        segUnmap(&mut g_srch.segs[0])
+        g_srch.segs[0] = savedSeg0
+        manRes?
+    }
+    published = true
+
+    // Commit point reached: swap segment table, shift doc_on_disk bit 1 -> bit 0, and unlink old segments.
+    var saved0Mut = savedSeg0
+    segUnmap(&mut saved0Mut)
+    for s in 1..nSegs { segUnmap(&mut g_srch.segs[s]) }
     g_srch.seg_count = 1
     g_srch.total_disk_terms = outTerms as usize
-    saveManifest()?
+    for d in 0..(g_srch.doc_next_id as usize) {
+        g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] >> 1
+    }
     for s in 0..nSegs {
         var oname: [64]u8
         let onl = segFileName(oldIds[s], oname[..])
@@ -1103,6 +1213,7 @@ func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
                 let extId = wire.WireGetU64LE(data, ent + 8)
                 if g_srch.doc_live[d] == 0 {
                     g_srch.doc_live[d] = 1
+                    g_srch.doc_on_disk[d] = 1
                     g_srch.doc_len[d] = dlen
                     g_srch.doc_ext_id[d] = extId
                     let slot = srchHashU64(extId, SRC_EXT_HASH - 1)

@@ -53,6 +53,10 @@ func triSeenInsert(key: u32, gen: u32) -> i32 {
 func triIndexDoc(docId: u32, normBytes: []u8, savedTriCount: usize) -> bool {
     if normBytes.len < 3 { return true }
     g_srch.tri_seen_gen += 1
+    if g_srch.tri_seen_gen == 0 {
+        for k in 0..65536 { g_srch.tri_seen_mark[k] = 0 }
+        g_srch.tri_seen_gen = 1
+    }
     let gen = g_srch.tri_seen_gen
     var i: usize = 0
     while i + 3 <= normBytes.len {

@@ -26,9 +26,7 @@ func testUniqueDir(mut buf: []mut u8, tag: []u8) -> str uses /env:ro, /clock:ro 
     return buf[0..p].as_str()
 }
 
-func testFillHighDiversity32K(seed: u64, marker: []u8, mut dst: []mut u8) -> usize {
-    // 32 KiB deterministic high-diversity alphanumeric text with spaced words and a unique marker.
-    let target: usize = 32768
+func testFillHighDiversity(seed: u64, target: usize, marker: []u8, mut dst: []mut u8) -> usize {
     var state = seed * 6364136223846793005u64 + 1442695040888963407u64
     var p: usize = 0
     var wordLen: usize = 0
@@ -129,6 +127,8 @@ var testBigDocA: [32768]u8
 
 var testBigDocB: [32768]u8
 
+var testRetryDoc12K: [12288]u8
+
 var testExpandDoc: [44000]u8
 
 func testWrite32K(dir: str, nA: usize, nB: usize) -> void ! (SearchErr | Errno) uses /fs:rw {
@@ -160,14 +160,14 @@ func testReopen32K(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
 test "32k high diversity docs survive flush compact and reopen" {
     var pathBuf: [512]u8
     let dir = testUniqueDir(pathBuf[..], b"32k")
-    let nA = testFillHighDiversity32K(101, b"HighDivMarkerAlpha needle_32k_alpha", testBigDocA[..])
-    let nB = testFillHighDiversity32K(202, b"HighDivMarkerBeta needle_32k_beta", testBigDocB[..])
+    let nA = testFillHighDiversity(101, 32768, b"HighDivMarkerAlpha needle_32k_alpha", testBigDocA[..])
+    let nB = testFillHighDiversity(202, 32768, b"HighDivMarkerBeta needle_32k_beta", testBigDocB[..])
     assert(nA == 32768 && nB == 32768)
     testWrite32K(dir, nA, nB)?
     testReopen32K(dir)?
 }
 
-test "capacity exhaustion rolls back cleanly and preserves existing docs" {
+test "capacity exhaustion rolls back cleanly across all limits and preserves existing docs" {
     var ids: [16]u64
     var scores: [16]f32
     var txtOut: [256]u8
@@ -207,7 +207,34 @@ test "capacity exhaustion rolls back cleanly and preserves existing docs" {
     let got100 = SearchGetDocText(100, txtOut[..])
     assert(got100 == 30 && text.Equal(txtOut[0..got100], b"sharedterm original_keep_alpha"))
     g_srch.term_count = preTermCount
-    // 2. Exhaust SRC_MAX_POSTS mid-document.
+    // 2. Exhaust SRC_TERM_POOL mid-document.
+    g_srch.term_used = SRC_TERM_POOL - 4
+    assert(SearchIndexDocMem(100, b"sharedterm pool_exhausted_token") < 0)
+    assert(g_srch.term_used == SRC_TERM_POOL - 4)
+    assert(g_srch.term_count == preTermCount)
+    assert(g_srch.post_used == prePostUsed)
+    assert(g_srch.pos_used == prePosUsed)
+    assert(g_srch.act_doc_count == preActDocs)
+    assert(g_srch.doc_next_id == preDocNext)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.term_used = preTermUsed
+    // 3. Exhaust SRC_ACTIVE_DOCS.
+    g_srch.act_doc_count = SRC_ACTIVE_DOCS
+    assert(SearchIndexDocMem(100, b"sharedterm act_docs_full") < 0)
+    assert(g_srch.act_doc_count == SRC_ACTIVE_DOCS)
+    assert(g_srch.doc_next_id == preDocNext)
+    assert(g_srch.live_docs == preLive)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.act_doc_count = preActDocs
+    // 4. Exhaust SRC_ACTIVE_TEXT_CAP.
+    g_srch.act_text_used = SRC_ACTIVE_TEXT_CAP - 4
+    assert(SearchIndexDocMem(100, b"sharedterm act_text_full") < 0)
+    assert(g_srch.act_text_used == SRC_ACTIVE_TEXT_CAP - 4)
+    assert(g_srch.doc_next_id == preDocNext)
+    assert(g_srch.live_docs == preLive)
+    assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
+    g_srch.act_text_used = preActText
+    // 5. Exhaust SRC_MAX_POSTS mid-document.
     g_srch.post_used = SRC_MAX_POSTS - 1
     assert(SearchIndexDocMem(100, b"sharedterm update_post_exhausted") < 0)
     assert(g_srch.post_used == SRC_MAX_POSTS - 1)
@@ -218,7 +245,7 @@ test "capacity exhaustion rolls back cleanly and preserves existing docs" {
     assert(g_srch.live_docs == preLive)
     assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
     g_srch.post_used = prePostUsed
-    // 3. Exhaust SRC_MAX_POS mid-document.
+    // 6. Exhaust SRC_MAX_POS mid-document.
     g_srch.pos_used = SRC_MAX_POS - 1
     assert(SearchIndexDocMem(100, b"sharedterm update_pos_exhausted") < 0)
     assert(g_srch.pos_used == SRC_MAX_POS - 1)
@@ -226,7 +253,7 @@ test "capacity exhaustion rolls back cleanly and preserves existing docs" {
     assert(g_srch.term_count == preTermCount)
     assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
     g_srch.pos_used = prePosUsed
-    // 4. Exhaust SRC_MAX_TRIS after all terms succeeded (verifies cross-phase rollback!).
+    // 7. Exhaust SRC_MAX_TRIS after all terms succeeded (verifies cross-phase rollback!).
     g_srch.tri_count = SRC_MAX_TRIS
     assert(SearchIndexDocMem(100, b"sharedterm newterm_tri_exhausted") < 0)
     assert(g_srch.tri_count == SRC_MAX_TRIS)
@@ -245,7 +272,7 @@ test "capacity exhaustion rolls back cleanly and preserves existing docs" {
     assert(SearchBm25(b"original_keep_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 100)
     assert(SearchSubstring(b"keep_alpha", false, 10, ids[..], scores[..]) == 1 && ids[0] == 100)
     g_srch.tri_count = preTriCount
-    // 5. Exhaust SRC_MAX_TRI_POSTS after all terms succeeded.
+    // 8. Exhaust SRC_MAX_TRI_POSTS after all terms succeeded.
     g_srch.tri_post_used = SRC_MAX_TRI_POSTS - 1
     assert(SearchIndexDocMem(100, b"sharedterm newterm_tripost_full") < 0)
     assert(g_srch.tri_post_used == SRC_MAX_TRI_POSTS - 1)
@@ -256,18 +283,32 @@ test "capacity exhaustion rolls back cleanly and preserves existing docs" {
     g_srch.tri_post_used = preTriPostUsed
 }
 
-test "persistent index retries once after flush on active capacity failure" {
+func testIsFull(r: i32 ! (SearchErr | Errno)) -> bool {
+    return match r {
+        SearchErr.Full => true,
+        _ => false,
+    }
+}
+
+test "persistent index triggers genuine reactive rollback and retry below 85 percent watermark" {
     var pathBuf: [512]u8
     let dir = testUniqueDir(pathBuf[..], b"retry")
     var ids: [16]u64
     var scores: [16]f32
+    let n12 = testFillHighDiversity(303, 12288, b"retry_doc_marker beta", testRetryDoc12K[..])
+    assert(n12 == 12288)
     SearchOpen(dir)?
     defer SearchClose()
     SearchSetCodeMode(true)
-    assert(SearchIndexDoc(1, b"surviving_before_retry alpha") >= 0)
-    // Simulate full active trigram table: SearchIndexDoc flushes and indexes cleanly.
-    g_srch.tri_count = SRC_MAX_TRIS
-    assert(SearchIndexDoc(2, b"retry_doc_marker beta") >= 0)
+    assert(SearchIndexDocChecked(1, b"surviving_before_retry alpha")? >= 0)
+    // Set tri_count just BELOW proactive 85% flush watermark (55705).
+    // The 12 KiB high-diversity doc needs >9831 new trigrams, so the first attempt
+    // genuinely fails inside triIndexDoc, rolls back, triggers reactive SearchFlush+SearchCompact,
+    // and succeeds on the empty active buffer!
+    g_srch.tri_count = (SRC_MAX_TRIS * 85) / 100 - 1
+    assert(!srchNeedFlush())
+    assert(SearchIndexDocChecked(2, testRetryDoc12K[0..n12])? >= 0)
+    assert(SearchSegmentCount() == 1)
     assert(SearchLiveDocs() == 2)
     assert(SearchBm25(b"surviving_before_retry", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
     assert(SearchBm25(b"retry_doc_marker", 10, ids[..], scores[..]) == 1 && ids[0] == 2)
@@ -279,8 +320,8 @@ test "persistent index retries once after flush on active capacity failure" {
         p += 2
     }
     assert(p == 44000)
-    // 22000 * 3 = 66000 > 65536 norm_buf -> must fail closed and preserve doc 1 & 2!
-    assert(SearchIndexDoc(1, testExpandDoc[0..p]) < 0)
+    let over = SearchIndexDocChecked(1, testExpandDoc[0..p])
+    assert(testIsFull(over))
     assert(SearchLiveDocs() == 2)
     assert(SearchBm25(b"surviving_before_retry", 10, ids[..], scores[..]) == 1 && ids[0] == 1)
 }

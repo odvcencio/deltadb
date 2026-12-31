@@ -22,7 +22,6 @@ func testWrite70Flushes(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
         assert(SearchIndexDoc(i as u64, docBuf[0..p]) >= 0)
         SearchFlush()?
     }
-    // Delete one pre-compaction doc (10) and one post-compaction doc (65).
     assert(SearchDeleteDoc(10))
     assert(SearchDeleteDoc(65))
     assert(SearchLiveDocs() == 68)
@@ -58,17 +57,82 @@ test "70 flushes compact cleanly without mutual recursion and survive reopen" {
     testReopen70Flushes(dir)?
 }
 
-func testWriteMultiSeg(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
-    var ids: [16]u64
-    var scores: [16]f32
+func testStageSupersededAt64Segs(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
     var dig: [16]u8
-    var docBuf: [512]u8
+    var docBuf: [128]u8
     SearchOpen(dir)?
     defer SearchClose()
     SearchSetCodeMode(true)
-    for d in 0..300 {
+    for i in 0..64 {
+        var p = text.Put(docBuf[..], 0, b"segdoc_")
+        p = text.Put(docBuf[..], p, text.FormatU64(i as u64, dig[..]) ?? b"0")
+        if i == 20 {
+            p = text.Put(docBuf[..], p, b" old_durable_version_alpha")
+        }
+        assert(SearchIndexDoc(i as u64, docBuf[0..p]) >= 0)
+        SearchFlush()?
+    }
+    assert(SearchSegmentCount() == 64)
+    // Replace durable doc 20 in active memory (unflushed!).
+    assert(SearchIndexDoc(20, b"segdoc_20 new_unflushed_replacement_beta") >= 0)
+    // Run the disk-only compaction step that SearchFlush() runs at seg_count == 64.
+    searchCompactDiskOnly()?
+    assert(SearchSegmentCount() == 1)
+}
+
+func testVerifyOldDurableSurvivedCrash(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [16]u64
+    var scores: [16]f32
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    // Crash before active flush MUST still have old_durable_version_alpha live!
+    assert(SearchLiveDocs() == 64)
+    assert(SearchBm25(b"old_durable_version_alpha", 10, ids[..], scores[..]) == 1 && ids[0] == 20)
+    assert(SearchBm25(b"new_unflushed_replacement_beta", 10, ids[..], scores[..]) == 0)
+    // Now perform the full replacement + flush + compact.
+    assert(SearchIndexDoc(20, b"segdoc_20 new_unflushed_replacement_beta") >= 0)
+    SearchFlush()?
+    SearchCompact()?
+}
+
+func testVerifyNewReplacementAndZeroTombs(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [16]u64
+    var scores: [16]f32
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    assert(SearchLiveDocs() == 64)
+    assert(SearchBm25(b"old_durable_version_alpha", 10, ids[..], scores[..]) == 0)
+    assert(SearchBm25(b"new_unflushed_replacement_beta", 10, ids[..], scores[..]) == 1 && ids[0] == 20)
+    // Verify obsolete tombstone was pruned from manifest.dsm (header 16 + 1 seg 4 + tombs_cnt 4 + crc 4 = 28 B).
+    var mp: [600]u8
+    let ml = segPath(mp[..], b"manifest.dsm")
+    let fd = fs.open_ro(mp[0..ml].as_str())?
+    defer fs.close(fd)
+    assert(fs.fsize(fd)? == 28)
+}
+
+test "compaction preserves disk version superseded by unflushed active replacement" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"superseded")
+    testStageSupersededAt64Segs(dir)?
+    testVerifyOldDurableSurvivedCrash(dir)?
+    testVerifyNewReplacementAndZeroTombs(dir)?
+}
+
+func testWrite40KAndVerifyMixed(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [64]u64
+    var scores: [64]f32
+    var dig: [16]u8
+    var docBuf: [1024]u8
+    SearchOpen(dir)?
+    defer SearchClose()
+    SearchSetCodeMode(true)
+    let nDocs: usize = 2000
+    for d in 0..nDocs {
         var p: usize = 0
-        for j in 0..8 {
+        for j in 0..22 {
             if j > 0 {
                 p = text.Put(docBuf[..], p, b" ")
             }
@@ -77,47 +141,81 @@ func testWriteMultiSeg(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
             p = text.Put(docBuf[..], p, b"w")
             p = text.Put(docBuf[..], p, text.FormatU64(j as u64, dig[..]) ?? b"0")
         }
-        if d == 77 {
+        if d == 777 {
             p = text.Put(docBuf[..], p, b" quantum phoenix engine needlephrase")
         }
-        if d == 155 {
+        if d == 1555 {
             p = text.Put(docBuf[..], p, b" quantum deleted phoenix record")
         }
-        if d == 288 {
+        if d == 1888 {
             p = text.Put(docBuf[..], p, b" regex_marker_42 special")
         }
         assert(SearchIndexDoc(d as u64, docBuf[0..p]) >= 0)
-        if d == 99 || d == 199 || d == 260 {
+        if d == 600 || d == 1200 || d == 1700 {
             SearchFlush()?
         }
     }
-    assert(SearchTotalTerms() >= 2400)
+    assert(SearchTotalTerms() >= 40000)
     assert(SearchSegmentCount() >= 3)
-    assert(SearchDeleteDoc(155))
-    assert(SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 77)
+    assert(SearchDeleteDoc(1555))
+    // All 5 pre-compaction mixed active/disk assertions restored from tests/native_search/main.kd.
+    assert(SearchBm25(b"tok777w15", 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(SearchPhrase(b"quantum phoenix engine", 0, 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(SearchSubstring(b"marker_42", false, 10, ids[..], scores[..]) == 1 && ids[0] == 1888)
+    assert(SearchRegex(b"regex_marker_[0-9]+", false, 10, ids[..], scores[..]) == 1 && ids[0] == 1888)
+    assert(SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 777)
     SearchCompact()?
     assert(SearchSegmentCount() == 1)
 }
 
-func testReopenMultiSeg(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
-    var ids: [16]u64
-    var scores: [16]f32
+func testReopen40K(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    var ids: [64]u64
+    var scores: [64]f32
     SearchOpen(dir)?
     defer SearchClose()
     SearchSetCodeMode(true)
     assert(SearchSegmentCount() == 1)
-    assert(SearchLiveDocs() == 299)
-    assert(SearchBm25(b"tok299w7", 10, ids[..], scores[..]) == 1 && ids[0] == 299)
-    assert(SearchBm25(b"tok77w0", 10, ids[..], scores[..]) == 1 && ids[0] == 77)
-    assert(SearchPhrase(b"quantum phoenix engine", 0, 10, ids[..], scores[..]) == 1 && ids[0] == 77)
-    assert(SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 77)
-    assert(SearchSubstring(b"marker_42", false, 10, ids[..], scores[..]) == 1 && ids[0] == 288)
-    assert(SearchRegex(b"regex_marker_[0-9]+", false, 10, ids[..], scores[..]) == 1 && ids[0] == 288)
+    assert(SearchLiveDocs() == 1999)
+    assert(SearchTotalTerms() >= 40000)
+    assert(SearchBm25(b"tok1999w21", 10, ids[..], scores[..]) == 1 && ids[0] == 1999)
+    assert(SearchBm25(b"tok777w0", 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(SearchPhrase(b"quantum phoenix engine", 0, 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(SearchBm25(b"phoenix", 10, ids[..], scores[..]) == 1 && ids[0] == 777)
+    assert(SearchSubstring(b"marker_42", false, 10, ids[..], scores[..]) == 1 && ids[0] == 1888)
+    assert(SearchRegex(b"regex_marker_[0-9]+", false, 10, ids[..], scores[..]) == 1 && ids[0] == 1888)
 }
 
-test "multi segment flush compaction and cold reopen preserve phrase and regex" {
+test "40k distinct terms mixed active and disk queries before and after compaction" {
     var pathBuf: [512]u8
-    let dir = testUniqueDir(pathBuf[..], b"multiseg")
-    testWriteMultiSeg(dir)?
-    testReopenMultiSeg(dir)?
+    let dir = testUniqueDir(pathBuf[..], b"40k")
+    testWrite40KAndVerifyMixed(dir)?
+    testReopen40K(dir)?
+}
+
+func testWrite16500Tombstones(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    SearchOpen(dir)?
+    defer SearchClose()
+    for i in 0..16500 {
+        assert(SearchIndexDoc(i as u64, b"tomb") >= 0)
+    }
+    SearchFlush()?
+    for i in 0..16500 {
+        assert(SearchDeleteDoc(i as u64))
+    }
+    SearchCompact()?
+    var mp: [600]u8
+    let ml = segPath(mp[..], b"manifest.dsm")
+    let fd = fs.open_ro(mp[0..ml].as_str())?
+    defer fs.close(fd)
+    // 0 tombstones serialized -> manifest is exactly 28 bytes (well under 65536 B!).
+    assert(fs.fsize(fd)? == 28)
+}
+
+test "compaction prunes 16500 tombstones so manifest stays reopenable" {
+    var pathBuf: [512]u8
+    let dir = testUniqueDir(pathBuf[..], b"tombs")
+    testWrite16500Tombstones(dir)?
+    SearchOpen(dir)?
+    defer SearchClose()
+    assert(SearchLiveDocs() == 0)
 }

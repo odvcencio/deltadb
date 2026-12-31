@@ -525,7 +525,6 @@ kuda verify --protocol tests/strategies.protocol sql
 kuda test ./storage
 kuda test ./cmd/deltadbd
 kuda test ./sql
-kuda test ./sql
 kuda run bench/aggregate
 ```
 
@@ -705,7 +704,9 @@ Run from the project root. Each program exits with zero on success.
 kuda build -o ./frames ./examples/frames && ./frames
 kuda build -o ./transactions ./examples/transactions && ./transactions
 kuda build -o ./churn ./examples/churn && ./churn
-kuda test ./storage ./wire ./client
+kuda test ./storage
+kuda test ./wire
+kuda test ./client
 ```
 
 ### Compare covering aggregates with an MVCC scan
@@ -717,10 +718,10 @@ changes the table invalidates the projection. `SUM` and `COUNT` can scan eight
 amounts at a time. Joins, historical reads, grouping and filters on other
 columns still use the general query path.
 
-Build the example with a self-hosted Kuda compiler that supports native
-vectors. It checks the covering path against the multi-version concurrency
-control (MVCC) scan, then prints times and checksums for 10,000 queries at
-each of four table sizes.
+Build the benchmark with a self-hosted Kuda compiler that supports native
+vectors. It prints times and checksums for 10,000 queries at each of four
+table sizes. Correctness comparison against the MVCC scan lives in
+`sql/aggregate_test.kd`.
 
 ```sh
 kuda build -o ./aggregate bench/aggregate && ./aggregate

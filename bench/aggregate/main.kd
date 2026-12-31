@@ -24,7 +24,7 @@ func main() uses /clock:ro, /io/stdout:wo {
     var q: sql.QirQuery
     assert(sql.DsqlParse(b"select sum(amount) from orders cover where amount >= 320", &mut q) == 0)
     q.cache_ttl_ms = 0
-    timed(q, 65)
+    timed(q, 64)
     sql.QirReset()
     var filled: usize
     let sizes: [13]usize = [1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 257, 511, 1024]
