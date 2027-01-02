@@ -1,7 +1,7 @@
 [package]
 name = "deltadb"
 module = "github.com/odvcencio/deltadb"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2026"
 
 [targets]
