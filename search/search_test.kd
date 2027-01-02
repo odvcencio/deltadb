@@ -306,7 +306,7 @@ test "persistent index triggers genuine reactive rollback and retry below 85 per
     // genuinely fails inside triIndexDoc, rolls back, triggers reactive SearchFlush+SearchCompact,
     // and succeeds on the empty active buffer!
     g_srch.tri_count = (SRC_MAX_TRIS * 85) / 100 - 1
-    assert(!srchNeedFlush())
+    assert(!g_srch.srchNeedFlush())
     assert(SearchIndexDocChecked(2, testRetryDoc12K[0..n12])? >= 0)
     assert(SearchSegmentCount() == 1)
     assert(SearchLiveDocs() == 2)

@@ -21,9 +21,15 @@ enum EmbedErr {
     NotFound,
     Full,
     Corrupt,
+    Busy,
+    Lagged,
 }
 
 struct Db {
+    extra: []mut Engine,
+    log: []mut ChangeLog,
+    slot: usize,
+    epoch: i64,
     open: bool,
     persistent: bool,
     dirBuf: [1024]u8,
@@ -34,14 +40,21 @@ struct Db {
 var embSnap: [8388608]u8
 
 func embCopy(mut dst: []mut u8, off: usize, src: []u8) -> usize {
-    if off > dst.len || src.len > dst.len - off { return 0 }
-    for i in 0..src.len { dst[off + i] = src[i] }
+    if off > dst.len || src.len > dst.len - off {
+        return 0
+    }
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
     return src.len
 }
 
 func embPath(db: &Db, name: []u8, mut dst: []mut u8) -> usize {
     var p = embCopy(dst, 0, db.dirBuf[0..db.dirLen])
-    if p > 0 && p < dst.len { dst[p] = 47; p += 1 }
+    if p > 0 && p < dst.len {
+        dst[p] = 47
+        p += 1
+    }
     p += embCopy(dst, p, name)
     return p
 }
@@ -57,7 +70,9 @@ func embAtomicWrite(db: &Db, tmpName: []u8, finalName: []u8, data: []u8) -> void
     var off: usize = 0
     while off < data.len {
         let nw = fs.pwrite(fd, off as u64, data[off..data.len])?
-        if nw == 0 { fail EmbedErr.Full }
+        if nw == 0 {
+            fail EmbedErr.Full
+        }
         off += nw
     }
     fs.fsync(fd)?
@@ -69,257 +84,547 @@ func embReadFile(db: &Db, name: []u8, mut dst: []mut u8) -> usize ! (EmbedErr | 
     var fp: [1200]u8
     let fl = embPath(db, name, fp[..])
     let opened = fs.open_ro(fp[0..fl].as_str())
-    if opened.err == 2 { return 0 }
+    if opened.err == 2 {
+        return 0
+    }
     let fd = opened?
     defer fs.close(fd)
     let sz = fs.fsize(fd)? as usize
-    if sz == 0 { return 0 }
-    if sz > dst.len { fail EmbedErr.Corrupt }
+    if sz == 0 {
+        return 0
+    }
+    if sz > dst.len {
+        fail EmbedErr.Corrupt
+    }
     var off: usize = 0
     while off < sz {
         let nr = fs.pread(fd, off as u64, dst[off..sz])?
-        if nr == 0 { fail EmbedErr.Corrupt }
+        if nr == 0 {
+            fail EmbedErr.Corrupt
+        }
         off += nr
     }
     return sz
 }
 
-func embEnsureKvTable() -> i32 {
-    let existing = storage.TblFind(b"_emb_kv")
-    if existing >= 0 { return existing }
-    let tid = storage.TblCreate(b"_emb_kv", false)
-    if tid < 0 { return -1 }
-    if storage.TblAddCol(tid, b"k", storage.COL_TEXT, true) < 0 { return -1 }
-    if storage.TblAddCol(tid, b"v", storage.COL_TEXT, false) < 0 { return -1 }
+func (db: &Db) ensureKvTable() -> i32 {
+    let t = db.tables()
+    let existing = storage.TblFindIn(t, b"_emb_kv")
+    if existing >= 0 {
+        return existing
+    }
+    let tid = storage.TblCreateIn(t, b"_emb_kv", false)
+    if tid < 0 {
+        return -1
+    }
+    if storage.TblAddColIn(t, tid, b"k", storage.COL_TEXT, true) < 0 {
+        return -1
+    }
+    if storage.TblAddColIn(t, tid, b"v", storage.COL_TEXT, false) < 0 {
+        return -1
+    }
     return tid
 }
 
-// Open a pure in-memory embedded DeltaDB instance (zero filesystem capability).
-func OpenMemory() -> Db {
-    storage.TblReset()
-    vector.VecReset()
-    search.SearchReset()
-    var db: Db
-    db.open = true
-    db.persistent = false
-    db.kvTid = embEnsureKvTable()
+func (db: &Db) resetEngines() {
+    var fresh: ChangeLog
+    db.log[0] = fresh
+    storage.TblResetIn(db.tables())
+    db.vectors().VecReset()
+    db.docs().SearchReset()
+    db.docs().SearchSetCodeMode(false)
+}
+
+// TryOpenMemory reports Busy instead of disturbing a live owner.
+func TryOpenMemory() -> Db ! EmbedErr {
+    var db = reserve(b"")?
+    db.resetEngines()
+    db.kvTid = db.ensureKvTable()
+    if db.kvTid < 0 {
+        db.retire()
+        fail EmbedErr.TableErr
+    }
+    db.release()
     return db
 }
 
-// Open (or create) a persistent local DeltaDB directory without deltadbd, net, or Raft.
-func Open(dir: str) -> Db ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
-    let d = str.as_bytes(dir)
-    if d.len == 0 || d.len > 900 { fail EmbedErr.BadPath }
-    fs.mkdir_all(dir)?
-    storage.TblReset()
-    vector.VecReset()
-    search.SearchReset()
-
-    var db: Db
-    db.open = true
-    db.persistent = true
-    db.dirLen = embCopy(db.dirBuf[..], 0, d)
-
-    let tBytes = embReadFile(&db, b"tables.snap", embSnap[..])?
-    if tBytes > 0 {
-        if storage.TblSnapshotDecode(embSnap[0..tBytes]) != storage.TBL_OK {
-            fail EmbedErr.Corrupt
-        }
+// Preserve the original return type. A closed result means no slot was
+// available. New callers should prefer TryOpenMemory for error reporting.
+func OpenMemory() -> Db {
+    let created = TryOpenMemory()
+    if created.err == 0 {
+        return created.val
     }
-    let vBytes = embReadFile(&db, b"vectors.snap", embSnap[..])?
-    if vBytes > 0 {
-        if vector.VecDecodeSnapshot(embSnap[0..vBytes]) < 0 {
-            fail EmbedErr.Corrupt
-        }
+    var closed: Db
+    return closed
+}
+
+func (db: &mut Db) restore() -> void ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    fs.mkdir_all(db.dirBuf[0..db.dirLen].as_str())?
+    db.resetEngines()
+    let scratch = db.scratch()
+    let tBytes = embReadFile(db, b"tables.snap", scratch)?
+    if tBytes > 0 && storage.TblSnapshotDecodeIn(db.tables(), scratch[0..tBytes]) != storage.TBL_OK {
+        fail EmbedErr.Corrupt
+    }
+    let vBytes = embReadFile(db, b"vectors.snap", scratch)?
+    if vBytes > 0 && db.vectors().VecDecodeSnapshot(scratch[0..vBytes]) < 0 {
+        fail EmbedErr.Corrupt
     }
     var sp: [1200]u8
-    let sl = embPath(&db, b"search", sp[..])
-    search.SearchOpen(sp[0..sl].as_str())?
-    db.kvTid = embEnsureKvTable()
+    let sl = embPath(db, b"search", sp[..])
+    db.docs().SearchOpen(sp[0..sl].as_str())?
+    db.kvTid = db.ensureKvTable()
+    if db.kvTid < 0 {
+        fail EmbedErr.TableErr
+    }
+}
+
+// Open or create a directory. Reject simultaneous opens of the same path.
+func Open(dir: str) -> Db ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    let d = str.as_bytes(dir)
+    if d.len == 0 || d.len > 900 {
+        fail EmbedErr.BadPath
+    }
+    var db = reserve(d)?
+    let restored = db.restore()
+    if restored.err != 0 {
+        db.docs().SearchClose()
+        db.retire()
+        restored?
+    }
+    db.release()
     return db
 }
 
-// Persist tables, KV, vectors, and search segments durably to disk.
 func Checkpoint(db: &mut Db) -> void ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
-    if !db.open { fail EmbedErr.NotOpen }
-    if !db.persistent { return }
-    let tLen = storage.TblSnapshotEncode(embSnap[..])
-    if tLen == 0 { fail EmbedErr.Full }
-    embAtomicWrite(db, b"tables.tmp", b"tables.snap", embSnap[0..tLen])?
-    let vLen = vector.VecEncodeSnapshot(embSnap[..])
-    if vLen == 0 { fail EmbedErr.Full }
-    embAtomicWrite(db, b"vectors.tmp", b"vectors.snap", embSnap[0..vLen])?
-    search.SearchFlush()?
-    search.SearchSaveManifest()?
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    db.checkpointLocked()?
+}
+
+func (db: &Db) checkpointLocked() -> void ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    if !db.persistent {
+        db.commitQueries()
+        return
+    }
+    let scratch = db.scratch()
+    let tLen = storage.TblSnapshotEncodeIn(db.tables(), scratch)
+    if tLen == 0 {
+        fail EmbedErr.Full
+    }
+    embAtomicWrite(db, b"tables.tmp", b"tables.snap", scratch[0..tLen])?
+    let vLen = db.vectors().VecEncodeSnapshot(scratch)
+    if vLen == 0 {
+        fail EmbedErr.Full
+    }
+    embAtomicWrite(db, b"vectors.tmp", b"vectors.snap", scratch[0..vLen])?
+    db.docs().SearchFlush()?
+    db.docs().SearchSaveManifest()?
+    db.commitQueries()
 }
 
 func Close(db: &mut Db) uses /fs:rw {
-    if !db.open { return }
-    search.SearchClose()
-    db.open = false
-}
-
-// ── KV API ───────────────────────────────────────────────────────────────────
-
-func Put(db: &mut Db, key: []u8, val: []u8) -> void ! EmbedErr {
-    if !db.open || db.kvTid < 0 { fail EmbedErr.NotOpen }
-    let pk = storage.TxHashBytes(key) as i64
-    var row = storage.TblSelectEq(db.kvTid, 0, key, embSnapRowScratch[..])
-    var target: i32 = -1
-    if row > 0 {
-        target = embSnapRowScratch[0] as i32
-    } else {
-        target = storage.TblInsert(db.kvTid, pk)
-        if target < 0 { fail EmbedErr.Full }
-        if storage.TblSetCell(target, 0, key) != 0 { fail EmbedErr.TableErr }
+    if !db.acquire() {
+        return
     }
-    if storage.TblSetCell(target, 1, val) != 0 { fail EmbedErr.TableErr }
+    db.docs().SearchClose()
+    db.retire()
 }
 
-var embSnapRowScratch: [16]u32
+// KV operations use a local row buffer. No view into row storage may
+// escape the lease, even on an empty value or a short destination.
+func Put(db: &mut Db, key: []u8, val: []u8) -> void ! EmbedErr {
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let t = db.tables()
+    var rows: [1]u32
+    let exists = storage.TblSelectEqIn(t, db.kvTid, 0, key, rows[..]) > 0
+    var target = rows[0] as i32
+    if !exists {
+        target = storage.TblInsertIn(t, db.kvTid, storage.TxHashBytes(key) as i64)
+        if target < 0 {
+            fail EmbedErr.Full
+        }
+        if storage.TblSetCellIn(t, target, 0, key) != 0 {
+            storage.TblDeleteRowIn(t, target as usize)
+            fail EmbedErr.TableErr
+        }
+    }
+    if storage.TblSetCellIn(t, target, 1, val) != 0 {
+        if !exists {
+            storage.TblDeleteRowIn(t, target as usize)
+        }
+        fail EmbedErr.TableErr
+    }
+    db.record(CHANGE_SET, key, val, target, 1)
+}
+
+func (db: &Db) Read(key: []u8, mut out: []mut u8) -> usize ! EmbedErr {
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let t = db.tables()
+    var rows: [1]u32
+    if storage.TblSelectEqIn(t, db.kvTid, 0, key, rows[..]) == 0 {
+        fail EmbedErr.NotFound
+    }
+    let view = storage.TblCellViewIn(t, rows[0] as i32, 1)
+    if view.len > out.len {
+        fail EmbedErr.Full
+    }
+    return embCopy(out, 0, view)
+}
 
 func Get(db: &Db, key: []u8, mut out: []mut u8) -> usize {
-    if !db.open || db.kvTid < 0 { return 0 }
-    let n = storage.TblSelectEq(db.kvTid, 0, key, embSnapRowScratch[..])
-    if n == 0 { return 0 }
-    return storage.TblGetCellReadOnly(embSnapRowScratch[0] as i32, 1, out)
+    let read = db.Read(key, out)
+    if read.err != 0 {
+        return 0
+    }
+    return read.val
 }
 
 func Del(db: &mut Db, key: []u8) -> bool {
-    if !db.open || db.kvTid < 0 { return false }
-    return storage.TblDeleteWhere(db.kvTid, 0, key) > 0
+    if !db.acquire() {
+        return false
+    }
+    defer db.release()
+    if storage.TblDeleteWhereIn(db.tables(), db.kvTid, 0, key) == 0 {
+        return false
+    }
+    db.record(CHANGE_DEL, key, b"", -1, -1)
+    return true
+}
+
+func (db: &Db) FindTable(name: []u8) -> i32 {
+    if !db.acquire() {
+        return -1
+    }
+    defer db.release()
+    return storage.TblFindIn(db.tables(), name)
 }
 
 // ── Relational Table API ─────────────────────────────────────────────────────
-
 func CreateTable(db: &mut Db, name: []u8) -> i32 ! EmbedErr {
-    if !db.open { fail EmbedErr.NotOpen }
-    let tid = storage.TblCreate(name, false)
-    if tid < 0 { fail EmbedErr.TableErr }
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let tid = storage.TblCreateIn(db.tables(), name, false)
+    if tid < 0 {
+        fail EmbedErr.TableErr
+    }
     return tid
 }
 
 func AddCol(db: &mut Db, tid: i32, name: []u8, colType: u8, required: bool, isPrimary: bool) -> i32 ! EmbedErr {
-    if !db.open { fail EmbedErr.NotOpen }
-    let cid = storage.TblAddCol(tid, name, colType, isPrimary)
-    if cid < 0 { fail EmbedErr.TableErr }
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let cid = storage.TblAddColIn(db.tables(), tid, name, colType, isPrimary)
+    if cid < 0 {
+        fail EmbedErr.TableErr
+    }
     if required && !isPrimary {
-        if !storage.TblRequire(tid, cid, false) { fail EmbedErr.TableErr }
+        if !storage.TblRequireIn(db.tables(), tid, cid, false) {
+            fail EmbedErr.TableErr
+        }
     }
     return cid
 }
 
 func CreateIndex(db: &mut Db, name: []u8, tid: i32, cid: i32) -> i32 ! EmbedErr {
-    if !db.open { fail EmbedErr.NotOpen }
-    let iid = storage.TblCreateIndex(name, tid, cid, false)
-    if iid < 0 { fail EmbedErr.TableErr }
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let iid = storage.TblCreateIndexIn(db.tables(), name, tid, cid, false)
+    if iid < 0 {
+        fail EmbedErr.TableErr
+    }
+    db.record(CHANGE_INDEX, storage.TblTableNameIn(db.tables(), tid), b"", -1, cid)
     return iid
 }
 
 func InsertRow(db: &mut Db, tid: i32, pk: i64) -> i32 ! EmbedErr {
-    if !db.open { fail EmbedErr.NotOpen }
-    let r = storage.TblInsert(tid, pk)
-    if r < 0 { fail EmbedErr.TableErr }
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let r = storage.TblInsertIn(db.tables(), tid, pk)
+    if r < 0 {
+        fail EmbedErr.TableErr
+    }
+    db.record(CHANGE_ROW, storage.TblTableNameIn(db.tables(), tid), b"", r, -1)
     return r
 }
 
 func SetCell(db: &mut Db, row: i32, cid: i32, val: []u8) -> void ! EmbedErr {
-    if !db.open { fail EmbedErr.NotOpen }
-    if storage.TblSetCell(row, cid, val) != 0 { fail EmbedErr.TableErr }
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let tid = db.rowTable(row as usize)
+    if tid < 0 || storage.TblSetCellIn(db.tables(), row, cid, val) != 0 {
+        fail EmbedErr.TableErr
+    }
+    db.record(CHANGE_ROW, storage.TblTableNameIn(db.tables(), tid), b"", row, cid)
 }
 
-func GetCell(tid: i32, row: i32, cid: i32, mut out: []mut u8) -> usize {
-    let _ = tid
-    return storage.TblGetCellReadOnly(row, cid, out)
+func (db: &Db) GetCell(tid: i32, row: i32, cid: i32, mut out: []mut u8) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    if !storage.TblRowLiveIn(db.tables(), row as usize, tid) {
+        return 0
+    }
+    return storage.TblGetCellReadOnlyIn(db.tables(), row, cid, out)
 }
 
-func RowCount(tid: i32) -> u32 {
-    return storage.TblRowCount(tid)
+func (db: &Db) RowCount(tid: i32) -> u32 {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return storage.TblRowCountIn(db.tables(), tid)
 }
 
-func SelectEq(tid: i32, cid: i32, val: []u8, mut outRows: []mut u32) -> u32 {
-    return storage.TblSelectEq(tid, cid, val, outRows)
+func (db: &Db) SelectEq(tid: i32, cid: i32, val: []u8, mut outRows: []mut u32) -> u32 {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return storage.TblSelectEqIn(db.tables(), tid, cid, val, outRows)
 }
 
-func SelectIntRange(tid: i32, cid: i32, lo: i64, hi: i64, mut outRows: []mut u32) -> i32 {
-    return storage.TblSelectIntRange(tid, cid, lo, hi, false, false, outRows)
+func (db: &Db) SelectIntRange(tid: i32, cid: i32, lo: i64, hi: i64, mut outRows: []mut u32) -> i32 {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return storage.TblSelectIntRangeIn(db.tables(), tid, cid, lo, hi, false, false, outRows)
 }
 
 func DeleteRow(db: &mut Db, row: usize) {
-    if !db.open { return }
-    storage.TblDeleteRow(row)
+    if !db.acquire() {
+        return
+    }
+    defer db.release()
+    let tid = db.rowTable(row)
+    if tid < 0 {
+        return
+    }
+    storage.TblDeleteRowIn(db.tables(), row)
+    db.record(CHANGE_ROW, storage.TblTableNameIn(db.tables(), tid), b"", row as i32, -1)
 }
 
 // ── Search API (delegating to deltadb.search) ────────────────────────────────
-
-func SetSearchCodeMode(code: bool) { search.SearchSetCodeMode(code) }
+func (db: &Db) SetSearchCodeMode(code: bool) {
+    if !db.acquire() {
+        return
+    }
+    defer db.release()
+    db.docs().SearchSetCodeMode(code)
+}
 
 func IndexDoc(db: &mut Db, extId: u64, docText: []u8) -> i32 uses /fs:rw {
-    if !db.open { return -1 }
-    if db.persistent { return search.SearchIndexDoc(extId, docText) }
-    return search.SearchIndexDocMem(extId, docText)
+    if !db.acquire() {
+        return -1
+    }
+    defer db.release()
+    if db.persistent {
+        return db.docs().SearchIndexDoc(extId, docText)
+    }
+    return db.docs().SearchIndexDocMem(extId, docText)
 }
 
 func IndexDocChecked(db: &mut Db, extId: u64, docText: []u8) -> i32 ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
-    if !db.open { fail EmbedErr.NotOpen }
-    if db.persistent {
-        return search.SearchIndexDocChecked(extId, docText)?
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
     }
-    let rc = search.SearchIndexDocMem(extId, docText)
-    if rc < 0 { fail search.SearchErr.Full }
+    defer db.release()
+    if db.persistent {
+        return db.docs().SearchIndexDocChecked(extId, docText)?
+    }
+    let rc = db.docs().SearchIndexDocMem(extId, docText)
+    if rc < 0 {
+        fail search.SearchErr.Full
+    }
     return rc
 }
 
 func DeleteDoc(db: &mut Db, extId: u64) -> bool {
-    if !db.open { return false }
-    return search.SearchDeleteDoc(extId)
+    if !db.acquire() {
+        return false
+    }
+    defer db.release()
+    return db.docs().SearchDeleteDoc(extId)
 }
 
-func Search(query: []u8, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    return search.SearchQuery(query, k, outExtIds, outScores)
+func (db: &Db) Search(query: []u8, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.docs().SearchQuery(query, k, outExtIds, outScores)
 }
 
-func SearchPhrase(phrase: []u8, slop: u32, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    return search.SearchPhrase(phrase, slop, k, outExtIds, outScores)
+func (db: &Db) SearchPhrase(phrase: []u8, slop: u32, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.docs().SearchPhrase(phrase, slop, k, outExtIds, outScores)
 }
 
-func SearchSubstring(sub: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    return search.SearchSubstring(sub, caseSensitive, k, outExtIds, outScores)
+func (db: &Db) SearchSubstring(sub: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.docs().SearchSubstring(sub, caseSensitive, k, outExtIds, outScores)
 }
 
-func SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    return search.SearchRegex(pattern, caseInsensitive, k, outExtIds, outScores)
+func (db: &Db) SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.docs().SearchRegex(pattern, caseInsensitive, k, outExtIds, outScores)
 }
 
-func Highlight(extId: u64, query: []u8, openTag: []u8, closeTag: []u8, maxLen: usize, mut out: []mut u8) -> usize {
-    return search.SearchHighlight(extId, query, openTag, closeTag, maxLen, out)
+func (db: &Db) Highlight(extId: u64, query: []u8, openTag: []u8, closeTag: []u8, maxLen: usize, mut out: []mut u8) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.docs().SearchHighlight(extId, query, openTag, closeTag, maxLen, out)
 }
 
 func FlushSearch(db: &mut Db) -> void ! (search.SearchErr | Errno) uses /fs:rw {
-    if !db.open || !db.persistent { return }
-    search.SearchFlush()?
+    if !db.persistent || !db.acquire() {
+        return
+    }
+    defer db.release()
+    db.docs().SearchFlush()?
 }
 
 func CompactSearch(db: &mut Db) -> void ! (search.SearchErr | Errno) uses /fs:rw {
-    if !db.open || !db.persistent { return }
-    search.SearchCompact()?
+    if !db.persistent || !db.acquire() {
+        return
+    }
+    defer db.release()
+    db.docs().SearchCompact()?
 }
 
 // ── Vector & Hybrid API ──────────────────────────────────────────────────────
-
 func PutVector(db: &mut Db, id: u32, codes: []u8, norm: f32, tags: u64) {
-    if !db.open { return }
-    vector.VecPut(id, codes, norm, tags)
+    if !db.acquire() {
+        return
+    }
+    defer db.release()
+    db.vectors().VecPut(id, codes, norm, tags)
+}
+
+func (db: &Db) SearchVector(lut: []f32, mask: u64, mut outIds: []mut u32, mut outScores: []mut f32) -> u32 {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.vectors().VecScoreMipsFilteredPar(lut, mask, outIds, outScores)
+}
+
+func (db: &Db) SearchVectorFast(lut: []f32, qsign: u64, mask: u64, mut outIds: []mut u32, mut outScores: []mut f32) -> u32 {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    return db.vectors().VecScoreMipsFastPar(lut, qsign, mask, outIds, outScores)
+}
+
+func (db: &Db) SearchHybrid(textQuery: []u8, lut: []f32, mask: u64, k: usize, rrfK: f32, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if !db.acquire() {
+        return 0
+    }
+    defer db.release()
+    var ids: [64]u32
+    var scores: [64]f32
+    var count: usize
+    if lut.len >= 512 && db.vectors().VecCount() > 0 {
+        count = db.vectors().VecScoreMipsFiltered(lut, mask, ids[..], scores[..]) as usize
+    }
+    return db.docs().SearchWithVectorIds(textQuery, ids[0..count], k, rrfK, outExtIds, outScores)
+}
+
+// Backward-compatible single-owner entry points. Prefer the Db methods.
+func GetCell(tid: i32, row: i32, cid: i32, mut out: []mut u8) -> usize {
+    let db = soleOwner()
+    return db.GetCell(tid, row, cid, out)
+}
+
+func RowCount(tid: i32) -> u32 {
+    let db = soleOwner()
+    return db.RowCount(tid)
+}
+
+func SelectEq(tid: i32, cid: i32, val: []u8, mut outRows: []mut u32) -> u32 {
+    let db = soleOwner()
+    return db.SelectEq(tid, cid, val, outRows)
+}
+
+func SelectIntRange(tid: i32, cid: i32, lo: i64, hi: i64, mut outRows: []mut u32) -> i32 {
+    let db = soleOwner()
+    return db.SelectIntRange(tid, cid, lo, hi, outRows)
+}
+
+func SetSearchCodeMode(code: bool) {
+    let db = soleOwner()
+    db.SetSearchCodeMode(code)
+}
+
+func Search(query: []u8, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    let db = soleOwner()
+    return db.Search(query, k, outExtIds, outScores)
+}
+
+func SearchPhrase(phrase: []u8, slop: u32, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    let db = soleOwner()
+    return db.SearchPhrase(phrase, slop, k, outExtIds, outScores)
+}
+
+func SearchSubstring(sub: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    let db = soleOwner()
+    return db.SearchSubstring(sub, caseSensitive, k, outExtIds, outScores)
+}
+
+func SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    let db = soleOwner()
+    return db.SearchRegex(pattern, caseInsensitive, k, outExtIds, outScores)
+}
+
+func Highlight(extId: u64, query: []u8, openTag: []u8, closeTag: []u8, maxLen: usize, mut out: []mut u8) -> usize {
+    let db = soleOwner()
+    return db.Highlight(extId, query, openTag, closeTag, maxLen, out)
 }
 
 func SearchVector(lut: []f32, mask: u64, mut outIds: []mut u32, mut outScores: []mut f32) -> u32 {
-    return vector.VecScoreMipsFilteredPar(lut, mask, outIds, outScores)
+    let db = soleOwner()
+    return db.SearchVector(lut, mask, outIds, outScores)
 }
 
 func SearchVectorFast(lut: []f32, qsign: u64, mask: u64, mut outIds: []mut u32, mut outScores: []mut f32) -> u32 {
-    return vector.VecScoreMipsFastPar(lut, qsign, mask, outIds, outScores)
+    let db = soleOwner()
+    return db.SearchVectorFast(lut, qsign, mask, outIds, outScores)
 }
 
 func SearchHybrid(textQuery: []u8, lut: []f32, mask: u64, k: usize, rrfK: f32, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    return search.SearchHybridRrf(textQuery, lut, mask, k, rrfK, outExtIds, outScores)
+    let db = soleOwner()
+    return db.SearchHybrid(textQuery, lut, mask, k, rrfK, outExtIds, outScores)
 }

@@ -10,39 +10,39 @@ func triHashKey(k: u32) -> usize {
     return ((x ^ (x >> 16u32)) as usize) & (SRC_TRI_HASH - 1)
 }
 
-func triFindActive(key: u32, create: bool) -> i32 {
+func (indexState: &mut SearchStore) triFindActive(key: u32, create: bool) -> i32 {
     let slot = triHashKey(key)
-    var link = g_srch.tri_head[slot]
+    var link = indexState.tri_head[slot]
     while link != 0 {
         let idx = (link - 1) as usize
-        if g_srch.tri_key[idx] == key { return idx as i32 }
-        link = g_srch.tri_next[idx]
+        if indexState.tri_key[idx] == key { return idx as i32 }
+        link = indexState.tri_next[idx]
     }
-    if !create || g_srch.tri_count >= SRC_MAX_TRIS { return -1 }
-    let id = g_srch.tri_count
-    g_srch.tri_count += 1
-    g_srch.tri_key[id] = key
-    g_srch.tri_df[id] = 0
-    g_srch.tri_post_head[id] = 0
-    g_srch.tri_post_tail[id] = 0
-    g_srch.tri_next[id] = g_srch.tri_head[slot]
-    g_srch.tri_head[slot] = (id + 1) as u32
+    if !create || indexState.tri_count >= SRC_MAX_TRIS { return -1 }
+    let id = indexState.tri_count
+    indexState.tri_count += 1
+    indexState.tri_key[id] = key
+    indexState.tri_df[id] = 0
+    indexState.tri_post_head[id] = 0
+    indexState.tri_post_tail[id] = 0
+    indexState.tri_next[id] = indexState.tri_head[slot]
+    indexState.tri_head[slot] = (id + 1) as u32
     return id as i32
 }
 
 const TRI_SEEN_PROBES: usize = 128
 
 // Returns 1 = newly inserted, 0 = duplicate, -1 = probe table full.
-func triSeenInsert(key: u32, gen: u32) -> i32 {
+func (indexState: &mut SearchStore) triSeenInsert(key: u32, gen: u32) -> i32 {
     var slot = ((key * 2654435761u32) >> 16u32) as usize
     for _p in 0..TRI_SEEN_PROBES {
         let s = slot & 65535
-        if g_srch.tri_seen_mark[s] != gen {
-            g_srch.tri_seen_mark[s] = gen
-            g_srch.tri_seen_key[s] = key
+        if indexState.tri_seen_mark[s] != gen {
+            indexState.tri_seen_mark[s] = gen
+            indexState.tri_seen_key[s] = key
             return 1
         }
-        if g_srch.tri_seen_key[s] == key { return 0 }
+        if indexState.tri_seen_key[s] == key { return 0 }
         slot += 1
     }
     return -1
@@ -50,46 +50,46 @@ func triSeenInsert(key: u32, gen: u32) -> i32 {
 
 // Indexes all distinct trigrams of normBytes for docId, recording rollback info
 // for any existing trigram (< savedTriCount). Returns false on capacity exhaustion.
-func triIndexDoc(docId: u32, normBytes: []u8, savedTriCount: usize) -> bool {
+func (indexState: &mut SearchStore) triIndexDoc(docId: u32, normBytes: []u8, savedTriCount: usize) -> bool {
     if normBytes.len < 3 { return true }
-    g_srch.tri_seen_gen += 1
-    if g_srch.tri_seen_gen == 0 {
-        for k in 0..65536 { g_srch.tri_seen_mark[k] = 0 }
-        g_srch.tri_seen_gen = 1
+    indexState.tri_seen_gen += 1
+    if indexState.tri_seen_gen == 0 {
+        for k in 0..65536 { indexState.tri_seen_mark[k] = 0 }
+        indexState.tri_seen_gen = 1
     }
-    let gen = g_srch.tri_seen_gen
+    let gen = indexState.tri_seen_gen
     var i: usize = 0
     while i + 3 <= normBytes.len {
         let key = triPack(normBytes[i], normBytes[i + 1], normBytes[i + 2])
-        let ins = triSeenInsert(key, gen)
+        let ins = indexState.triSeenInsert(key, gen)
         if ins < 0 { return false }
         if ins == 1 {
-            let tidx = triFindActive(key, true)
+            let tidx = indexState.triFindActive(key, true)
             if tidx < 0 { return false }
             let tu = tidx as usize
-            let tail = g_srch.tri_post_tail[tu]
-            if tail == 0 || g_srch.tri_doc[(tail - 1) as usize] != docId {
-                if g_srch.tri_post_used + 1 >= SRC_MAX_TRI_POSTS { return false }
+            let tail = indexState.tri_post_tail[tu]
+            if tail == 0 || indexState.tri_doc[(tail - 1) as usize] != docId {
+                if indexState.tri_post_used + 1 >= SRC_MAX_TRI_POSTS { return false }
                 if tu < savedTriCount {
-                    if g_srch.rb_tri_n >= SRC_MAX_TRIS { return false }
-                    let rn = g_srch.rb_tri_n
-                    g_srch.rb_tri_id[rn] = tu as u32
-                    g_srch.rb_tri_head[rn] = g_srch.tri_post_head[tu]
-                    g_srch.rb_tri_tail[rn] = tail
-                    g_srch.rb_tri_n = rn + 1
+                    if indexState.rb_tri_n >= SRC_MAX_TRIS { return false }
+                    let rn = indexState.rb_tri_n
+                    indexState.rb_tri_id[rn] = tu as u32
+                    indexState.rb_tri_head[rn] = indexState.tri_post_head[tu]
+                    indexState.rb_tri_tail[rn] = tail
+                    indexState.rb_tri_n = rn + 1
                 }
-                g_srch.tri_post_used += 1
-                let node = g_srch.tri_post_used as u32
+                indexState.tri_post_used += 1
+                let node = indexState.tri_post_used as u32
                 let ni = (node - 1) as usize
-                g_srch.tri_doc[ni] = docId
-                g_srch.tri_post_next[ni] = 0
+                indexState.tri_doc[ni] = docId
+                indexState.tri_post_next[ni] = 0
                 if tail == 0 {
-                    g_srch.tri_post_head[tu] = node
+                    indexState.tri_post_head[tu] = node
                 } else {
-                    g_srch.tri_post_next[(tail - 1) as usize] = node
+                    indexState.tri_post_next[(tail - 1) as usize] = node
                 }
-                g_srch.tri_post_tail[tu] = node
-                g_srch.tri_df[tu] += 1
+                indexState.tri_post_tail[tu] = node
+                indexState.tri_df[tu] += 1
             }
         }
         i += 1
@@ -97,55 +97,55 @@ func triIndexDoc(docId: u32, normBytes: []u8, savedTriCount: usize) -> bool {
     return true
 }
 
-func triTotalDf(key: u32) -> u32 {
+func (indexState: &mut SearchStore) triTotalDf(key: u32) -> u32 {
     var df: u32 = 0
-    let tidx = triFindActive(key, false)
-    if tidx >= 0 { df += g_srch.tri_df[tidx as usize] }
-    for si in 0..g_srch.seg_count {
-        df += segTriDf(si, key)
+    let tidx = indexState.triFindActive(key, false)
+    if tidx >= 0 { df += indexState.tri_df[tidx as usize] }
+    for si in 0..indexState.seg_count {
+        df += indexState.segTriDf(si, key)
     }
     return df
 }
 
-func triCollectDocs(key: u32, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
-    let tidx = triFindActive(key, false)
+func (indexState: &mut SearchStore) triCollectDocs(key: u32, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let tidx = indexState.triFindActive(key, false)
     if tidx >= 0 {
-        var cur = g_srch.tri_post_head[tidx as usize]
+        var cur = indexState.tri_post_head[tidx as usize]
         while cur != 0 {
             let idx = (cur - 1) as usize
-            let d = g_srch.tri_doc[idx]
-            if g_srch.doc_live[d as usize] == 1 && g_srch.cand_mark[d as usize] != gen {
-                g_srch.cand_mark[d as usize] = gen
+            let d = indexState.tri_doc[idx]
+            if indexState.doc_live[d as usize] == 1 && indexState.cand_mark[d as usize] != gen {
+                indexState.cand_mark[d as usize] = gen
                 if count[0] < outDocs.len { outDocs[count[0]] = d; count[0] += 1 }
             }
-            cur = g_srch.tri_post_next[idx]
+            cur = indexState.tri_post_next[idx]
         }
     }
-    for si in 0..g_srch.seg_count {
-        segCollectTriDocs(si, key, outDocs, count, gen)
+    for si in 0..indexState.seg_count {
+        indexState.segCollectTriDocs(si, key, outDocs, count, gen)
     }
 }
 
-func triMarkDocs(key: u32, gen: u32) {
-    let tidx = triFindActive(key, false)
+func (indexState: &mut SearchStore) triMarkDocs(key: u32, gen: u32) {
+    let tidx = indexState.triFindActive(key, false)
     if tidx >= 0 {
-        var cur = g_srch.tri_post_head[tidx as usize]
+        var cur = indexState.tri_post_head[tidx as usize]
         while cur != 0 {
             let idx = (cur - 1) as usize
-            let d = g_srch.tri_doc[idx]
-            if g_srch.doc_live[d as usize] == 1 {
-                g_srch.cand_mark[d as usize] = gen
+            let d = indexState.tri_doc[idx]
+            if indexState.doc_live[d as usize] == 1 {
+                indexState.cand_mark[d as usize] = gen
             }
-            cur = g_srch.tri_post_next[idx]
+            cur = indexState.tri_post_next[idx]
         }
     }
-    for si in 0..g_srch.seg_count {
-        segMarkTriDocs(si, key, gen)
+    for si in 0..indexState.seg_count {
+        indexState.segMarkTriDocs(si, key, gen)
     }
 }
 
 // Intersects all trigrams of normSub, starting with the rarest posting list.
-func triIntersectQuery(normSub: []u8, mut outDocs: []mut u32) -> usize {
+func (indexState: &mut SearchStore) triIntersectQuery(normSub: []u8, mut outDocs: []mut u32) -> usize {
     if normSub.len < 3 { return 0 }
     var keys: [64]u32
     var nKeys: usize = 0
@@ -159,26 +159,26 @@ func triIntersectQuery(normSub: []u8, mut outDocs: []mut u32) -> usize {
     }
     if nKeys == 0 { return 0 }
     var bestIdx: usize = 0
-    var bestDf = triTotalDf(keys[0])
+    var bestDf = indexState.triTotalDf(keys[0])
     if bestDf == 0 { return 0 }
     for j in 1..nKeys {
-        let df = triTotalDf(keys[j])
+        let df = indexState.triTotalDf(keys[j])
         if df == 0 { return 0 }
         if df < bestDf { bestDf = df; bestIdx = j }
     }
-    g_srch.cand_gen += 1
-    let seedGen = g_srch.cand_gen
+    indexState.cand_gen += 1
+    let seedGen = indexState.cand_gen
     var count: usize = 0
-    triCollectDocs(keys[bestIdx], outDocs, &mut count, seedGen)
+    indexState.triCollectDocs(keys[bestIdx], outDocs, &mut count, seedGen)
     for j in 0..nKeys {
         if j == bestIdx || count == 0 { continue }
-        g_srch.cand_gen += 1
-        let mGen = g_srch.cand_gen
-        triMarkDocs(keys[j], mGen)
+        indexState.cand_gen += 1
+        let mGen = indexState.cand_gen
+        indexState.triMarkDocs(keys[j], mGen)
         var kept: usize = 0
         for ci in 0..count {
             let d = outDocs[ci]
-            if g_srch.cand_mark[d as usize] == mGen {
+            if indexState.cand_mark[d as usize] == mGen {
                 outDocs[kept] = d
                 kept += 1
             }
@@ -188,11 +188,11 @@ func triIntersectQuery(normSub: []u8, mut outDocs: []mut u32) -> usize {
     return count
 }
 
-func srchCollectAllLive(mut outDocs: []mut u32) -> usize {
+func (indexState: &mut SearchStore) srchCollectAllLive(mut outDocs: []mut u32) -> usize {
     var count: usize = 0
-    let lim = g_srch.doc_next_id as usize
+    let lim = indexState.doc_next_id as usize
     for d in 0..lim {
-        if g_srch.doc_live[d] == 1 && count < outDocs.len {
+        if indexState.doc_live[d] == 1 && count < outDocs.len {
             outDocs[count] = d as u32
             count += 1
         }
@@ -200,45 +200,45 @@ func srchCollectAllLive(mut outDocs: []mut u32) -> usize {
     return count
 }
 
-func SearchSubstring(needle: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    if g_srch.live_docs == 0 || needle.len == 0 || k == 0 { return 0 }
+func (indexState: &mut SearchStore) SearchSubstring(needle: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if indexState.live_docs == 0 || needle.len == 0 || k == 0 { return 0 }
     var normNeed: [256]u8
     let nl = NormalizeUtf8(needle, normNeed[..])
     var cCount: usize = 0
     if nl >= 3 {
-        cCount = triIntersectQuery(normNeed[0..nl], g_srch.cand_docs[..])
+        cCount = indexState.triIntersectQuery(normNeed[0..nl], indexState.cand_docs[..])
     } else {
-        cCount = srchCollectAllLive(g_srch.cand_docs[..])
+        cCount = indexState.srchCollectAllLive(indexState.cand_docs[..])
     }
-    g_srch.last_candidates = cCount
-    g_srch.score_gen += 1
+    indexState.last_candidates = cCount
+    indexState.score_gen += 1
     var matched: usize = 0
     for ci in 0..cCount {
-        let d = g_srch.cand_docs[ci]
-        let tlen = srchGetDocTextSlice(d, g_srch.doc_tmp[..])
+        let d = indexState.cand_docs[ci]
+        let tlen = indexState.srchGetDocTextSlice(d, indexState.doc_tmp[..])
         if tlen == 0 { continue }
         var pos: i64 = -1
         if caseSensitive {
-            pos = SimdFindSub(g_srch.doc_tmp[0..tlen], needle)
+            pos = SimdFindSub(indexState.doc_tmp[0..tlen], needle)
         } else {
-            let dn = NormalizeUtf8(g_srch.doc_tmp[0..tlen], g_srch.norm_buf[..])
-            pos = SimdFindSub(g_srch.norm_buf[0..dn], normNeed[0..nl])
+            let dn = NormalizeUtf8(indexState.doc_tmp[0..tlen], indexState.norm_buf[..])
+            pos = SimdFindSub(indexState.norm_buf[0..dn], normNeed[0..nl])
         }
         if pos >= 0 {
             let sc = 1.0f32 + 1.0f32 / (1.0f32 + ((pos as f32) * 0.01f32))
-            g_srch.score_mark[d as usize] = g_srch.score_gen
-            g_srch.score_acc[d as usize] = sc
-            if matched < g_srch.sort_idx.len {
-                g_srch.sort_idx[matched] = d
+            indexState.score_mark[d as usize] = indexState.score_gen
+            indexState.score_acc[d as usize] = sc
+            if matched < indexState.sort_idx.len {
+                indexState.sort_idx[matched] = d
                 matched += 1
             }
         }
     }
-    return srchEmitTopK(matched, k, outExtIds, outScores)
+    return indexState.srchEmitTopK(matched, k, outExtIds, outScores)
 }
 
-func SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
-    if g_srch.live_docs == 0 || pattern.len == 0 || k == 0 { return 0 }
+func (indexState: &mut SearchStore) SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    if indexState.live_docs == 0 || pattern.len == 0 || k == 0 { return 0 }
     var prog: RegexProg
     if !RegexCompile(pattern, caseInsensitive, &mut prog) { return 0 }
     var plan: RegexLitPlan
@@ -246,43 +246,52 @@ func SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: 
 
     var cCount: usize = 0
     if plan.canPrune {
-        g_srch.excl_gen += 1
-        let seenGen = g_srch.excl_gen
+        indexState.excl_gen += 1
+        let seenGen = indexState.excl_gen
         for bi in 0..plan.nBranches {
             let off = bi * RX_MAX_LIT_LEN
             let llen = plan.litLen[bi]
-            let bn = triIntersectQuery(plan.lits[off..off + llen], g_srch.branch_buf[..])
+            let bn = indexState.triIntersectQuery(plan.lits[off..off + llen], indexState.branch_buf[..])
             for j in 0..bn {
-                let d = g_srch.branch_buf[j]
-                if g_srch.excl_mark[d as usize] != seenGen {
-                    g_srch.excl_mark[d as usize] = seenGen
-                    if cCount < g_srch.cand_docs.len {
-                        g_srch.cand_docs[cCount] = d
+                let d = indexState.branch_buf[j]
+                if indexState.excl_mark[d as usize] != seenGen {
+                    indexState.excl_mark[d as usize] = seenGen
+                    if cCount < indexState.cand_docs.len {
+                        indexState.cand_docs[cCount] = d
                         cCount += 1
                     }
                 }
             }
         }
     } else {
-        cCount = srchCollectAllLive(g_srch.cand_docs[..])
+        cCount = indexState.srchCollectAllLive(indexState.cand_docs[..])
     }
-    g_srch.last_candidates = cCount
-    g_srch.score_gen += 1
+    indexState.last_candidates = cCount
+    indexState.score_gen += 1
     var matched: usize = 0
     for ci in 0..cCount {
-        let d = g_srch.cand_docs[ci]
-        let tlen = srchGetDocTextSlice(d, g_srch.doc_tmp[..])
+        let d = indexState.cand_docs[ci]
+        let tlen = indexState.srchGetDocTextSlice(d, indexState.doc_tmp[..])
         if tlen == 0 { continue }
-        let m = RegexFindSpan(&prog, g_srch.doc_tmp[0..tlen], 0)
+        let m = RegexFindSpan(&prog, indexState.doc_tmp[0..tlen], 0)
         if m.found {
             let sc = 1.0f32 + 1.0f32 / (1.0f32 + ((m.start as f32) * 0.01f32))
-            g_srch.score_mark[d as usize] = g_srch.score_gen
-            g_srch.score_acc[d as usize] = sc
-            if matched < g_srch.sort_idx.len {
-                g_srch.sort_idx[matched] = d
+            indexState.score_mark[d as usize] = indexState.score_gen
+            indexState.score_acc[d as usize] = sc
+            if matched < indexState.sort_idx.len {
+                indexState.sort_idx[matched] = d
                 matched += 1
             }
         }
     }
-    return srchEmitTopK(matched, k, outExtIds, outScores)
+    return indexState.srchEmitTopK(matched, k, outExtIds, outScores)
+}
+
+// Standalone callers continue to use the default instance.
+func SearchSubstring(needle: []u8, caseSensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    return g_srch.SearchSubstring(needle, caseSensitive, k, outExtIds, outScores)
+}
+
+func SearchRegex(pattern: []u8, caseInsensitive: bool, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
+    return g_srch.SearchRegex(pattern, caseInsensitive, k, outExtIds, outScores)
 }

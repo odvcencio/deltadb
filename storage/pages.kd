@@ -26,40 +26,38 @@ struct RowPages {
     scratch: [4096]u8,
 }
 
-var pages: RowPages
-
-func TblSetPageBudget(bytes: usize) {
+func TblSetPageBudgetIn(state: &mut TableEngine, bytes: usize) {
     if bytes == 0 || bytes > PAGE_BUDGET {
-        pages.budget = PAGE_BUDGET
+        state.pages.budget = PAGE_BUDGET
     } else {
-        pages.budget = bytes
+        state.pages.budget = bytes
     }
 }
 
-func TblPageBudget() -> usize {
-    if pages.budget == 0 {
+func TblPageBudgetIn(state: &mut TableEngine) -> usize {
+    if state.pages.budget == 0 {
         return PAGE_BUDGET
     }
-    return pages.budget
+    return state.pages.budget
 }
 
-func TblPageCount() -> usize {
-    return pages.allocated - pages.available
+func TblPageCountIn(state: &mut TableEngine) -> usize {
+    return state.pages.allocated - state.pages.available
 }
 
-func TblPageBytes() -> usize {
-    return pages.bytes
+func TblPageBytesIn(state: &mut TableEngine) -> usize {
+    return state.pages.bytes
 }
 
-func resetPages() {
-    pages.allocated = 0
-    pages.available = 0
-    pages.bytes = 0
-    if pages.budget == 0 {
-        pages.budget = PAGE_BUDGET
+func resetPagesIn(state: &mut TableEngine) {
+    state.pages.allocated = 0
+    state.pages.available = 0
+    state.pages.bytes = 0
+    if state.pages.budget == 0 {
+        state.pages.budget = PAGE_BUDGET
     }
     for i in 0..SIZE_CLASSES {
-        pages.count[i] = 0
+        state.pages.count[i] = 0
     }
 }
 
@@ -71,116 +69,116 @@ func sizeClass(n: usize) -> usize {
     return c
 }
 
-func rowOffset(r: usize) -> usize {
+func rowOffsetIn(state: &mut TableEngine, r: usize) -> usize {
     if r >= 1048576 {
         return 0
     }
-    let ref = pages.refs[r] as usize
+    let ref = state.pages.refs[r] as usize
     let c = ref >> 24
     if c >= SIZE_CLASSES {
         return 0
     }
-    return slotOffset(c, ref & 0xffffff) + 4
+    return slotOffsetIn(state, c, ref & 0xffffff) + 4
 }
 
-func slotOffset(c: usize, ordinal: usize) -> usize {
+func slotOffsetIn(state: &mut TableEngine, c: usize, ordinal: usize) -> usize {
     let pos = ordinal * (8usize << c)
     let slot = c * PAGE_COUNT + pos / PAGE_SIZE
-    if slot >= pages.directory.len {
+    if slot >= state.pages.directory.len {
         return 0
     }
-    let page = pages.directory[slot] as usize
+    let page = state.pages.directory[slot] as usize
     if page >= PAGE_COUNT {
         return 0
     }
     return page * PAGE_SIZE + pos % PAGE_SIZE
 }
 
-func rowSlotBytes(r: usize) -> usize {
-    if pages.sizes[r] == 0 {
+func rowSlotBytesIn(state: &mut TableEngine, r: usize) -> usize {
+    if state.pages.sizes[r] == 0 {
         return 0
     }
-    return 8usize << (pages.refs[r] >> 24)
+    return 8usize << (state.pages.refs[r] >> 24)
 }
 
-func freeRecord(r: usize) {
-    if pages.sizes[r] == 0 {
+func freeRecordIn(state: &mut TableEngine, r: usize) {
+    if state.pages.sizes[r] == 0 {
         return
     }
-    let ref = pages.refs[r] as usize
+    let ref = state.pages.refs[r] as usize
     let c = ref >> 24
     let index = ref & 0xffffff
     let width = 8usize << c
-    let last = pages.count[c] - 1
+    let last = state.pages.count[c] - 1
     if index != last {
-        let src = slotOffset(c, last)
-        let dest = slotOffset(c, index)
-        let moved = wire.WireGetU32LE(pages.data, src)
-        tbl_copy(pages.data, dest, pages.data[src..src + width])
-        pages.refs[moved] = ref as u32
+        let src = slotOffsetIn(state, c, last)
+        let dest = slotOffsetIn(state, c, index)
+        let moved = wire.WireGetU32LE(state.pages.data, src)
+        tbl_copy(state.pages.data, dest, state.pages.data[src..src + width])
+        state.pages.refs[moved] = ref as u32
     }
-    pages.sizes[r] = 0
-    pages.count[c] = last
-    pages.bytes -= width
+    state.pages.sizes[r] = 0
+    state.pages.count[c] = last
+    state.pages.bytes -= width
     if (last * width) % PAGE_SIZE == 0 {
-        pages.recycled[pages.available] = pages.directory[c * PAGE_COUNT + last * width / PAGE_SIZE]
-        pages.available += 1
+        state.pages.recycled[state.pages.available] = state.pages.directory[c * PAGE_COUNT + last * width / PAGE_SIZE]
+        state.pages.available += 1
     }
 }
 
 // The budget counts the rounded size of every live record. Each of
 // nine classes has at most one partial page. The spare pages therefore
 // cover fragmentation for any sequence of moves, deletes or undo.
-func storeRecord(r: usize, data: []u8) {
-    let c = sizeClass(data.len)
-    if pages.sizes[r] != 0 && (pages.refs[r] >> 24) as usize == c && data.len != 0 {
-        tbl_copy(pages.data, rowOffset(r), data)
-        pages.sizes[r] = data.len as u16
-        return
+// Allocate the slot before taking any borrow of the scratch or undo bytes.
+func reserveRecordIn(state: &mut TableEngine, r: usize, size: usize) -> usize {
+    let c = sizeClass(size)
+    if state.pages.sizes[r] != 0 && (state.pages.refs[r] >> 24) as usize == c && size != 0 {
+        state.pages.sizes[r] = size as u16
+        return rowOffsetIn(state, r)
     }
-    freeRecord(r)
-    if data.len == 0 {
-        return
+    freeRecordIn(state, r)
+    if size == 0 {
+        return 0
     }
     let width = 8usize << c
-    let index = pages.count[c]
+    let index = state.pages.count[c]
     if (index * width) % PAGE_SIZE == 0 {
-        var page = pages.allocated
-        if pages.available > 0 {
-            pages.available -= 1
-            page = pages.recycled[pages.available] as usize
+        var page = state.pages.allocated
+        if state.pages.available > 0 {
+            state.pages.available -= 1
+            page = state.pages.recycled[state.pages.available] as usize
         } else {
             assert(page < PAGE_COUNT)
-            pages.allocated += 1
+            state.pages.allocated += 1
         }
-        pages.directory[c * PAGE_COUNT + index * width / PAGE_SIZE] = page as u32
+        state.pages.directory[c * PAGE_COUNT + index * width / PAGE_SIZE] = page as u32
     }
-    let off = slotOffset(c, index)
-    wire.WirePutU32LE(pages.data, off, r as u32)
-    tbl_copy(pages.data, off + 4, data)
-    pages.refs[r] = ((c << 24) | index) as u32
-    pages.sizes[r] = data.len as u16
-    pages.bytes += width
-    pages.count[c] += 1
+    let off = slotOffsetIn(state, c, index)
+    wire.WirePutU32LE(state.pages.data, off, r as u32)
+    state.pages.refs[r] = ((c << 24) | index) as u32
+    state.pages.sizes[r] = size as u16
+    state.pages.bytes += width
+    state.pages.count[c] += 1
+    return off + 4
 }
 
 // Each column has a one-byte length and up to 32 inline bytes.
 // A 255 tag carries a pool offset and length. Missing trailing columns
 // read as empty, and nullability remains a separate per-row bitset.
-func nextCell(p: usize) -> usize {
-    if pages.data[p] == 255 {
+func nextCellIn(state: &mut TableEngine, p: usize) -> usize {
+    if state.pages.data[p] == 255 {
         return p + 9
     }
-    return p + 1 + (pages.data[p] as usize)
+    return p + 1 + (state.pages.data[p] as usize)
 }
 
-func tbl_cell(r: usize, c: usize) -> []u8 {
-    if r >= 1048576 || pages.sizes[r] == 0 {
+func tbl_cellIn(state: &mut TableEngine, r: usize, c: usize) -> []u8 {
+    if r >= 1048576 || state.pages.sizes[r] == 0 {
         return b""
     }
-    var p = rowOffset(r)
-    let sz = pages.sizes[r] as usize
-    if p > pages.data.len || sz > pages.data.len - p {
+    var p = rowOffsetIn(state, r)
+    let sz = state.pages.sizes[r] as usize
+    if p > state.pages.data.len || sz > state.pages.data.len - p {
         return b""
     }
     let end = p + sz
@@ -188,114 +186,115 @@ func tbl_cell(r: usize, c: usize) -> []u8 {
         if p >= end {
             return b""
         }
-        p = nextCell(p)
+        p = nextCellIn(state, p)
     }
     if p >= end {
         return b""
     }
-    if pages.data[p] == 255 {
+    if state.pages.data[p] == 255 {
         if p + 9 > end {
             return b""
         }
-        let off = wire.WireGetU32LE(pages.data, p + 1) as usize
-        let len = wire.WireGetU32LE(pages.data, p + 5) as usize
-        if off > blobs.data.len || len > blobs.data.len - off {
+        let off = wire.WireGetU32LE(state.pages.data, p + 1) as usize
+        let len = wire.WireGetU32LE(state.pages.data, p + 5) as usize
+        if off > state.blobs.data.len || len > state.blobs.data.len - off {
             return b""
         }
-        return blobSlice(off, len)
+        return blobSliceIn(state, off, len)
     }
-    let len = pages.data[p] as usize
+    let len = state.pages.data[p] as usize
     if p + 1 + len > end {
         return b""
     }
-    return tbl_slice(pages.data, p + 1, len)
+    return tbl_slice(state.pages.data, p + 1, len)
 }
 
-func freeRowBlobs(r: usize) {
-    if pages.sizes[r] == 0 {
+func freeRowBlobsIn(state: &mut TableEngine, r: usize) {
+    if state.pages.sizes[r] == 0 {
         return
     }
-    var p = rowOffset(r)
-    let end = p + (pages.sizes[r] as usize)
+    var p = rowOffsetIn(state, r)
+    let end = p + (state.pages.sizes[r] as usize)
     while p < end {
-        if pages.data[p] == 255 {
-            let off = wire.WireGetU32LE(pages.data, p + 1)
-            let len = wire.WireGetU32LE(pages.data, p + 5) as usize
-            blobFree(off, len)
+        if state.pages.data[p] == 255 {
+            let off = wire.WireGetU32LE(state.pages.data, p + 1)
+            let len = wire.WireGetU32LE(state.pages.data, p + 5) as usize
+            blobFreeIn(state, off, len)
         }
-        p = nextCell(p)
+        p = nextCellIn(state, p)
     }
 }
 
-func prepareCellWithBlob(r: usize, col: usize, val: []u8, blobOff: u32) -> usize {
+func prepareCellWithBlobIn(state: &mut TableEngine, r: usize, col: usize, val: []u8, blobOff: u32) -> usize {
     var src: usize
-    if pages.sizes[r] != 0 {
-        src = rowOffset(r)
+    if state.pages.sizes[r] != 0 {
+        src = rowOffsetIn(state, r)
     }
-    let end = src + (pages.sizes[r] as usize)
+    let end = src + (state.pages.sizes[r] as usize)
     var n: usize
-    let tid = g_tbl.row_tbl[r]
-    for c in 0..g_tbl.cols[tid] {
+    let tid = state.table.row_tbl[r]
+    for c in 0..state.table.cols[tid] {
         var next = src
         if src < end {
-            next = nextCell(src)
+            next = nextCellIn(state, src)
         }
         if c != col {
             if src == end {
-                pages.scratch[n] = 0
+                state.pages.scratch[n] = 0
                 n += 1
             } else {
-                n += tbl_copy(pages.scratch, n, pages.data[src..next])
+                n += tbl_copy(state.pages.scratch, n, state.pages.data[src..next])
             }
         } else if val.len > TBL_INLINE_CAP {
-            pages.scratch[n] = 255
-            wire.WirePutU32LE(pages.scratch, n + 1, blobOff)
-            wire.WirePutU32LE(pages.scratch, n + 5, val.len as u32)
+            state.pages.scratch[n] = 255
+            wire.WirePutU32LE(state.pages.scratch, n + 1, blobOff)
+            wire.WirePutU32LE(state.pages.scratch, n + 5, val.len as u32)
             n += 9
         } else {
-            pages.scratch[n] = val.len as u8
+            state.pages.scratch[n] = val.len as u8
             n += 1
-            n += tbl_copy(pages.scratch, n, val)
+            n += tbl_copy(state.pages.scratch, n, val)
         }
         src = next
     }
-    if n == g_tbl.cols[tid] as usize {
+    if n == state.table.cols[tid] as usize {
         return n
     }
-    if (8usize << sizeClass(n)) > TblPageBudget() - pages.bytes + rowSlotBytes(r) {
+    if (8usize << sizeClass(n)) > TblPageBudgetIn(state) - state.pages.bytes + rowSlotBytesIn(state, r) {
         return 0
     }
     return n
 }
 
-func prepareCell(r: usize, col: usize, val: []u8) -> usize {
-    return prepareCellWithBlob(r, col, val, 0)
+func prepareCellIn(state: &mut TableEngine, r: usize, col: usize, val: []u8) -> usize {
+    return prepareCellWithBlobIn(state, r, col, val, 0)
 }
 
-func freeCellBlob(r: usize, col: usize) {
-    if pages.sizes[r] == 0 {
+func freeCellBlobIn(state: &mut TableEngine, r: usize, col: usize) {
+    if state.pages.sizes[r] == 0 {
         return
     }
-    var p = rowOffset(r)
-    let end = p + (pages.sizes[r] as usize)
+    var p = rowOffsetIn(state, r)
+    let end = p + (state.pages.sizes[r] as usize)
     for i in 0..col {
         if p == end {
             return
         }
-        p = nextCell(p)
+        p = nextCellIn(state, p)
     }
-    if p < end && pages.data[p] == 255 {
-        let off = wire.WireGetU32LE(pages.data, p + 1)
-        let len = wire.WireGetU32LE(pages.data, p + 5) as usize
-        blobFree(off, len)
+    if p < end && state.pages.data[p] == 255 {
+        let off = wire.WireGetU32LE(state.pages.data, p + 1)
+        let len = wire.WireGetU32LE(state.pages.data, p + 5) as usize
+        blobFreeIn(state, off, len)
     }
 }
 
-func installCell(r: usize, n: usize) {
-    if n == g_tbl.cols[g_tbl.row_tbl[r]] as usize {
-        freeRecord(r)
+func installCellIn(state: &mut TableEngine, r: usize, n: usize) {
+    if n == state.table.cols[state.table.row_tbl[r]] as usize {
+        freeRecordIn(state, r)
     } else {
-        storeRecord(r, pages.scratch[0..n])
+        let dst = reserveRecordIn(state, r, n)
+        tbl_copy(state.pages.data, dst, state.pages.scratch[0..n])
     }
 }
 
@@ -308,4 +307,21 @@ verify "page_slots"(rank: u32, offset: u16, bytes: u16) {
     verify.invariant((p + 1) * 8192 == p * 8192 + 8192, "adjacent page boundaries coincide")
     verify.invariant(!(pos + width <= 8192) || pos <= 8192, "an in-page write starts inside the page")
     verify.invariant(!(pos + width <= 8192) || width <= 8192, "an in-page write cannot overflow another page")
+}
+
+// Standalone callers continue to use the default instance.
+func TblSetPageBudget(bytes: usize) {
+    TblSetPageBudgetIn(&mut defaultTables, bytes)
+}
+
+func TblPageBudget() -> usize {
+    return TblPageBudgetIn(&mut defaultTables)
+}
+
+func TblPageCount() -> usize {
+    return TblPageCountIn(&mut defaultTables)
+}
+
+func TblPageBytes() -> usize {
+    return TblPageBytesIn(&mut defaultTables)
 }

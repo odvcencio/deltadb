@@ -37,8 +37,8 @@ test "triSeenInsert distinguishes new duplicate and probe table full" {
     g_srch.tri_seen_gen += 1
     let gen = g_srch.tri_seen_gen
     // First insert returns 1, repeat returns 0.
-    assert(triSeenInsert(0x00414243u32, gen) == 1)
-    assert(triSeenInsert(0x00414243u32, gen) == 0)
+    assert(g_srch.triSeenInsert(0x00414243u32, gen) == 1)
+    assert(g_srch.triSeenInsert(0x00414243u32, gen) == 0)
     // Saturate all TRI_SEEN_PROBES slots starting from a target key's home slot.
     let targetKey: u32 = 0x00123456u32
     let startSlot = ((targetKey * 2654435761u32) >> 16u32) as usize
@@ -48,10 +48,10 @@ test "triSeenInsert distinguishes new duplicate and probe table full" {
         g_srch.tri_seen_key[s] = 0x00700000u32 + (p as u32)
     }
     // Must return -1 (full), NEVER 0 (duplicate).
-    assert(triSeenInsert(targetKey, gen) == -1)
+    assert(g_srch.triSeenInsert(targetKey, gen) == -1)
     // Place targetKey inside its own probe window and verify it returns 0 (duplicate).
     g_srch.tri_seen_key[(startSlot + 5) & 65535] = targetKey
-    assert(triSeenInsert(targetKey, gen) == 0)
+    assert(g_srch.triSeenInsert(targetKey, gen) == 0)
 }
 
 test "normalize utf8 checked rejects output overflow" {

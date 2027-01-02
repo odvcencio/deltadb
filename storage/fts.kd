@@ -45,25 +45,23 @@ struct FtsStore {
     post_free_count: usize,
 }
 
-var g_fts: FtsStore
+func FtsCountIn(state: &mut TableEngine) -> usize { return state.fts.count }
 
-func FtsCount() -> usize { return g_fts.count }
-
-func FtsReset() {
-    g_fts.count = 0
-    g_fts.term_count = 0
-    g_fts.term_used = 0
-    g_fts.post_used = 0
-    g_fts.post_free_count = 0
+func FtsResetIn(state: &mut TableEngine) {
+    state.fts.count = 0
+    state.fts.term_count = 0
+    state.fts.term_used = 0
+    state.fts.post_used = 0
+    state.fts.post_free_count = 0
     for i in 0..FTS_MAX_INDEXES {
-        g_fts.name_len[i] = 0
-        g_fts.tids[i] = 255
-        g_fts.cids[i] = 255
-        g_fts.doc_count[i] = 0
-        g_fts.doc_limit[i] = 0
-        g_fts.total_tokens[i] = 0
+        state.fts.name_len[i] = 0
+        state.fts.tids[i] = 255
+        state.fts.cids[i] = 255
+        state.fts.doc_count[i] = 0
+        state.fts.doc_limit[i] = 0
+        state.fts.total_tokens[i] = 0
     }
-    for i in 0..FTS_HASH_SLOTS { g_fts.term_head[i] = 0 }
+    for i in 0..FTS_HASH_SLOTS { state.fts.term_head[i] = 0 }
 }
 
 func ftsLn(x: f64) -> f64 {
@@ -103,88 +101,88 @@ func ftsHashTerm(fid: u8, tok: []u8) -> usize {
     return (h as usize) & (FTS_HASH_SLOTS - 1)
 }
 
-func ftsFindTerm(fid: u8, tok: []u8, create: bool) -> i32 {
+func ftsFindTermIn(state: &mut TableEngine, fid: u8, tok: []u8, create: bool) -> i32 {
     let slot = ftsHashTerm(fid, tok)
-    var link = g_fts.term_head[slot]
+    var link = state.fts.term_head[slot]
     while link != 0 {
         let tidx = (link as usize) - 1
-        if g_fts.term_fid[tidx] == fid && (g_fts.term_len[tidx] as usize) == tok.len {
-            let off = g_fts.term_off[tidx] as usize
-            if TblEqual(g_fts.term_pool[off..off + tok.len], tok) {
+        if state.fts.term_fid[tidx] == fid && (state.fts.term_len[tidx] as usize) == tok.len {
+            let off = state.fts.term_off[tidx] as usize
+            if TblEqual(state.fts.term_pool[off..off + tok.len], tok) {
                 return tidx as i32
             }
         }
-        link = g_fts.term_next[tidx]
+        link = state.fts.term_next[tidx]
     }
-    if !create || g_fts.term_count >= FTS_MAX_TERMS || g_fts.term_used + tok.len > FTS_TERM_POOL {
+    if !create || state.fts.term_count >= FTS_MAX_TERMS || state.fts.term_used + tok.len > FTS_TERM_POOL {
         return -1
     }
-    let id = g_fts.term_count
-    g_fts.term_count += 1
-    let off = g_fts.term_used
-    tbl_copy(g_fts.term_pool, off, tok)
-    g_fts.term_used = off + tok.len
-    g_fts.term_fid[id] = fid
-    g_fts.term_off[id] = off as u32
-    g_fts.term_len[id] = tok.len as u8
-    g_fts.term_df[id] = 0
-    g_fts.term_post[id] = 0
-    g_fts.term_next[id] = g_fts.term_head[slot]
-    g_fts.term_head[slot] = (id + 1) as u32
+    let id = state.fts.term_count
+    state.fts.term_count += 1
+    let off = state.fts.term_used
+    tbl_copy(state.fts.term_pool, off, tok)
+    state.fts.term_used = off + tok.len
+    state.fts.term_fid[id] = fid
+    state.fts.term_off[id] = off as u32
+    state.fts.term_len[id] = tok.len as u8
+    state.fts.term_df[id] = 0
+    state.fts.term_post[id] = 0
+    state.fts.term_next[id] = state.fts.term_head[slot]
+    state.fts.term_head[slot] = (id + 1) as u32
     return id as i32
 }
 
-func ftsAllocPost() -> u32 {
-    if g_fts.post_free_count > 0 {
-        g_fts.post_free_count -= 1
-        return g_fts.post_free[g_fts.post_free_count]
+func ftsAllocPostIn(state: &mut TableEngine) -> u32 {
+    if state.fts.post_free_count > 0 {
+        state.fts.post_free_count -= 1
+        return state.fts.post_free[state.fts.post_free_count]
     }
-    if g_fts.post_used + 1 >= FTS_MAX_POSTINGS { return 0 }
-    g_fts.post_used += 1
-    return g_fts.post_used as u32
+    if state.fts.post_used + 1 >= FTS_MAX_POSTINGS { return 0 }
+    state.fts.post_used += 1
+    return state.fts.post_used as u32
 }
 
-func ftsFreePost(p: u32) {
-    if p == 0 || g_fts.post_free_count >= FTS_MAX_POSTINGS { return }
-    g_fts.post_free[g_fts.post_free_count] = p
-    g_fts.post_free_count += 1
+func ftsFreePostIn(state: &mut TableEngine, p: u32) {
+    if p == 0 || state.fts.post_free_count >= FTS_MAX_POSTINGS { return }
+    state.fts.post_free[state.fts.post_free_count] = p
+    state.fts.post_free_count += 1
 }
 
-func ftsUpdateTermPost(tidx: usize, row: u32, add: bool) {
+func ftsUpdateTermPostIn(state: &mut TableEngine, tidx: usize, row: u32, add: bool) {
     var prev: u32 = 0
-    var cur = g_fts.term_post[tidx]
+    var cur = state.fts.term_post[tidx]
     while cur != 0 {
         let idx = (cur as usize) - 1
-        if g_fts.post_row[idx] == row {
+        if state.fts.post_row[idx] == row {
             if add {
-                if g_fts.post_tf[idx] < 65535 { g_fts.post_tf[idx] += 1 }
+                if state.fts.post_tf[idx] < 65535 { state.fts.post_tf[idx] += 1 }
             } else {
-                if g_fts.post_tf[idx] > 1 {
-                    g_fts.post_tf[idx] -= 1
+                if state.fts.post_tf[idx] > 1 {
+                    state.fts.post_tf[idx] -= 1
                 } else {
-                    if prev == 0 { g_fts.term_post[tidx] = g_fts.post_next[idx] }
-                    else { g_fts.post_next[(prev as usize) - 1] = g_fts.post_next[idx] }
-                    if g_fts.term_df[tidx] > 0 { g_fts.term_df[tidx] -= 1 }
-                    ftsFreePost(cur)
+                    if prev == 0 { state.fts.term_post[tidx] = state.fts.post_next[idx] }
+                    else { state.fts.post_next[(prev as usize) - 1] = state.fts.post_next[idx] }
+                    if state.fts.term_df[tidx] > 0 { state.fts.term_df[tidx] -= 1 }
+                    ftsFreePostIn(state, cur)
                 }
             }
             return
         }
         prev = cur
-        cur = g_fts.post_next[idx]
+        cur = state.fts.post_next[idx]
     }
     if !add { return }
-    let node = ftsAllocPost()
+    let node = ftsAllocPostIn(state)
     if node == 0 { return }
     let idx = (node as usize) - 1
-    g_fts.post_row[idx] = row
-    g_fts.post_tf[idx] = 1
-    g_fts.post_next[idx] = g_fts.term_post[tidx]
-    g_fts.term_post[tidx] = node
-    g_fts.term_df[tidx] += 1
+    state.fts.post_row[idx] = row
+    state.fts.post_tf[idx] = 1
+    state.fts.post_next[idx] = state.fts.term_post[tidx]
+    state.fts.term_post[tidx] = node
+    state.fts.term_df[tidx] += 1
 }
 
-func ftsApplyText(fid: usize, row: usize, text: []u8, add: bool) {
+func ftsApplyTextIn(state: &mut TableEngine, fid: usize, row: usize, text: []u8, add: bool) {
     if row >= FTS_MAX_DOCS { return }
     var tok: [32]u8
     var tokens: u32 = 0
@@ -197,139 +195,139 @@ func ftsApplyText(fid: usize, row: usize, text: []u8, add: bool) {
             i += 1
         }
         if tlen >= 2 && tlen <= 32 {
-            let tidx = ftsFindTerm(fid as u8, tok[0..tlen], add)
+            let tidx = ftsFindTermIn(state, fid as u8, tok[0..tlen], add)
             if tidx >= 0 {
-                ftsUpdateTermPost(tidx as usize, row as u32, add)
+                ftsUpdateTermPostIn(state, tidx as usize, row as u32, add)
                 tokens += 1
             }
         }
     }
     let dlIdx = fid * FTS_MAX_DOCS + row
     if add {
-        if row + 1 > g_fts.doc_limit[fid] { g_fts.doc_limit[fid] = row + 1 }
-        if g_fts.doc_len[dlIdx] == 0 && tokens > 0 { g_fts.doc_count[fid] += 1 }
-        g_fts.doc_len[dlIdx] = min(tokens as usize, 65535) as u16
-        g_fts.total_tokens[fid] += tokens as u64
+        if row + 1 > state.fts.doc_limit[fid] { state.fts.doc_limit[fid] = row + 1 }
+        if state.fts.doc_len[dlIdx] == 0 && tokens > 0 { state.fts.doc_count[fid] += 1 }
+        state.fts.doc_len[dlIdx] = min(tokens as usize, 65535) as u16
+        state.fts.total_tokens[fid] += tokens as u64
     } else {
-        let old = g_fts.doc_len[dlIdx] as u64
+        let old = state.fts.doc_len[dlIdx] as u64
         if old > 0 {
-            if g_fts.doc_count[fid] > 0 { g_fts.doc_count[fid] -= 1 }
-            if g_fts.total_tokens[fid] >= old { g_fts.total_tokens[fid] -= old }
-            else { g_fts.total_tokens[fid] = 0 }
+            if state.fts.doc_count[fid] > 0 { state.fts.doc_count[fid] -= 1 }
+            if state.fts.total_tokens[fid] >= old { state.fts.total_tokens[fid] -= old }
+            else { state.fts.total_tokens[fid] = 0 }
         }
-        g_fts.doc_len[dlIdx] = 0
+        state.fts.doc_len[dlIdx] = 0
     }
 }
 
-func FtsCreateIndex(name: []u8, tid: i32, cid: i32) -> i32 {
-    if !tbl_column(tid, cid) || g_fts.count >= FTS_MAX_INDEXES || name.len == 0 || name.len > 32 {
+func FtsCreateIndexIn(state: &mut TableEngine, name: []u8, tid: i32, cid: i32) -> i32 {
+    if !tbl_columnIn(state, tid, cid) || state.fts.count >= FTS_MAX_INDEXES || name.len == 0 || name.len > 32 {
         return -1
     }
-    let existing = FtsFindIndex(tid, cid)
+    let existing = FtsFindIndexIn(state, tid, cid)
     if existing >= 0 { return existing }
-    let fid = g_fts.count
-    g_fts.count += 1
-    g_fts.name_len[fid] = name.len as u8
-    tbl_copy(g_fts.names, fid * 32, name)
-    g_fts.tids[fid] = tid as u8
-    g_fts.cids[fid] = cid as u8
-    g_fts.doc_count[fid] = 0
-    g_fts.total_tokens[fid] = 0
+    let fid = state.fts.count
+    state.fts.count += 1
+    state.fts.name_len[fid] = name.len as u8
+    tbl_copy(state.fts.names, fid * 32, name)
+    state.fts.tids[fid] = tid as u8
+    state.fts.cids[fid] = cid as u8
+    state.fts.doc_count[fid] = 0
+    state.fts.total_tokens[fid] = 0
     let base = fid * FTS_MAX_DOCS
-    for r in 0..min(g_tbl.limit, FTS_MAX_DOCS) {
-        g_fts.doc_len[base + r] = 0
-        if tbl_live(r, tid) && !TblIsNull(r as i32, cid) {
-            ftsApplyText(fid, r, tbl_cell(r, cid as usize), true)
+    for r in 0..min(state.table.limit, FTS_MAX_DOCS) {
+        state.fts.doc_len[base + r] = 0
+        if tbl_liveIn(state, r, tid) && !TblIsNullIn(state, r as i32, cid) {
+            ftsApplyTextIn(state, fid, r, tbl_cellIn(state, r, cid as usize), true)
         }
     }
     return fid as i32
 }
 
-func FtsFindIndex(tid: i32, cid: i32) -> i32 {
-    if g_fts.count == 0 { return -1 }
-    for i in 0..g_fts.count {
-        if g_fts.tids[i] == (tid as u8) && g_fts.cids[i] == (cid as u8) { return i as i32 }
+func FtsFindIndexIn(state: &mut TableEngine, tid: i32, cid: i32) -> i32 {
+    if state.fts.count == 0 { return -1 }
+    for i in 0..state.fts.count {
+        if state.fts.tids[i] == (tid as u8) && state.fts.cids[i] == (cid as u8) { return i as i32 }
     }
     return -1
 }
 
-func FtsFindIndexByName(name: []u8) -> i32 {
-    for i in 0..g_fts.count {
+func FtsFindIndexByNameIn(state: &mut TableEngine, name: []u8) -> i32 {
+    for i in 0..state.fts.count {
         let off = i * 32
-        let len = g_fts.name_len[i] as usize
-        if wire.PgwEq(g_fts.names[off..off + len], name) { return i as i32 }
+        let len = state.fts.name_len[i] as usize
+        if wire.PgwEq(state.fts.names[off..off + len], name) { return i as i32 }
     }
     return -1
 }
 
-func FtsOnRowDelete(r: usize, tid: u8) {
-    if g_fts.count == 0 || r >= FTS_MAX_DOCS { return }
-    for fid in 0..g_fts.count {
-        if g_fts.tids[fid] == tid {
-            let cid = g_fts.cids[fid] as i32
-            if !TblIsNull(r as i32, cid) {
-                ftsApplyText(fid, r, tbl_cell(r, cid as usize), false)
+func FtsOnRowDeleteIn(state: &mut TableEngine, r: usize, tid: u8) {
+    if state.fts.count == 0 || r >= FTS_MAX_DOCS { return }
+    for fid in 0..state.fts.count {
+        if state.fts.tids[fid] == tid {
+            let cid = state.fts.cids[fid] as i32
+            if !TblIsNullIn(state, r as i32, cid) {
+                ftsApplyTextIn(state, fid, r, tbl_cellIn(state, r, cid as usize), false)
             }
         }
     }
 }
 
-func FtsOnCellBefore(r: usize, tid: u8, cid: i32) {
-    if g_fts.count == 0 || r >= FTS_MAX_DOCS { return }
-    for fid in 0..g_fts.count {
-        if g_fts.tids[fid] == tid && (g_fts.cids[fid] as i32) == cid {
-            if !TblIsNull(r as i32, cid) {
-                ftsApplyText(fid, r, tbl_cell(r, cid as usize), false)
+func FtsOnCellBeforeIn(state: &mut TableEngine, r: usize, tid: u8, cid: i32) {
+    if state.fts.count == 0 || r >= FTS_MAX_DOCS { return }
+    for fid in 0..state.fts.count {
+        if state.fts.tids[fid] == tid && (state.fts.cids[fid] as i32) == cid {
+            if !TblIsNullIn(state, r as i32, cid) {
+                ftsApplyTextIn(state, fid, r, tbl_cellIn(state, r, cid as usize), false)
             }
         }
     }
 }
 
-func FtsOnCellAfter(r: usize, tid: u8, cid: i32, val: []u8) {
-    if g_fts.count == 0 || r >= FTS_MAX_DOCS { return }
-    for fid in 0..g_fts.count {
-        if g_fts.tids[fid] == tid && (g_fts.cids[fid] as i32) == cid {
-            ftsApplyText(fid, r, val, true)
+func FtsOnCellAfterIn(state: &mut TableEngine, r: usize, tid: u8, cid: i32, val: []u8) {
+    if state.fts.count == 0 || r >= FTS_MAX_DOCS { return }
+    for fid in 0..state.fts.count {
+        if state.fts.tids[fid] == tid && (state.fts.cids[fid] as i32) == cid {
+            ftsApplyTextIn(state, fid, r, val, true)
         }
     }
 }
 
-func FtsRebuildIndex(fid: usize) {
+func FtsRebuildIndexIn(state: &mut TableEngine, fid: usize) {
     // Re-scan if undo rolled back rows on an FTS-indexed table.
-    let tid = g_fts.tids[fid] as i32
-    let cid = g_fts.cids[fid] as i32
-    if tid < 0 || (tid as usize) >= g_tbl.tables { return }
+    let tid = state.fts.tids[fid] as i32
+    let cid = state.fts.cids[fid] as i32
+    if tid < 0 || (tid as usize) >= state.table.tables { return }
     // Clear existing terms for this fid cleanly.
-    g_fts.doc_count[fid] = 0
-    g_fts.total_tokens[fid] = 0
+    state.fts.doc_count[fid] = 0
+    state.fts.total_tokens[fid] = 0
     let base = fid * FTS_MAX_DOCS
-    let clearEnd = max(g_fts.doc_limit[fid], min(g_tbl.limit, FTS_MAX_DOCS))
+    let clearEnd = max(state.fts.doc_limit[fid], min(state.table.limit, FTS_MAX_DOCS))
     for r in 0..clearEnd {
-        g_fts.doc_len[base + r] = 0
+        state.fts.doc_len[base + r] = 0
     }
-    g_fts.doc_limit[fid] = 0
-    for i in 0..g_fts.term_count {
-        if g_fts.term_fid[i] == (fid as u8) {
-            var cur = g_fts.term_post[i]
+    state.fts.doc_limit[fid] = 0
+    for i in 0..state.fts.term_count {
+        if state.fts.term_fid[i] == (fid as u8) {
+            var cur = state.fts.term_post[i]
             while cur != 0 {
-                let nxt = g_fts.post_next[(cur as usize) - 1]
-                ftsFreePost(cur)
+                let nxt = state.fts.post_next[(cur as usize) - 1]
+                ftsFreePostIn(state, cur)
                 cur = nxt
             }
-            g_fts.term_post[i] = 0
-            g_fts.term_df[i] = 0
+            state.fts.term_post[i] = 0
+            state.fts.term_df[i] = 0
         }
     }
-    for r in 0..min(g_tbl.limit, FTS_MAX_DOCS) {
-        if tbl_live(r, tid) && !TblIsNull(r as i32, cid) {
-            ftsApplyText(fid, r, tbl_cell(r, cid as usize), true)
+    for r in 0..min(state.table.limit, FTS_MAX_DOCS) {
+        if tbl_liveIn(state, r, tid) && !TblIsNullIn(state, r as i32, cid) {
+            ftsApplyTextIn(state, fid, r, tbl_cellIn(state, r, cid as usize), true)
         }
     }
 }
 
-func FtsRebuildAll() {
-    if g_fts.count == 0 { return }
-    for fid in 0..g_fts.count { FtsRebuildIndex(fid) }
+func FtsRebuildAllIn(state: &mut TableEngine) {
+    if state.fts.count == 0 { return }
+    for fid in 0..state.fts.count { FtsRebuildIndexIn(state, fid) }
 }
 
 func ftsBm25Term(nDocs: f64, df: f64, tf: f64, dl: f64, avgdl: f64) -> f64 {
@@ -343,16 +341,16 @@ func ftsBm25Term(nDocs: f64, df: f64, tf: f64, dl: f64, avgdl: f64) -> f64 {
     return idf * ((tf * (k1 + 1.0)) / denom)
 }
 
-func FtsScoreRow(fid: i32, row: i32, query: []u8) -> f32 {
-    if fid < 0 || (fid as usize) >= g_fts.count || row < 0 || (row as usize) >= FTS_MAX_DOCS {
+func FtsScoreRowIn(state: &mut TableEngine, fid: i32, row: i32, query: []u8) -> f32 {
+    if fid < 0 || (fid as usize) >= state.fts.count || row < 0 || (row as usize) >= FTS_MAX_DOCS {
         return 0.0f32
     }
     let f = fid as usize
-    let nDocs = g_fts.doc_count[f] as f64
+    let nDocs = state.fts.doc_count[f] as f64
     if nDocs <= 0.0 { return 0.0f32 }
-    var avgdl = (g_fts.total_tokens[f] as f64) / nDocs
+    var avgdl = (state.fts.total_tokens[f] as f64) / nDocs
     if avgdl < 1.0 { avgdl = 1.0 }
-    let dl = g_fts.doc_len[f * FTS_MAX_DOCS + (row as usize)] as f64
+    let dl = state.fts.doc_len[f * FTS_MAX_DOCS + (row as usize)] as f64
     if dl <= 0.0 { return 0.0f32 }
     var tok: [32]u8
     var score: f64 = 0.0
@@ -365,32 +363,32 @@ func FtsScoreRow(fid: i32, row: i32, query: []u8) -> f32 {
             i += 1
         }
         if tlen < 2 { continue }
-        let tidx = ftsFindTerm(f as u8, tok[0..tlen], false)
+        let tidx = ftsFindTermIn(state, f as u8, tok[0..tlen], false)
         if tidx < 0 { continue }
-        let df = g_fts.term_df[tidx as usize] as f64
-        var cur = g_fts.term_post[tidx as usize]
+        let df = state.fts.term_df[tidx as usize] as f64
+        var cur = state.fts.term_post[tidx as usize]
         while cur != 0 {
             let idx = (cur as usize) - 1
-            if g_fts.post_row[idx] == (row as u32) {
-                score += ftsBm25Term(nDocs, df, g_fts.post_tf[idx] as f64, dl, avgdl)
+            if state.fts.post_row[idx] == (row as u32) {
+                score += ftsBm25Term(nDocs, df, state.fts.post_tf[idx] as f64, dl, avgdl)
                 break
             }
-            cur = g_fts.post_next[idx]
+            cur = state.fts.post_next[idx]
         }
     }
     return score as f32
 }
 
 // Accumulates exact BM25 scores over inverted postings and sorts descending.
-func FtsSearchBm25(fid: i32, query: []u8, mut outRows: []mut u32, mut outScores: []mut f32) -> usize {
-    if fid < 0 || (fid as usize) >= g_fts.count || outRows.len == 0 { return 0 }
+func FtsSearchBm25In(state: &mut TableEngine, fid: i32, query: []u8, mut outRows: []mut u32, mut outScores: []mut f32) -> usize {
+    if fid < 0 || (fid as usize) >= state.fts.count || outRows.len == 0 { return 0 }
     let f = fid as usize
-    let nDocs = g_fts.doc_count[f] as f64
+    let nDocs = state.fts.doc_count[f] as f64
     if nDocs <= 0.0 { return 0 }
-    var avgdl = (g_fts.total_tokens[f] as f64) / nDocs
+    var avgdl = (state.fts.total_tokens[f] as f64) / nDocs
     if avgdl < 1.0 { avgdl = 1.0 }
     let dlBase = f * FTS_MAX_DOCS
-    let tid = g_fts.tids[f] as i32
+    let tid = state.fts.tids[f] as i32
     var count: usize = 0
     var tok: [32]u8
     var i: usize = 0
@@ -402,16 +400,16 @@ func FtsSearchBm25(fid: i32, query: []u8, mut outRows: []mut u32, mut outScores:
             i += 1
         }
         if tlen < 2 { continue }
-        let tidx = ftsFindTerm(f as u8, tok[0..tlen], false)
+        let tidx = ftsFindTermIn(state, f as u8, tok[0..tlen], false)
         if tidx < 0 { continue }
-        let df = g_fts.term_df[tidx as usize] as f64
-        var cur = g_fts.term_post[tidx as usize]
+        let df = state.fts.term_df[tidx as usize] as f64
+        var cur = state.fts.term_post[tidx as usize]
         while cur != 0 {
             let idx = (cur as usize) - 1
-            let r = g_fts.post_row[idx]
-            if (r as usize) < g_tbl.limit && tbl_live(r as usize, tid) {
-                let dl = g_fts.doc_len[dlBase + (r as usize)] as f64
-                let sc = ftsBm25Term(nDocs, df, g_fts.post_tf[idx] as f64, dl, avgdl) as f32
+            let r = state.fts.post_row[idx]
+            if (r as usize) < state.table.limit && tbl_liveIn(state, r as usize, tid) {
+                let dl = state.fts.doc_len[dlBase + (r as usize)] as f64
+                let sc = ftsBm25Term(nDocs, df, state.fts.post_tf[idx] as f64, dl, avgdl) as f32
                 var found = false
                 for k in 0..count {
                     if outRows[k] == r {
@@ -426,7 +424,7 @@ func FtsSearchBm25(fid: i32, query: []u8, mut outRows: []mut u32, mut outScores:
                     count += 1
                 }
             }
-            cur = g_fts.post_next[idx]
+            cur = state.fts.post_next[idx]
         }
     }
     // Sort descending by score (stable by row id on tie).
@@ -445,4 +443,53 @@ func FtsSearchBm25(fid: i32, query: []u8, mut outRows: []mut u32, mut outScores:
         a += 1
     }
     return count
+}
+
+// Standalone callers continue to use the default instance.
+func FtsCount() -> usize {
+    return FtsCountIn(&mut defaultTables)
+}
+
+func FtsReset() {
+    FtsResetIn(&mut defaultTables)
+}
+
+func FtsCreateIndex(name: []u8, tid: i32, cid: i32) -> i32 {
+    return FtsCreateIndexIn(&mut defaultTables, name, tid, cid)
+}
+
+func FtsFindIndex(tid: i32, cid: i32) -> i32 {
+    return FtsFindIndexIn(&mut defaultTables, tid, cid)
+}
+
+func FtsFindIndexByName(name: []u8) -> i32 {
+    return FtsFindIndexByNameIn(&mut defaultTables, name)
+}
+
+func FtsOnRowDelete(r: usize, tid: u8) {
+    FtsOnRowDeleteIn(&mut defaultTables, r, tid)
+}
+
+func FtsOnCellBefore(r: usize, tid: u8, cid: i32) {
+    FtsOnCellBeforeIn(&mut defaultTables, r, tid, cid)
+}
+
+func FtsOnCellAfter(r: usize, tid: u8, cid: i32, val: []u8) {
+    FtsOnCellAfterIn(&mut defaultTables, r, tid, cid, val)
+}
+
+func FtsRebuildIndex(fid: usize) {
+    FtsRebuildIndexIn(&mut defaultTables, fid)
+}
+
+func FtsRebuildAll() {
+    FtsRebuildAllIn(&mut defaultTables)
+}
+
+func FtsScoreRow(fid: i32, row: i32, query: []u8) -> f32 {
+    return FtsScoreRowIn(&mut defaultTables, fid, row, query)
+}
+
+func FtsSearchBm25(fid: i32, query: []u8, mut outRows: []mut u32, mut outScores: []mut f32) -> usize {
+    return FtsSearchBm25In(&mut defaultTables, fid, query, outRows, outScores)
 }

@@ -1,0 +1,71 @@
+pkg main
+
+import (
+    std.text
+    deltadb.storage
+)
+
+test "WAL observers see durable publication, matching sources and one notice per batch" uses /fs:rw, /clock:ro, /env:ro {
+    var path: [512]u8
+    var digits: [24]u8
+    var p = text.Put(path[..], 0, str.as_bytes(os.env("TMPDIR") ?? "/tmp"))
+    p = text.Put(path[..], p, b"/deltadb-watcher-")
+    p = text.Put(path[..], p, text.FormatU64(clock.mono_ns() as u64, digits[..]) ?? b"")
+    let dir = path[0..p].as_str()
+    assert(!fs.exists(dir))
+    let _ = storage.WalOpen(dir)?
+    defer {
+        storage.WalClose()
+        let n = text.Put(path[..], p, b"/active.wal")
+        fs.unlink(path[0..n].as_str())
+        let checkpoint = text.Put(path[..], p, b"/checkpoint.ref")
+        fs.unlink(path[0..checkpoint].as_str())
+        fs.rmdir(dir)
+    }
+    let saved = db.commit_lsn
+    let term = db.term
+    db.term = 1
+    defer {
+        db.term = term
+        markCommitted(saved)
+        invalidateWatchers()
+    }
+    let color = watchWal(WatchTopic.Key, b"color")?
+    let peer = watchWal(WatchTopic.Key, b"color")?
+    let other = watchWal(WatchTopic.Key, b"name")?
+    let table = watchWal(WatchTopic.Table, b"orders")?
+    let idle = watchWal(WatchTopic.Table, b"items")?
+    appendRecord(9, b"\x05\x09\x00\x05colorred\x06\x06\x00\x05color")?
+    assert(peekWal(color)? == 1 && peekWal(peer)? == 1 && peekWal(other)? == 0)
+    assert(!acknowledgeWal(color, 2) && acknowledgeWal(color, 1))
+    assert(peekWal(color)? == 0 && peekWal(peer)? == 1)
+    appendRecord(SQL_VALUES, b"INSERT INTO orders(id) VALUES (1)")?
+    assert(peekWal(table)? == 2 && peekWal(idle)? == 0)
+    appendRecord(SQL_VALUES, b"CREATE INDEX by_id ON orders(id)")?
+    assert(peekWal(idle)? == 3 && peekWal(table)? == 2)
+    assert(acknowledgeWal(table, 2) && peekWal(table)? == 3)
+}
+
+test "a slow WAL listener must resync while fast peers and reused handles remain isolated" {
+    let saved = db.commit_lsn
+    defer {
+        markCommitted(saved)
+        invalidateWatchers()
+    }
+    let slow = watchWal(WatchTopic.Key, b"k")?
+    let fast = watchWal(WatchTopic.Key, b"k")?
+    let mask = walInterest(5, b"\x01kv")
+    for i in 0..WAL_WINDOW + 1 {
+        let lsn = (i as u64) + 1
+        markCommitted(lsn)
+        notifyWal(lsn, mask)
+        assert(acknowledgeWal(fast, lsn))
+    }
+    assert(peekWal(slow).err != 0 && peekWal(fast)? == 0)
+    assert(unwatchWal(slow))
+    let fresh = watchWal(WatchTopic.Key, b"k")?
+    assert(!unwatchWal(slow) && peekWal(slow).err != 0)
+    assert(peekWal(fresh)? == 0)
+    invalidateWatchers()
+    assert(peekWal(fresh).err != 0 && peekWal(fast).err != 0)
+}

@@ -1,0 +1,155 @@
+// The embedded API autocommits individual writes. This bounded change
+// stream records successful KV and relational mutations in that same order.
+// It is a live feed. Checkpoints remain the persistence boundary.
+pkg embed
+
+import (
+    deltadb.storage
+    deltadb.search
+)
+
+const (
+    CHANGE_SET: u8 = 1
+    CHANGE_DEL: u8 = 2
+    CHANGE_ROW: u8 = 3
+    CHANGE_INDEX: u8 = 4
+    CHANGE_CAP: u64 = 64
+)
+
+struct Change {
+    seq: u64,
+    kind: u8,
+    source: [96]u8,
+    sourceLen: usize,
+    value: [128]u8,
+    valueLen: usize,
+    row: i32,
+    column: i32,
+    oversized: bool,
+}
+
+struct ChangeLog {
+    seq: u64,
+    committed: u64,
+    entries: [64]Change,
+    generation: u64,
+    queryLimit: usize,
+    queries: [32]Projection,
+}
+
+struct Cursor {
+    slot: usize,
+    epoch: i64,
+    seq: u64,
+}
+
+var changes: [2]ChangeLog
+
+// Record only after mutation succeeds, while the owner is still leased.
+// Never truncate a key into a different key or a value into a false result.
+func (db: &Db) record(kind: u8, source: []u8, value: []u8, row: i32, column: i32) {
+    let seq = db.log[0].seq + 1
+    db.log[0].seq = seq
+    var event: Change
+    event.kind = kind
+    event.seq = seq
+    event.row = row
+    event.column = column
+    event.oversized = source.len > event.source.len || value.len > event.value.len
+    event.sourceLen = embCopy(event.source[..], 0, source)
+    event.valueLen = embCopy(event.value[..], 0, value)
+    db.log[0].entries[(seq % CHANGE_CAP) as usize] = event
+    db.markQueries(kind, source, column)
+}
+
+func (db: &Db) rowTable(row: usize) -> i32 {
+    for tid in 0..storage.TBL_MAX_TABLES {
+        if storage.TblRowLiveIn(db.tables(), row, tid as i32) {
+            return tid as i32
+        }
+    }
+    return -1
+}
+
+func (db: &Db) Subscribe() -> Cursor ! EmbedErr {
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    return Cursor.{ slot: db.slot, epoch: db.epoch, seq: db.log[0].seq }
+}
+
+// The consumer advances cursor.seq to the last delivered sequence only
+// after accepting a complete batch. Lagged requires a fresh snapshot.
+func (db: &Db) ReadChanges(cursor: &Cursor, mut out: []mut Change) -> usize ! EmbedErr {
+    if cursor.slot != db.slot || cursor.epoch != db.epoch || !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    return db.copyChanges(cursor, out, db.log[0].seq, false)?
+}
+
+// Capture a complete commit boundary under one lease. The consumer must
+// ignore out on error. No later writer can slip into a successful batch
+// between snapshotting the data and snapshotting the event stream.
+func (db: &Db) CheckpointSince(cursor: &Cursor, mut out: []mut Change) -> usize ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    if cursor.slot != db.slot || cursor.epoch != db.epoch || !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let count = db.copyChanges(cursor, out, db.log[0].seq, true)?
+    db.checkpointLocked()?
+    return count
+}
+
+// Independent consumers start at the last successful checkpoint. Writes
+// staged since then appear together at the next checkpoint, even in memory.
+func (db: &Db) SubscribeCommitted() -> Cursor ! EmbedErr {
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    return Cursor.{ slot: db.slot, epoch: db.epoch, seq: db.log[0].committed }
+}
+
+// One writer checkpoints once. Every reader can consume the same immutable
+// prefix without flushing, reading snapshots or opening another connection.
+func (db: &Db) ReadCommitted(cursor: &Cursor, mut out: []mut Change) -> usize ! EmbedErr {
+    if cursor.slot != db.slot || cursor.epoch != db.epoch || !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    return db.copyChanges(cursor, out, db.log[0].committed, true)?
+}
+
+func (db: &Db) copyChanges(cursor: &Cursor, mut out: []mut Change, end: u64, complete: bool) -> usize ! EmbedErr {
+    // Pending writes can overwrite a previously committed ring entry.
+    if cursor.seq > end || db.log[0].seq - cursor.seq > CHANGE_CAP {
+        fail EmbedErr.Lagged
+    }
+    var count = (end - cursor.seq) as usize
+    if out.len < count {
+        if complete {
+            fail EmbedErr.Full
+        }
+        count = out.len
+    }
+    for i in 0..count {
+        let seq = cursor.seq + (i as u64) + 1
+        out[i] = db.log[0].entries[(seq % CHANGE_CAP) as usize]
+    }
+    return count
+}
+
+// Preflight a reader's exact batch before committing. Reject a concurrent
+// mutation between the read and the checkpoint instead of flushing it too.
+func (db: &Db) CheckpointAt(cursor: &Cursor, expectedEnd: u64) -> void ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
+    if cursor.slot != db.slot || cursor.epoch != db.epoch || !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    if cursor.seq > expectedEnd || expectedEnd != db.log[0].seq || expectedEnd - cursor.seq > CHANGE_CAP {
+        fail EmbedErr.Lagged
+    }
+    db.checkpointLocked()?
+}

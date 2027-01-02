@@ -11,94 +11,92 @@ struct WideIndex {
     seen: [1048576]bool,
 }
 
-var wideIndex: WideIndex
-
 func wideBucket(i: usize, key: []u8) -> usize {
     return i * 262144 + ((TxHashBytes(key) as usize) & 262143)
 }
 
-func wideChange(i: usize, r: usize, remove: bool) {
-    let c = g_tbl.idx_col[i] as usize
-    let slot = wideBucket(i, tbl_cell(r, c))
+func wideChangeIn(state: &mut TableEngine, i: usize, r: usize, remove: bool) {
+    let c = state.table.idx_col[i] as usize
+    let slot = wideBucket(i, tbl_cellIn(state, r, c))
     let base = i * TBL_MAX_ROWS
     if remove {
-        let next = wideIndex.next[base + r]
-        let prev = wideIndex.prev[base + r]
+        let next = state.wideIndex.next[base + r]
+        let prev = state.wideIndex.prev[base + r]
         if prev == 0 {
-            wideIndex.heads[slot] = next
+            state.wideIndex.heads[slot] = next
         } else {
-            wideIndex.next[base + (prev as usize) - 1] = next
+            state.wideIndex.next[base + (prev as usize) - 1] = next
         }
         if next != 0 {
-            wideIndex.prev[base + (next as usize) - 1] = prev
+            state.wideIndex.prev[base + (next as usize) - 1] = prev
         }
     } else {
-        let old = wideIndex.heads[slot]
-        wideIndex.prev[base + r] = 0
-        wideIndex.next[base + r] = old
+        let old = state.wideIndex.heads[slot]
+        state.wideIndex.prev[base + r] = 0
+        state.wideIndex.next[base + r] = old
         if old != 0 {
-            wideIndex.prev[base + (old as usize) - 1] = (r + 1) as u32
+            state.wideIndex.prev[base + (old as usize) - 1] = (r + 1) as u32
         }
-        wideIndex.heads[slot] = (r + 1) as u32
+        state.wideIndex.heads[slot] = (r + 1) as u32
     }
 }
 
-func wideComplete(i: usize) -> bool {
-    let t = g_tbl.idx_tbl[i] as i32
-    let c = g_tbl.idx_col[i] as usize
+func wideCompleteIn(state: &mut TableEngine, i: usize) -> bool {
+    let t = state.table.idx_tbl[i] as i32
+    let c = state.table.idx_col[i] as usize
     let base = i * TBL_MAX_ROWS
-    for r in 0..g_tbl.limit {
-        wideIndex.seen[r] = false
+    for r in 0..state.table.limit {
+        state.wideIndex.seen[r] = false
     }
     for s in 0..262144 {
         let slot = i * 262144 + s
-        var link = wideIndex.heads[slot]
+        var link = state.wideIndex.heads[slot]
         var prev: u32
         while link != 0 {
             let r = (link as usize) - 1
-            if r >= g_tbl.limit || wideIndex.seen[r] || !tbl_live(r, t) || TblIsNull(r as i32, c as i32) {
+            if r >= state.table.limit || state.wideIndex.seen[r] || !tbl_liveIn(state, r, t) || TblIsNullIn(state, r as i32, c as i32) {
                 return false
             }
-            if wideIndex.prev[base + r] != prev || wideBucket(i, tbl_cell(r, c)) != slot {
+            if state.wideIndex.prev[base + r] != prev || wideBucket(i, tbl_cellIn(state, r, c)) != slot {
                 return false
             }
-            wideIndex.seen[r] = true
+            state.wideIndex.seen[r] = true
             prev = link
-            link = wideIndex.next[base + r]
+            link = state.wideIndex.next[base + r]
         }
     }
-    for r in 0..g_tbl.limit {
-        if wideIndex.seen[r] != (tbl_live(r, t) && !TblIsNull(r as i32, c as i32)) {
+    for r in 0..state.table.limit {
+        if state.wideIndex.seen[r] != (tbl_liveIn(state, r, t) && !TblIsNullIn(state, r as i32, c as i32)) {
             return false
         }
     }
     return true
 }
 
-func wideBuild(i: usize) {
-    wideIndex.wide[i] = true
+func wideBuildIn(state: &mut TableEngine, i: usize) {
+    state.wideIndex.wide[i] = true
     for j in 0..262144 {
-        wideIndex.heads[i * 262144 + j] = 0
+        state.wideIndex.heads[i * 262144 + j] = 0
     }
-    let t = g_tbl.idx_tbl[i] as i32
-    for r in 0..g_tbl.limit {
-        if tbl_live(r, t) {
-            idx_change(i, r, false)
+    let t = state.table.idx_tbl[i] as i32
+    for r in 0..state.table.limit {
+        if tbl_liveIn(state, r, t) {
+            idx_changeIn(state, i, r, false)
         }
     }
 }
 
-func wideLookup(i: usize, key: []u8, mut out: []mut u32) -> u32 {
-    let col = g_tbl.idx_col[i] as usize
-    var link = wideIndex.heads[wideBucket(i, key)]
+func wideLookupIn(state: &mut TableEngine, i: usize, key: []u8, mut out: []mut u32) -> u32 {
+    let col = state.table.idx_col[i] as usize
+    var link = state.wideIndex.heads[wideBucket(i, key)]
     var n: usize
     while link != 0 && n < out.len {
         let r = (link as usize) - 1
-        if SqlIndexHit(tbl_live(r, g_tbl.idx_tbl[i] as i32), TblIsNull(r as i32, col as i32), TblEqual(tbl_cell(r, col), key)) {
+        if SqlIndexHit(tbl_liveIn(state, r, state.table.idx_tbl[i] as i32), TblIsNullIn(state, r as i32, col as i32), TblEqual(tbl_cellIn(state, r, col), key)) {
             out[n] = r as u32
             n += 1
         }
-        link = wideIndex.next[i * TBL_MAX_ROWS + r]
+        link = state.wideIndex.next[i * TBL_MAX_ROWS + r]
     }
     return n as u32
 }

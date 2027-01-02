@@ -12,6 +12,8 @@ const (
 )
 
 struct VecStorage {
+    undo: VecUndoLog,
+    count: u32,
     codes: [2097152]u8,
     norm: [131072]f32,
     tags: [131072]u64,
@@ -32,95 +34,93 @@ struct VecUndoLog {
 }
 
 var g_vec: VecStorage
-var g_vec_undo: VecUndoLog
-var g_vec_count: u32 = 0
 
-func VecReset() {
-    for i in 0..g_vec.max_id + 1 {
+func (vectors: &mut VecStorage) VecReset() {
+    for i in 0..vectors.max_id + 1 {
         if i < VEC_CAP {
-            g_vec.used[i] = 0
+            vectors.used[i] = 0
         }
     }
-    g_vec.max_id = 0
-    g_vec_count = 0
-    g_vec_undo.count = 0
-    g_vec_undo.overflow = false
+    vectors.max_id = 0
+    vectors.count = 0
+    vectors.undo.count = 0
+    vectors.undo.overflow = false
 }
 
-func VecCount() -> u32 {
-    return g_vec_count
+func (vectors: &VecStorage) VecCount() -> u32 {
+    return vectors.count
 }
 
-func VecMaxId() -> usize {
-    return g_vec.max_id
+func (vectors: &VecStorage) VecMaxId() -> usize {
+    return vectors.max_id
 }
 
-func VecBeginUndo() {
-    g_vec_undo.count = 0
-    g_vec_undo.overflow = false
+func (vectors: &mut VecStorage) VecBeginUndo() {
+    vectors.undo.count = 0
+    vectors.undo.overflow = false
 }
 
-func VecSaveUndo(id: u32) {
-    if id as usize >= VEC_CAP || g_vec_undo.overflow {
+func (vectors: &mut VecStorage) VecSaveUndo(id: u32) {
+    if id as usize >= VEC_CAP || vectors.undo.overflow {
         return
     }
-    for j in 0..g_vec_undo.count {
-        if g_vec_undo.ids[j] == id {
+    for j in 0..vectors.undo.count {
+        if vectors.undo.ids[j] == id {
             return
         }
     }
-    if g_vec_undo.count >= VEC_UNDO_CAP {
-        g_vec_undo.overflow = true
+    if vectors.undo.count >= VEC_UNDO_CAP {
+        vectors.undo.overflow = true
         return
     }
-    let idx = g_vec_undo.count
+    let idx = vectors.undo.count
     let i = id as usize
-    g_vec_undo.ids[idx] = id
-    g_vec_undo.was_used[idx] = g_vec.used[i]
-    g_vec_undo.norm[idx] = g_vec.norm[i]
-    g_vec_undo.tags[idx] = g_vec.tags[i]
-    g_vec_undo.sign[idx] = g_vec.sign[i]
+    vectors.undo.ids[idx] = id
+    vectors.undo.was_used[idx] = vectors.used[i]
+    vectors.undo.norm[idx] = vectors.norm[i]
+    vectors.undo.tags[idx] = vectors.tags[i]
+    vectors.undo.sign[idx] = vectors.sign[i]
     let srcOff = i * 16
     let dstOff = idx * 16
     for b in 0..16 {
-        g_vec_undo.codes[dstOff + b] = g_vec.codes[srcOff + b]
+        vectors.undo.codes[dstOff + b] = vectors.codes[srcOff + b]
     }
-    g_vec_undo.count = idx + 1
+    vectors.undo.count = idx + 1
 }
 
-func VecRollbackUndo() -> bool {
-    if g_vec_undo.overflow {
-        g_vec_undo.count = 0
-        g_vec_undo.overflow = false
+func (vectors: &mut VecStorage) VecRollbackUndo() -> bool {
+    if vectors.undo.overflow {
+        vectors.undo.count = 0
+        vectors.undo.overflow = false
         return false
     }
-    var idx = g_vec_undo.count
+    var idx = vectors.undo.count
     while idx > 0 {
         idx -= 1
-        let i = g_vec_undo.ids[idx] as usize
-        let was = g_vec_undo.was_used[idx]
-        if g_vec.used[i] == 1 && was == 0 && g_vec_count > 0 {
-            g_vec_count -= 1
-        } else if g_vec.used[i] == 0 && was == 1 {
-            g_vec_count += 1
+        let i = vectors.undo.ids[idx] as usize
+        let was = vectors.undo.was_used[idx]
+        if vectors.used[i] == 1 && was == 0 && vectors.count > 0 {
+            vectors.count -= 1
+        } else if vectors.used[i] == 0 && was == 1 {
+            vectors.count += 1
         }
-        g_vec.used[i] = was
-        g_vec.norm[i] = g_vec_undo.norm[idx]
-        g_vec.tags[i] = g_vec_undo.tags[idx]
-        g_vec.sign[i] = g_vec_undo.sign[idx]
+        vectors.used[i] = was
+        vectors.norm[i] = vectors.undo.norm[idx]
+        vectors.tags[i] = vectors.undo.tags[idx]
+        vectors.sign[i] = vectors.undo.sign[idx]
         let srcOff = idx * 16
         let dstOff = i * 16
         for b in 0..16 {
-            g_vec.codes[dstOff + b] = g_vec_undo.codes[srcOff + b]
+            vectors.codes[dstOff + b] = vectors.undo.codes[srcOff + b]
         }
     }
-    g_vec_undo.count = 0
+    vectors.undo.count = 0
     return true
 }
 
 // Codes 8..15 represent nonnegative coordinates. Bit i holds sign i.
 @assert_fact(allocates == none)
-func VecPut(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
+func (vectors: &mut VecStorage) VecPut(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
     if (id as usize) >= VEC_CAP || codes.len != 32 || norm < 0.0f32 { return; }
     var signs: u64 = 0
     for i in 0..32 {
@@ -129,16 +129,16 @@ func VecPut(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
     }
     let idx = id as usize
     let off: usize = idx * 16
-    if turboquant.Pack4bit(codes, vec_part(g_vec.codes, off)) != 16 { return; }
-    g_vec.sign[idx] = signs
-    g_vec.tags[idx] = meta_tags
-    g_vec.norm[idx] = norm
-    if idx > g_vec.max_id {
-        g_vec.max_id = idx
+    if turboquant.Pack4bit(codes, vec_part(vectors.codes, off)) != 16 { return; }
+    vectors.sign[idx] = signs
+    vectors.tags[idx] = meta_tags
+    vectors.norm[idx] = norm
+    if idx > vectors.max_id {
+        vectors.max_id = idx
     }
-    if g_vec.used[idx] == 0 {
-        g_vec_count = g_vec_count + 1
-        g_vec.used[idx] = 1
+    if vectors.used[idx] == 0 {
+        vectors.count = vectors.count + 1
+        vectors.used[idx] = 1
     }
 }
 
@@ -154,17 +154,17 @@ func popcnt32(v: u64) -> u32 {
 
 // Compact 4-iter unrolled 4-bit LUT ADC scoring over 32 dims (16 packed bytes).
 // Four independent accumulators break loop-carried float dependency chains without spilling.
-func adcScore32(off: usize, lut: []f32) -> f32 {
+func (vectors: &VecStorage) adcScore32(off: usize, lut: []f32) -> f32 {
     var s0: f32 = 0.0f32
     var s1: f32 = 0.0f32
     var s2: f32 = 0.0f32
     var s3: f32 = 0.0f32
     var b: usize = 0
     while b < 16 {
-        let p0 = g_vec.codes[off + b] as usize
-        let p1 = g_vec.codes[off + b + 1] as usize
-        let p2 = g_vec.codes[off + b + 2] as usize
-        let p3 = g_vec.codes[off + b + 3] as usize
+        let p0 = vectors.codes[off + b] as usize
+        let p1 = vectors.codes[off + b + 1] as usize
+        let p2 = vectors.codes[off + b + 2] as usize
+        let p3 = vectors.codes[off + b + 3] as usize
         let d = b * 32
         s0 = s0 + lut[d + (p0 & 15)] + lut[d + 16 + (p0 >> 4)]
         s1 = s1 + lut[d + 32 + (p1 & 15)] + lut[d + 48 + (p1 >> 4)]
@@ -207,11 +207,11 @@ func buildTop24Mask(lut: []f32) -> u64 {
     return mask
 }
 
-func scoreExactRange(lo: usize, hi: usize, query_lut: []f32, k: usize, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func (vectors: &VecStorage) scoreExactRange(lo: usize, hi: usize, query_lut: []f32, k: usize, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var n: usize = 0
     var worst: f32 = -1.0e38f32
     for i in lo..hi {
-        let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+        let score = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
         if n == k && score <= worst { continue }
         var j: usize = n
         while j > 0 {
@@ -232,19 +232,19 @@ func scoreExactRange(lo: usize, hi: usize, query_lut: []f32, k: usize, mut out_i
     return n as u32
 }
 
-func scoreFastRange(lo: usize, hi: usize, query_lut: []f32, q: u64, topMask: u64, k: usize, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func (vectors: &VecStorage) scoreFastRange(lo: usize, hi: usize, query_lut: []f32, q: u64, topMask: u64, k: usize, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var topHam: [64]u32
     var hamCap: u32 = 24
     var n: usize = 0
     var worst: f32 = -1.0e38f32
     for i in lo..hi {
-        var x = (g_vec.sign[i] ^ q) & topMask
+        var x = (vectors.sign[i] ^ q) & topMask
         x = x - ((x >> 1) & 0x55555555u64)
         x = (x & 0x33333333u64) + ((x >> 2) & 0x33333333u64)
         x = (x + (x >> 4)) & 0x0f0f0f0fu64
         let ham = (((x * 0x01010101u64) >> 24) & 0xffu64) as u32
         if n == k && ham > hamCap { continue }
-        let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+        let score = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
         if n == k && score <= worst { continue }
         var j: usize = n
         while j > 0 {
@@ -309,15 +309,15 @@ func mergeTopK(k: usize, n0: u32, id0: []u32, sc0: []f32, n1: u32, id1: []u32, s
 }
 
 // 4-way parallel exact 4-bit LUT ADC scoring for dense collections >= 4096.
-func VecScoreMipsFilteredPar(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func (vectors: &VecStorage) VecScoreMipsFilteredPar(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len }
     if k > 64 { k = 64 }
-    if k == 0 || query_lut.len < 512 || g_vec_count == 0 { return 0 }
-    let limit = g_vec.max_id + 1
-    let dense = (g_vec_count as usize) == limit && required_mask == 0
+    if k == 0 || query_lut.len < 512 || vectors.count == 0 { return 0 }
+    let limit = vectors.max_id + 1
+    let dense = (vectors.count as usize) == limit && required_mask == 0
     if !dense || limit < 4096 {
-        return VecScoreMipsFiltered(query_lut, required_mask, out_ids, out_scores)
+        return vectors.VecScoreMipsFiltered(query_lut, required_mask, out_ids, out_scores)
     }
     let q = limit / 4
     let m1 = q
@@ -328,24 +328,24 @@ func VecScoreMipsFilteredPar(query_lut: []f32, required_mask: u64, mut out_ids: 
     var id2: [64]u32; var sc2: [64]f32; var n2: u32 = 0
     var id3: [64]u32; var sc3: [64]f32; var n3: u32 = 0
     par {
-        n0 = scoreExactRange(0, m1, query_lut, k, id0[..], sc0[..])
-        n1 = scoreExactRange(m1, m2, query_lut, k, id1[..], sc1[..])
-        n2 = scoreExactRange(m2, m3, query_lut, k, id2[..], sc2[..])
-        n3 = scoreExactRange(m3, limit, query_lut, k, id3[..], sc3[..])
+        n0 = vectors.scoreExactRange(0, m1, query_lut, k, id0[..], sc0[..])
+        n1 = vectors.scoreExactRange(m1, m2, query_lut, k, id1[..], sc1[..])
+        n2 = vectors.scoreExactRange(m2, m3, query_lut, k, id2[..], sc2[..])
+        n3 = vectors.scoreExactRange(m3, limit, query_lut, k, id3[..], sc3[..])
     }
     return mergeTopK(k, n0, id0[..], sc0[..], n1, id1[..], sc1[..], n2, id2[..], sc2[..], n3, id3[..], sc3[..], out_ids, out_scores)
 }
 
 // 4-way parallel top-24 weighted QJL + exact ADC scoring for dense collections >= 4096.
-func VecScoreMipsFastPar(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func (vectors: &VecStorage) VecScoreMipsFastPar(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len }
     if k > 64 { k = 64 }
-    if k == 0 || query_lut.len < 512 || g_vec_count == 0 { return 0 }
-    let limit = g_vec.max_id + 1
-    let dense = (g_vec_count as usize) == limit && required_mask == 0
+    if k == 0 || query_lut.len < 512 || vectors.count == 0 { return 0 }
+    let limit = vectors.max_id + 1
+    let dense = (vectors.count as usize) == limit && required_mask == 0
     if !dense || limit < 4096 {
-        return VecScoreMipsFast(query_lut, query_sign, required_mask, out_ids, out_scores)
+        return vectors.VecScoreMipsFast(query_lut, query_sign, required_mask, out_ids, out_scores)
     }
     let qsign = query_sign & 0xffffffffu64
     let topMask = buildTop24Mask(query_lut)
@@ -358,27 +358,27 @@ func VecScoreMipsFastPar(query_lut: []f32, query_sign: u64, required_mask: u64, 
     var id2: [64]u32; var sc2: [64]f32; var n2: u32 = 0
     var id3: [64]u32; var sc3: [64]f32; var n3: u32 = 0
     par {
-        n0 = scoreFastRange(0, m1, query_lut, qsign, topMask, k, id0[..], sc0[..])
-        n1 = scoreFastRange(m1, m2, query_lut, qsign, topMask, k, id1[..], sc1[..])
-        n2 = scoreFastRange(m2, m3, query_lut, qsign, topMask, k, id2[..], sc2[..])
-        n3 = scoreFastRange(m3, limit, query_lut, qsign, topMask, k, id3[..], sc3[..])
+        n0 = vectors.scoreFastRange(0, m1, query_lut, qsign, topMask, k, id0[..], sc0[..])
+        n1 = vectors.scoreFastRange(m1, m2, query_lut, qsign, topMask, k, id1[..], sc1[..])
+        n2 = vectors.scoreFastRange(m2, m3, query_lut, qsign, topMask, k, id2[..], sc2[..])
+        n3 = vectors.scoreFastRange(m3, limit, query_lut, qsign, topMask, k, id3[..], sc3[..])
     }
     return mergeTopK(k, n0, id0[..], sc0[..], n1, id1[..], sc1[..], n2, id2[..], sc2[..], n3, id3[..], sc3[..], out_ids, out_scores)
 }
 
 // Exact 4-bit LUT ADC scoring with dense specialization and compact 4-accumulator ILP.
 @assert_fact(allocates == none)
-func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func (vectors: &VecStorage) VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
-    if k == 0 || query_lut.len < 512 || g_vec_count == 0 { return 0; }
-    let limit = g_vec.max_id + 1
-    let dense = (g_vec_count as usize) == limit && required_mask == 0
+    if k == 0 || query_lut.len < 512 || vectors.count == 0 { return 0; }
+    let limit = vectors.max_id + 1
+    let dense = (vectors.count as usize) == limit && required_mask == 0
     var n: usize = 0
     var worst: f32 = -1.0e38f32
     if dense {
         for i in 0..limit {
-            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            let score = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
             if n == k && score <= worst { continue }
             var j: usize = n
             while j > 0 {
@@ -399,8 +399,8 @@ func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []m
         return n as u32
     }
     for i in 0..limit {
-        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
-            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+        if vectors.used[i] == 1 && (vectors.tags[i] & required_mask) == required_mask {
+            let score = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
             if n == k && score <= worst { continue }
             var j: usize = n
             while j > 0 {
@@ -422,24 +422,24 @@ func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []m
     return n as u32
 }
 
-func VecScoreQjlSign(id: u32, query_sign: u64) -> i64 {
-    if (id as usize) >= VEC_CAP || g_vec.used[id] == 0 { return 0; }
+func (vectors: &VecStorage) VecScoreQjlSign(id: u32, query_sign: u64) -> i64 {
+    if (id as usize) >= VEC_CAP || vectors.used[id] == 0 { return 0; }
     let q: [1]u64 = [query_sign & 0xffffffff]
     let i: usize = id as usize
-    return turboquant.QjlSignDotU64(vec_word(g_vec.sign, i), q) - 32
+    return turboquant.QjlSignDotU64(vec_word(vectors.sign, i), q) - 32
 }
 
 // Fast row-subset scoring for cost-based pre-filtered hybrid SQL+Vector queries.
 @assert_fact(allocates == none)
-func VecScoreRowIds(query_lut: []f32, required_mask: u64, rows: []u32, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+func (vectors: &VecStorage) VecScoreRowIds(query_lut: []f32, required_mask: u64, rows: []u32, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
-    if k == 0 || query_lut.len < 512 || g_vec_count == 0 { return 0; }
+    if k == 0 || query_lut.len < 512 || vectors.count == 0 { return 0; }
     var n: usize = 0
     for idx in 0..rows.len {
         let i = rows[idx] as usize
-        if i < VEC_CAP && g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
-            let score: f32 = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+        if i < VEC_CAP && vectors.used[i] == 1 && (vectors.tags[i] & required_mask) == required_mask {
+            let score: f32 = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
             if n == k && score <= out_scores[k - 1] { continue }
             var j: usize = n
             while j > 0 {
@@ -463,9 +463,9 @@ func VecScoreRowIds(query_lut: []f32, required_mask: u64, rows: []u32, mut out_i
 // Two-stage ANN search: top-24 spread-weighted inline SWAR popcount Hamming pre-screen
 // with adaptive top-K Hamming bound + exact compact 4-accumulator ADC on survivors.
 @assert_fact(allocates == none)
-func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
-    if g_vec_count < 2048 {
-        return VecScoreMipsFiltered(query_lut, required_mask, out_ids, out_scores)
+func (vectors: &VecStorage) VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    if vectors.count < 2048 {
+        return vectors.VecScoreMipsFiltered(query_lut, required_mask, out_ids, out_scores)
     }
     var k: usize = out_ids.len
     if out_scores.len < k { k = out_scores.len; }
@@ -473,21 +473,21 @@ func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut
     if k == 0 || query_lut.len < 512 { return 0; }
     let q = query_sign & 0xffffffffu64
     let topMask = buildTop24Mask(query_lut)
-    let limit = g_vec.max_id + 1
-    let dense = (g_vec_count as usize) == limit && required_mask == 0
+    let limit = vectors.max_id + 1
+    let dense = (vectors.count as usize) == limit && required_mask == 0
     var topHam: [64]u32
     var hamCap: u32 = 24
     var n: usize = 0
     var worst: f32 = -1.0e38f32
     if dense {
         for i in 0..limit {
-            var x = (g_vec.sign[i] ^ q) & topMask
+            var x = (vectors.sign[i] ^ q) & topMask
             x = x - ((x >> 1) & 0x55555555u64)
             x = (x & 0x33333333u64) + ((x >> 2) & 0x33333333u64)
             x = (x + (x >> 4)) & 0x0f0f0f0fu64
             let ham = (((x * 0x01010101u64) >> 24) & 0xffu64) as u32
             if n == k && ham > hamCap { continue }
-            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            let score = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
             if n == k && score <= worst { continue }
             var j: usize = n
             while j > 0 {
@@ -517,14 +517,14 @@ func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut
         return n as u32
     }
     for i in 0..limit {
-        if g_vec.used[i] == 1 && (g_vec.tags[i] & required_mask) == required_mask {
-            var x = (g_vec.sign[i] ^ q) & topMask
+        if vectors.used[i] == 1 && (vectors.tags[i] & required_mask) == required_mask {
+            var x = (vectors.sign[i] ^ q) & topMask
             x = x - ((x >> 1) & 0x55555555u64)
             x = (x & 0x33333333u64) + ((x >> 2) & 0x33333333u64)
             x = (x + (x >> 4)) & 0x0f0f0f0fu64
             let ham = (((x * 0x01010101u64) >> 24) & 0xffu64) as u32
             if n == k && ham > hamCap { continue }
-            let score = adcScore32(i * 16, query_lut) * g_vec.norm[i]
+            let score = vectors.adcScore32(i * 16, query_lut) * vectors.norm[i]
             if n == k && score <= worst { continue }
             var j: usize = n
             while j > 0 {
@@ -556,23 +556,23 @@ func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut
 }
 
 // Compact binary snapshot: magic (4B) + count (4B) + live entries (40B each).
-func VecEncodeSnapshot(mut dst: []mut u8) -> usize {
+func (vectors: &VecStorage) VecEncodeSnapshot(mut dst: []mut u8) -> usize {
     if dst.len < 8 { return 0 }
     wire.WirePutU32LE(dst, 0, VEC_SNAP_MAGIC)
     var p: usize = 8
     var written: u32 = 0
-    if g_vec_count > 0 {
-        let limit = g_vec.max_id + 1
+    if vectors.count > 0 {
+        let limit = vectors.max_id + 1
         for i in 0..limit {
-            if g_vec.used[i] == 1 {
+            if vectors.used[i] == 1 {
                 if p + 40 > dst.len { return 0 }
                 wire.WirePutU32LE(dst, p, i as u32)
-                wire.WirePutU32LE(dst, p + 4, math.f32_bits(g_vec.norm[i]))
-                wire.WirePutU64LE(dst, p + 8, g_vec.tags[i])
-                wire.WirePutU64LE(dst, p + 16, g_vec.sign[i])
+                wire.WirePutU32LE(dst, p + 4, math.f32_bits(vectors.norm[i]))
+                wire.WirePutU64LE(dst, p + 8, vectors.tags[i])
+                wire.WirePutU64LE(dst, p + 16, vectors.sign[i])
                 let srcOff = i * 16
                 for b in 0..16 {
-                    dst[p + 24 + b] = g_vec.codes[srcOff + b]
+                    dst[p + 24 + b] = vectors.codes[srcOff + b]
                 }
                 p += 40
                 written += 1
@@ -583,12 +583,12 @@ func VecEncodeSnapshot(mut dst: []mut u8) -> usize {
     return p
 }
 
-func VecDecodeSnapshot(src: []u8) -> i32 {
+func (vectors: &mut VecStorage) VecDecodeSnapshot(src: []u8) -> i32 {
     if src.len < 8 || wire.WireGetU32LE(src, 0) != VEC_SNAP_MAGIC { return -1 }
     let count = wire.WireGetU32LE(src, 4) as usize
     let need = 8 + count * 40
     if count > VEC_CAP || need > src.len { return -1 }
-    VecReset()
+    vectors.VecReset()
     var p: usize = 8
     for _j in 0..count {
         let id = wire.WireGetU32LE(src, p) as usize
@@ -596,18 +596,18 @@ func VecDecodeSnapshot(src: []u8) -> i32 {
         let normBits = wire.WireGetU32LE(src, p + 4)
         let norm = math.f32_from_bits(normBits)
         if norm < 0.0f32 { return -1 }
-        g_vec.norm[id] = norm
-        g_vec.tags[id] = wire.WireGetU64LE(src, p + 8)
-        g_vec.sign[id] = wire.WireGetU64LE(src, p + 16)
+        vectors.norm[id] = norm
+        vectors.tags[id] = wire.WireGetU64LE(src, p + 8)
+        vectors.sign[id] = wire.WireGetU64LE(src, p + 16)
         let dstOff = id * 16
         for b in 0..16 {
-            g_vec.codes[dstOff + b] = src[p + 24 + b]
+            vectors.codes[dstOff + b] = src[p + 24 + b]
         }
-        if g_vec.used[id] == 0 {
-            g_vec.used[id] = 1
-            g_vec_count += 1
+        if vectors.used[id] == 0 {
+            vectors.used[id] = 1
+            vectors.count += 1
         }
-        if id > g_vec.max_id { g_vec.max_id = id }
+        if id > vectors.max_id { vectors.max_id = id }
         p += 40
     }
     return need as i32
@@ -619,4 +619,65 @@ func vec_part(mut buf: []mut u8, off: usize) -> []mut u8 {
 
 func vec_word(buf: []u64, i: usize) -> []u64 {
     return buf[i..i+1]
+}
+
+// Standalone callers continue to use the default instance.
+func VecReset() {
+    g_vec.VecReset()
+}
+
+func VecCount() -> u32 {
+    return g_vec.VecCount()
+}
+
+func VecMaxId() -> usize {
+    return g_vec.VecMaxId()
+}
+
+func VecBeginUndo() {
+    g_vec.VecBeginUndo()
+}
+
+func VecSaveUndo(id: u32) {
+    g_vec.VecSaveUndo(id)
+}
+
+func VecRollbackUndo() -> bool {
+    return g_vec.VecRollbackUndo()
+}
+
+func VecPut(id: u32, codes: []u8, norm: f32, meta_tags: u64) {
+    g_vec.VecPut(id, codes, norm, meta_tags)
+}
+
+func VecScoreMipsFilteredPar(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    return g_vec.VecScoreMipsFilteredPar(query_lut, required_mask, out_ids, out_scores)
+}
+
+func VecScoreMipsFastPar(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    return g_vec.VecScoreMipsFastPar(query_lut, query_sign, required_mask, out_ids, out_scores)
+}
+
+func VecScoreMipsFiltered(query_lut: []f32, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    return g_vec.VecScoreMipsFiltered(query_lut, required_mask, out_ids, out_scores)
+}
+
+func VecScoreQjlSign(id: u32, query_sign: u64) -> i64 {
+    return g_vec.VecScoreQjlSign(id, query_sign)
+}
+
+func VecScoreRowIds(query_lut: []f32, required_mask: u64, rows: []u32, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    return g_vec.VecScoreRowIds(query_lut, required_mask, rows, out_ids, out_scores)
+}
+
+func VecScoreMipsFast(query_lut: []f32, query_sign: u64, required_mask: u64, mut out_ids: []mut u32, mut out_scores: []mut f32) -> u32 {
+    return g_vec.VecScoreMipsFast(query_lut, query_sign, required_mask, out_ids, out_scores)
+}
+
+func VecEncodeSnapshot(mut dst: []mut u8) -> usize {
+    return g_vec.VecEncodeSnapshot(dst)
+}
+
+func VecDecodeSnapshot(src: []u8) -> i32 {
+    return g_vec.VecDecodeSnapshot(src)
 }

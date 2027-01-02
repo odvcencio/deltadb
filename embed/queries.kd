@@ -1,0 +1,217 @@
+// Materialized embedded subscriptions are latest-value views. Registration
+// takes the initial snapshot under the owner lease. A writer only marks
+// affected inputs until its checkpoint succeeds, so readers never inspect
+// pending row pages, and unrelated changes cannot evict a query result.
+pkg embed
+
+import (
+    std.text
+    deltadb.storage
+)
+
+const (
+    QUERY_CAP: usize = 32
+    QUERY_KEY: u8 = 1
+    QUERY_ROWS: u8 = 2
+    QUERY_INDEX: u8 = 3
+)
+
+struct QueryHandle {
+    slot: usize,
+    epoch: i64,
+    index: usize,
+    generation: u64,
+}
+
+struct QueryValue {
+    revision: u64,
+    present: bool,
+    overflow: bool,
+    data: [128]u8,
+    len: usize,
+}
+
+struct Projection {
+    generation: u64,
+    kind: u8,
+    source: [96]u8,
+    sourceLen: usize,
+    column: i32,
+    filter: [128]u8,
+    filterLen: usize,
+    dirty: bool,
+    value: QueryValue,
+}
+
+func ProjectionAffected(kind: u8, event: u8, column: i32, changed: i32) -> bool {
+    if kind == QUERY_KEY {
+        return event == CHANGE_SET || event == CHANGE_DEL
+    }
+    if kind == QUERY_ROWS {
+        return event == CHANGE_ROW && changed < 0
+    }
+    return kind == QUERY_INDEX && ((event == CHANGE_ROW && (changed < 0 || column == changed)) || (event == CHANGE_INDEX && column == changed))
+}
+
+func (db: &Db) markQueries(kind: u8, source: []u8, column: i32) {
+    for i in 0..db.log[0].queryLimit {
+        let q = &mut db.log[0].queries[i]
+        if q.generation == 0 || q.dirty {
+            continue
+        }
+        if q.kind == QUERY_KEY && kind == CHANGE_ROW && text.Equal(source, b"_emb_kv") {
+            q.dirty = true
+        } else if ProjectionAffected(q.kind, kind, q.column, column) && text.Equal(source, q.source[0..q.sourceLen]) {
+            q.dirty = true
+        }
+    }
+}
+
+func (db: &Db) evaluate(q: &Projection) -> QueryValue {
+    var out: QueryValue
+    let t = db.tables()
+    let source = q.source[0..q.sourceLen]
+    if q.kind == QUERY_KEY {
+        var rows: [1]u32
+        if storage.TblSelectEqIn(t, db.kvTid, 0, source, rows[..]) > 0 {
+            let val = storage.TblCellViewIn(t, rows[0] as i32, 1)
+            out.present = true
+            out.overflow = val.len > out.data.len
+            out.len = embCopy(out.data[..], 0, val)
+        }
+    } else {
+        let tid = storage.TblFindIn(t, source)
+        var count = storage.TblRowCountIn(t, tid)
+        if q.kind == QUERY_INDEX {
+            count = storage.TblCountEqIn(t, tid, q.column, q.filter[0..q.filterLen])
+        }
+        out.present = true
+        let digits = text.FormatU64(count as u64, out.data[..]) ?? b""
+        out.len = digits.len
+    }
+    return out
+}
+
+func (db: &Db) commitQueries() {
+    for i in 0..db.log[0].queryLimit {
+        let q = &mut db.log[0].queries[i]
+        if q.generation == 0 || !q.dirty {
+            continue
+        }
+        q.dirty = false
+        var next = db.evaluate(q)
+        if next.present != q.value.present || next.overflow != q.value.overflow || !text.Equal(next.data[0..next.len], q.value.data[0..q.value.len]) {
+            next.revision = q.value.revision + 1
+            q.value = next
+        }
+    }
+    db.log[0].committed = db.log[0].seq
+}
+
+func (db: &Db) register(kind: u8, source: []u8, column: i32, filter: []u8) -> QueryHandle ! EmbedErr {
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    let log = &mut db.log[0]
+    if log.seq != log.committed {
+        fail EmbedErr.Busy
+    }
+    var q: Projection
+    if source.len == 0 || source.len > q.source.len || filter.len > q.filter.len || log.generation == 18446744073709551615u64 {
+        fail EmbedErr.Full
+    }
+    if kind != QUERY_KEY {
+        let t = db.tables()
+        let tid = storage.TblFindIn(t, source)
+        if tid < 0 || tid == db.kvTid || !text.Equal(source, storage.TblTableNameIn(t, tid)) {
+            fail EmbedErr.TableErr
+        }
+        if kind == QUERY_INDEX && (storage.TblColumnNameIn(t, tid, column).len == 0 || !storage.TblColIndexedIn(t, tid, column)) {
+            fail EmbedErr.TableErr
+        }
+    }
+    for i in 0..QUERY_CAP {
+        if log.queries[i].generation != 0 {
+            continue
+        }
+        log.generation += 1
+        q.generation = log.generation
+        q.kind = kind
+        q.column = column
+        q.sourceLen = embCopy(q.source[..], 0, source)
+        q.filterLen = embCopy(q.filter[..], 0, filter)
+        q.value = db.evaluate(&q)
+        q.value.revision = 1
+        log.queries[i] = q
+        if log.queryLimit <= i {
+            log.queryLimit = i + 1
+        }
+        return QueryHandle.{ slot: db.slot, epoch: db.epoch, index: i, generation: q.generation }
+    }
+    fail EmbedErr.Full
+}
+
+func (db: &Db) WatchKey(key: []u8) -> QueryHandle ! EmbedErr {
+    return db.register(QUERY_KEY, key, -1, b"")?
+}
+
+func (db: &Db) WatchRows(table: []u8) -> QueryHandle ! EmbedErr {
+    return db.register(QUERY_ROWS, table, -1, b"")?
+}
+
+func (db: &Db) WatchIndex(table: []u8, column: i32, equals: []u8) -> QueryHandle ! EmbedErr {
+    return db.register(QUERY_INDEX, table, column, equals)?
+}
+
+func QueryOwnerMatches(slot: u64, epoch: i64, generation: u64, owner: u64, current: i64, live: u64) -> bool {
+    return epoch > 0 && generation != 0 && slot == owner && epoch == current && generation == live
+}
+
+func (db: &Db) ownsQuery(h: &QueryHandle) -> bool {
+    return h.index < db.log[0].queryLimit && QueryOwnerMatches(h.slot as u64, h.epoch, h.generation, db.slot as u64, db.epoch, db.log[0].queries[h.index].generation)
+}
+
+// Validate every handle before copying any result. Reads are one coherent
+// checkpoint even if a concurrent writer is about to publish the next one.
+func (db: &Db) ReadQueries(handles: []QueryHandle, mut out: []mut QueryValue) -> void ! EmbedErr {
+    if !db.acquire() {
+        fail EmbedErr.NotOpen
+    }
+    defer db.release()
+    if handles.len > QUERY_CAP || handles.len > out.len {
+        fail EmbedErr.Full
+    }
+    for i in 0..handles.len {
+        if !db.ownsQuery(&handles[i]) {
+            fail EmbedErr.NotOpen
+        }
+    }
+    for i in 0..handles.len {
+        out[i] = db.log[0].queries[handles[i].index].value
+    }
+}
+
+func (db: &Db) Unwatch(h: &QueryHandle) -> bool {
+    if !db.acquire() {
+        return false
+    }
+    defer db.release()
+    if !db.ownsQuery(h) {
+        return false
+    }
+    var empty: Projection
+    db.log[0].queries[h.index] = empty
+    while db.log[0].queryLimit > 0 && db.log[0].queries[db.log[0].queryLimit - 1].generation == 0 {
+        db.log[0].queryLimit -= 1
+    }
+    return true
+}
+
+verify "query handles bind both the database and registration lifetime"(slot: u64, epoch: i64, generation: u64, owner: u64, current: i64, live: u64) {
+    let ok = QueryOwnerMatches(slot, epoch, generation, owner, current, live)
+    verify.invariant(!ok || slot == owner, "no cross-owner reads")
+    verify.invariant(!ok || (epoch > 0 && epoch == current), "no reads after reopen")
+    verify.invariant(!ok || (live != 0 && generation == live), "no reads after cancellation or slot reuse")
+    verify.invariant(QueryOwnerMatches(0u64, 1, 1u64, 0u64, 1, 1u64), "live handle can read")
+}

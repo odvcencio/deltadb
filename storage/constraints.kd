@@ -60,175 +60,173 @@ struct MetaStore {
     saved_next_seq: [512]i64,
 }
 
-var g_meta: MetaStore
-
-func metaReset() {
-    g_meta.def_used = 0
-    g_meta.chk_used = 0
+func metaResetIn(state: &mut TableEngine) {
+    state.meta.def_used = 0
+    state.meta.chk_used = 0
     for i in 0..TBL_IDX_MAX {
-        g_meta.idx_dropped[i] = false
+        state.meta.idx_dropped[i] = false
     }
     for t in 0..TBL_MAX_TABLES {
-        metaResetTable(t)
+        metaResetTableIn(state, t)
     }
 }
 
-func metaSavepoint() {
-    g_meta.saved_def_used = g_meta.def_used
-    g_meta.saved_chk_used = g_meta.chk_used
+func metaSavepointIn(state: &mut TableEngine) {
+    state.meta.saved_def_used = state.meta.def_used
+    state.meta.saved_chk_used = state.meta.chk_used
     for i in 0..TBL_IDX_MAX {
-        g_meta.saved_idx_dropped[i] = g_meta.idx_dropped[i]
+        state.meta.saved_idx_dropped[i] = state.meta.idx_dropped[i]
     }
     for t in 0..TBL_MAX_TABLES {
-        g_meta.saved_dropped[t] = g_meta.tables[t].dropped
-        g_meta.saved_cols[t] = g_tbl.cols[t]
-        g_tbl.saved_row_lo[t] = g_tbl.row_lo[t]
-        g_tbl.saved_row_hi[t] = g_tbl.row_hi[t]
-        g_meta.saved_uniq_count[t] = g_meta.tables[t].uniq_count
-        g_meta.saved_fk_count[t] = g_meta.tables[t].fk_count
-        g_meta.saved_chk_count[t] = g_meta.tables[t].chk_count
+        state.meta.saved_dropped[t] = state.meta.tables[t].dropped
+        state.meta.saved_cols[t] = state.table.cols[t]
+        state.table.saved_row_lo[t] = state.table.row_lo[t]
+        state.table.saved_row_hi[t] = state.table.row_hi[t]
+        state.meta.saved_uniq_count[t] = state.meta.tables[t].uniq_count
+        state.meta.saved_fk_count[t] = state.meta.tables[t].fk_count
+        state.meta.saved_chk_count[t] = state.meta.tables[t].chk_count
         for c in 0..TBL_MAX_COLS {
-            g_meta.saved_next_seq[t * TBL_MAX_COLS + c] = g_meta.tables[t].next_seq[c]
+            state.meta.saved_next_seq[t * TBL_MAX_COLS + c] = state.meta.tables[t].next_seq[c]
         }
     }
 }
 
-func metaUndo() {
-    g_meta.def_used = g_meta.saved_def_used
-    g_meta.chk_used = g_meta.saved_chk_used
+func metaUndoIn(state: &mut TableEngine) {
+    state.meta.def_used = state.meta.saved_def_used
+    state.meta.chk_used = state.meta.saved_chk_used
     for i in 0..TBL_IDX_MAX {
-        g_meta.idx_dropped[i] = g_meta.saved_idx_dropped[i]
+        state.meta.idx_dropped[i] = state.meta.saved_idx_dropped[i]
     }
     for t in 0..TBL_MAX_TABLES {
-        g_meta.tables[t].dropped = g_meta.saved_dropped[t]
-        g_tbl.cols[t] = g_meta.saved_cols[t]
-        g_tbl.row_lo[t] = g_tbl.saved_row_lo[t]
-        g_tbl.row_hi[t] = g_tbl.saved_row_hi[t]
-        g_meta.tables[t].uniq_count = g_meta.saved_uniq_count[t]
-        g_meta.tables[t].fk_count = g_meta.saved_fk_count[t]
-        g_meta.tables[t].chk_count = g_meta.saved_chk_count[t]
+        state.meta.tables[t].dropped = state.meta.saved_dropped[t]
+        state.table.cols[t] = state.meta.saved_cols[t]
+        state.table.row_lo[t] = state.table.saved_row_lo[t]
+        state.table.row_hi[t] = state.table.saved_row_hi[t]
+        state.meta.tables[t].uniq_count = state.meta.saved_uniq_count[t]
+        state.meta.tables[t].fk_count = state.meta.saved_fk_count[t]
+        state.meta.tables[t].chk_count = state.meta.saved_chk_count[t]
         for c in 0..TBL_MAX_COLS {
-            g_meta.tables[t].next_seq[c] = g_meta.saved_next_seq[t * TBL_MAX_COLS + c]
+            state.meta.tables[t].next_seq[c] = state.meta.saved_next_seq[t * TBL_MAX_COLS + c]
         }
     }
 }
 
-func metaResetTable(t: usize) {
-    g_meta.tables[t].pk_ncol = 0
-    g_meta.tables[t].uniq_count = 0
-    g_meta.tables[t].fk_count = 0
-    g_meta.tables[t].chk_count = 0
-    g_meta.tables[t].dropped = false
+func metaResetTableIn(state: &mut TableEngine, t: usize) {
+    state.meta.tables[t].pk_ncol = 0
+    state.meta.tables[t].uniq_count = 0
+    state.meta.tables[t].fk_count = 0
+    state.meta.tables[t].chk_count = 0
+    state.meta.tables[t].dropped = false
     for c in 0..TBL_MAX_COLS {
-        g_meta.tables[t].has_default[c] = false
-        g_meta.tables[t].def_off[c] = 0
-        g_meta.tables[t].def_len[c] = 0
-        g_meta.tables[t].is_serial[c] = false
-        g_meta.tables[t].next_seq[c] = 1
+        state.meta.tables[t].has_default[c] = false
+        state.meta.tables[t].def_off[c] = 0
+        state.meta.tables[t].def_len[c] = 0
+        state.meta.tables[t].is_serial[c] = false
+        state.meta.tables[t].next_seq[c] = 1
     }
 }
 
-func TblSetDefault(tid: i32, cid: i32, val: []u8) -> bool {
-    if !tbl_column(tid, cid) || g_meta.def_used + val.len > g_meta.def_pool.len { return false }
-    let off = g_meta.def_used
-    tbl_copy(g_meta.def_pool, off, val)
-    g_meta.def_used = off + val.len
-    g_meta.tables[tid].has_default[cid] = true
-    g_meta.tables[tid].def_off[cid] = off as u16
-    g_meta.tables[tid].def_len[cid] = val.len as u16
+func TblSetDefaultIn(state: &mut TableEngine, tid: i32, cid: i32, val: []u8) -> bool {
+    if !tbl_columnIn(state, tid, cid) || state.meta.def_used + val.len > state.meta.def_pool.len { return false }
+    let off = state.meta.def_used
+    tbl_copy(state.meta.def_pool, off, val)
+    state.meta.def_used = off + val.len
+    state.meta.tables[tid].has_default[cid] = true
+    state.meta.tables[tid].def_off[cid] = off as u16
+    state.meta.tables[tid].def_len[cid] = val.len as u16
     return true
 }
 
-func TblHasDefault(tid: i32, cid: i32) -> bool {
-    return tbl_column(tid, cid) && g_meta.tables[tid].has_default[cid]
+func TblHasDefaultIn(state: &mut TableEngine, tid: i32, cid: i32) -> bool {
+    return tbl_columnIn(state, tid, cid) && state.meta.tables[tid].has_default[cid]
 }
 
-func TblGetDefault(tid: i32, cid: i32) -> []u8 {
-    if !TblHasDefault(tid, cid) { return b"" }
-    let off = g_meta.tables[tid].def_off[cid] as usize
-    let len = g_meta.tables[tid].def_len[cid] as usize
-    return g_meta.def_pool[off..off + len]
+func TblGetDefaultIn(state: &mut TableEngine, tid: i32, cid: i32) -> []u8 {
+    if !TblHasDefaultIn(state, tid, cid) { return b"" }
+    let off = state.meta.tables[tid].def_off[cid] as usize
+    let len = state.meta.tables[tid].def_len[cid] as usize
+    return state.meta.def_pool[off..off + len]
 }
 
-func TblSetSerial(tid: i32, cid: i32) {
-    if !tbl_column(tid, cid) { return }
-    g_meta.tables[tid].is_serial[cid] = true
-    g_meta.tables[tid].next_seq[cid] = 1
+func TblSetSerialIn(state: &mut TableEngine, tid: i32, cid: i32) {
+    if !tbl_columnIn(state, tid, cid) { return }
+    state.meta.tables[tid].is_serial[cid] = true
+    state.meta.tables[tid].next_seq[cid] = 1
 }
 
-func TblIsSerial(tid: i32, cid: i32) -> bool {
-    return tbl_column(tid, cid) && g_meta.tables[tid].is_serial[cid]
+func TblIsSerialIn(state: &mut TableEngine, tid: i32, cid: i32) -> bool {
+    return tbl_columnIn(state, tid, cid) && state.meta.tables[tid].is_serial[cid]
 }
 
-func TblNextSerial(tid: i32, cid: i32) -> i64 {
-    if !TblIsSerial(tid, cid) { return 0 }
-    let v = g_meta.tables[tid].next_seq[cid]
-    g_meta.tables[tid].next_seq[cid] = v + 1
+func TblNextSerialIn(state: &mut TableEngine, tid: i32, cid: i32) -> i64 {
+    if !TblIsSerialIn(state, tid, cid) { return 0 }
+    let v = state.meta.tables[tid].next_seq[cid]
+    state.meta.tables[tid].next_seq[cid] = v + 1
     return v
 }
 
-func TblBumpSerial(tid: i32, cid: i32, seen: i64) {
-    if !TblIsSerial(tid, cid) { return }
-    if seen >= g_meta.tables[tid].next_seq[cid] {
-        g_meta.tables[tid].next_seq[cid] = seen + 1
+func TblBumpSerialIn(state: &mut TableEngine, tid: i32, cid: i32, seen: i64) {
+    if !TblIsSerialIn(state, tid, cid) { return }
+    if seen >= state.meta.tables[tid].next_seq[cid] {
+        state.meta.tables[tid].next_seq[cid] = seen + 1
     }
 }
 
-func TblSetCompositePK(tid: i32, cols: []i32) -> bool {
-    if !tbl_valid(tid) || cols.len == 0 || cols.len > CON_MAX_COLS { return false }
-    if g_tbl.counts[tid] != 0 { return false }
+func TblSetCompositePKIn(state: &mut TableEngine, tid: i32, cols: []i32) -> bool {
+    if !tbl_validIn(state, tid) || cols.len == 0 || cols.len > CON_MAX_COLS { return false }
+    if state.table.counts[tid] != 0 { return false }
     for i in 0..cols.len {
-        if !tbl_column(tid, cols[i]) { return false }
-        g_meta.tables[tid].pk_cols[i] = cols[i]
-        g_tbl.required[tid * 32 + cols[i]] = true
+        if !tbl_columnIn(state, tid, cols[i]) { return false }
+        state.meta.tables[tid].pk_cols[i] = cols[i]
+        state.table.required[tid * 32 + cols[i]] = true
     }
-    g_meta.tables[tid].pk_ncol = cols.len
-    g_tbl.pk_col[tid] = 255
-    return TblAddUnique(tid, cols)
+    state.meta.tables[tid].pk_ncol = cols.len
+    state.table.pk_col[tid] = 255
+    return TblAddUniqueIn(state, tid, cols)
 }
 
-func TblCompositePKCount(tid: i32) -> usize {
-    if !tbl_valid(tid) { return 0 }
-    return g_meta.tables[tid].pk_ncol
+func TblCompositePKCountIn(state: &mut TableEngine, tid: i32) -> usize {
+    if !tbl_validIn(state, tid) { return 0 }
+    return state.meta.tables[tid].pk_ncol
 }
 
-func TblCompositePKCol(tid: i32, i: usize) -> i32 {
-    if !tbl_valid(tid) || i >= g_meta.tables[tid].pk_ncol { return -1 }
-    return g_meta.tables[tid].pk_cols[i]
+func TblCompositePKColIn(state: &mut TableEngine, tid: i32, i: usize) -> i32 {
+    if !tbl_validIn(state, tid) || i >= state.meta.tables[tid].pk_ncol { return -1 }
+    return state.meta.tables[tid].pk_cols[i]
 }
 
-func TblAddUnique(tid: i32, cols: []i32) -> bool {
-    if !tbl_valid(tid) || cols.len == 0 || cols.len > CON_MAX_COLS { return false }
-    let u = g_meta.tables[tid].uniq_count
+func TblAddUniqueIn(state: &mut TableEngine, tid: i32, cols: []i32) -> bool {
+    if !tbl_validIn(state, tid) || cols.len == 0 || cols.len > CON_MAX_COLS { return false }
+    let u = state.meta.tables[tid].uniq_count
     if u >= CON_MAX_UNIQ { return false }
     for i in 0..cols.len {
-        if !tbl_column(tid, cols[i]) { return false }
-        g_meta.tables[tid].uniq_cols[u * CON_MAX_COLS + i] = cols[i]
+        if !tbl_columnIn(state, tid, cols[i]) { return false }
+        state.meta.tables[tid].uniq_cols[u * CON_MAX_COLS + i] = cols[i]
     }
-    g_meta.tables[tid].uniq_ncol[u] = cols.len as u8
-    g_meta.tables[tid].uniq_count = u + 1
+    state.meta.tables[tid].uniq_ncol[u] = cols.len as u8
+    state.meta.tables[tid].uniq_count = u + 1
     return true
 }
 
-func TblCheckUniqueRow(tid: i32, row: usize) -> bool {
-    if !tbl_valid(tid) || g_meta.tables[tid].uniq_count == 0 { return true }
+func TblCheckUniqueRowIn(state: &mut TableEngine, tid: i32, row: usize) -> bool {
+    if !tbl_validIn(state, tid) || state.meta.tables[tid].uniq_count == 0 { return true }
     let t = tid as usize
-    for u in 0..g_meta.tables[t].uniq_count {
-        let nc = g_meta.tables[t].uniq_ncol[u] as usize
+    for u in 0..state.meta.tables[t].uniq_count {
+        let nc = state.meta.tables[t].uniq_ncol[u] as usize
         var anyNull = false
         for j in 0..nc {
-            if TblIsNull(row as i32, g_meta.tables[t].uniq_cols[u * CON_MAX_COLS + j]) {
+            if TblIsNullIn(state, row as i32, state.meta.tables[t].uniq_cols[u * CON_MAX_COLS + j]) {
                 anyNull = true
                 break
             }
         }
         if anyNull { continue }
-        for r in 0..g_tbl.limit {
-            if r == row || !tbl_live(r, tid) { continue }
+        for r in 0..state.table.limit {
+            if r == row || !tbl_liveIn(state, r, tid) { continue }
             var matchAll = true
             for j in 0..nc {
-                let c = g_meta.tables[t].uniq_cols[u * CON_MAX_COLS + j]
-                if TblIsNull(r as i32, c) || !TblEqual(tbl_cell(r, c as usize), tbl_cell(row, c as usize)) {
+                let c = state.meta.tables[t].uniq_cols[u * CON_MAX_COLS + j]
+                if TblIsNullIn(state, r as i32, c) || !TblEqual(tbl_cellIn(state, r, c as usize), tbl_cellIn(state, row, c as usize)) {
                     matchAll = false
                     break
                 }
@@ -239,34 +237,34 @@ func TblCheckUniqueRow(tid: i32, row: usize) -> bool {
     return true
 }
 
-func TblAddForeignKey(tid: i32, col: i32, parentTid: i32, parentCol: i32) -> bool {
-    if !tbl_column(tid, col) || !tbl_column(parentTid, parentCol) { return false }
-    let f = g_meta.tables[tid].fk_count
+func TblAddForeignKeyIn(state: &mut TableEngine, tid: i32, col: i32, parentTid: i32, parentCol: i32) -> bool {
+    if !tbl_columnIn(state, tid, col) || !tbl_columnIn(state, parentTid, parentCol) { return false }
+    let f = state.meta.tables[tid].fk_count
     if f >= CON_MAX_FK { return false }
-    g_meta.tables[tid].fk_col[f] = col
-    g_meta.tables[tid].fk_parent_tid[f] = parentTid
-    g_meta.tables[tid].fk_parent_col[f] = parentCol
-    g_meta.tables[tid].fk_count = f + 1
+    state.meta.tables[tid].fk_col[f] = col
+    state.meta.tables[tid].fk_parent_tid[f] = parentTid
+    state.meta.tables[tid].fk_parent_col[f] = parentCol
+    state.meta.tables[tid].fk_count = f + 1
     return true
 }
 
 // Verify child row satisfies all FK constraints (NULL child values always allowed).
-func TblCheckChildFK(tid: i32, row: usize) -> bool {
-    if !tbl_valid(tid) || g_meta.tables[tid].fk_count == 0 { return true }
+func TblCheckChildFKIn(state: &mut TableEngine, tid: i32, row: usize) -> bool {
+    if !tbl_validIn(state, tid) || state.meta.tables[tid].fk_count == 0 { return true }
     let t = tid as usize
-    for f in 0..g_meta.tables[t].fk_count {
-        let col = g_meta.tables[t].fk_col[f]
-        if TblIsNull(row as i32, col) { continue }
-        let ptid = g_meta.tables[t].fk_parent_tid[f]
-        let pcol = g_meta.tables[t].fk_parent_col[f]
-        let val = tbl_cell(row, col as usize)
+    for f in 0..state.meta.tables[t].fk_count {
+        let col = state.meta.tables[t].fk_col[f]
+        if TblIsNullIn(state, row as i32, col) { continue }
+        let ptid = state.meta.tables[t].fk_parent_tid[f]
+        let pcol = state.meta.tables[t].fk_parent_col[f]
+        let val = tbl_cellIn(state, row, col as usize)
         var found = false
-        if pcol == (g_tbl.pk_col[ptid] as i32) && g_tbl.types[ptid * 32 + pcol] == COL_INT {
+        if pcol == (state.table.pk_col[ptid] as i32) && state.table.types[ptid * 32 + pcol] == COL_INT {
             let p = text.ParseInt(val)
-            if p.err == 0 && TblLookupPKReadOnly(ptid, p.val) >= 0 { found = true }
+            if p.err == 0 && TblLookupPKReadOnlyIn(state, ptid, p.val) >= 0 { found = true }
         } else {
-            for pr in 0..g_tbl.limit {
-                if tbl_live(pr, ptid) && !TblIsNull(pr as i32, pcol) && TblEqual(tbl_cell(pr, pcol as usize), val) {
+            for pr in 0..state.table.limit {
+                if tbl_liveIn(state, pr, ptid) && !TblIsNullIn(state, pr as i32, pcol) && TblEqual(tbl_cellIn(state, pr, pcol as usize), val) {
                     found = true
                     break
                 }
@@ -278,18 +276,18 @@ func TblCheckChildFK(tid: i32, row: usize) -> bool {
 }
 
 // Verify deleting/changing a parent row leaves no dangling child references.
-func TblCheckParentFKDelete(parentTid: i32, row: usize) -> bool {
-    if !tbl_valid(parentTid) { return true }
-    for t in 0..g_tbl.tables {
-        if g_meta.tables[t].dropped || g_meta.tables[t].fk_count == 0 { continue }
-        for f in 0..g_meta.tables[t].fk_count {
-            if g_meta.tables[t].fk_parent_tid[f] != parentTid { continue }
-            let pcol = g_meta.tables[t].fk_parent_col[f]
-            if TblIsNull(row as i32, pcol) { continue }
-            let pval = tbl_cell(row, pcol as usize)
-            let ccol = g_meta.tables[t].fk_col[f]
-            for cr in 0..g_tbl.limit {
-                if tbl_live(cr, t as i32) && !TblIsNull(cr as i32, ccol) && TblEqual(tbl_cell(cr, ccol as usize), pval) {
+func TblCheckParentFKDeleteIn(state: &mut TableEngine, parentTid: i32, row: usize) -> bool {
+    if !tbl_validIn(state, parentTid) { return true }
+    for t in 0..state.table.tables {
+        if state.meta.tables[t].dropped || state.meta.tables[t].fk_count == 0 { continue }
+        for f in 0..state.meta.tables[t].fk_count {
+            if state.meta.tables[t].fk_parent_tid[f] != parentTid { continue }
+            let pcol = state.meta.tables[t].fk_parent_col[f]
+            if TblIsNullIn(state, row as i32, pcol) { continue }
+            let pval = tbl_cellIn(state, row, pcol as usize)
+            let ccol = state.meta.tables[t].fk_col[f]
+            for cr in 0..state.table.limit {
+                if tbl_liveIn(state, cr, t as i32) && !TblIsNullIn(state, cr as i32, ccol) && TblEqual(tbl_cellIn(state, cr, ccol as usize), pval) {
                     return false
                 }
             }
@@ -298,98 +296,98 @@ func TblCheckParentFKDelete(parentTid: i32, row: usize) -> bool {
     return true
 }
 
-func TblAddCheck(tid: i32, expr: []u8) -> bool {
-    if !tbl_valid(tid) || g_meta.chk_used + expr.len > g_meta.chk_pool.len { return false }
-    let c = g_meta.tables[tid].chk_count
+func TblAddCheckIn(state: &mut TableEngine, tid: i32, expr: []u8) -> bool {
+    if !tbl_validIn(state, tid) || state.meta.chk_used + expr.len > state.meta.chk_pool.len { return false }
+    let c = state.meta.tables[tid].chk_count
     if c >= CON_MAX_CHECK { return false }
-    let off = g_meta.chk_used
-    tbl_copy(g_meta.chk_pool, off, expr)
-    g_meta.chk_used = off + expr.len
-    g_meta.tables[tid].chk_off[c] = off as u16
-    g_meta.tables[tid].chk_len[c] = expr.len as u16
-    g_meta.tables[tid].chk_count = c + 1
+    let off = state.meta.chk_used
+    tbl_copy(state.meta.chk_pool, off, expr)
+    state.meta.chk_used = off + expr.len
+    state.meta.tables[tid].chk_off[c] = off as u16
+    state.meta.tables[tid].chk_len[c] = expr.len as u16
+    state.meta.tables[tid].chk_count = c + 1
     return true
 }
 
-func TblCheckCount(tid: i32) -> usize {
-    if !tbl_valid(tid) { return 0 }
-    return g_meta.tables[tid].chk_count
+func TblCheckCountIn(state: &mut TableEngine, tid: i32) -> usize {
+    if !tbl_validIn(state, tid) { return 0 }
+    return state.meta.tables[tid].chk_count
 }
 
-func TblGetCheck(tid: i32, i: usize) -> []u8 {
-    if !tbl_valid(tid) || i >= g_meta.tables[tid].chk_count { return b"" }
-    let off = g_meta.tables[tid].chk_off[i] as usize
-    let len = g_meta.tables[tid].chk_len[i] as usize
-    return g_meta.chk_pool[off..off + len]
+func TblGetCheckIn(state: &mut TableEngine, tid: i32, i: usize) -> []u8 {
+    if !tbl_validIn(state, tid) || i >= state.meta.tables[tid].chk_count { return b"" }
+    let off = state.meta.tables[tid].chk_off[i] as usize
+    let len = state.meta.tables[tid].chk_len[i] as usize
+    return state.meta.chk_pool[off..off + len]
 }
 
-func TblIsDropped(tid: i32) -> bool {
-    return tbl_valid(tid) && g_meta.tables[tid].dropped
+func TblIsDroppedIn(state: &mut TableEngine, tid: i32) -> bool {
+    return tbl_validIn(state, tid) && state.meta.tables[tid].dropped
 }
 
-func TblIndexDropped(iid: i32) -> bool {
-    return iid >= 0 && (iid as usize) < g_tbl.indexes && g_meta.idx_dropped[iid]
+func TblIndexDroppedIn(state: &mut TableEngine, iid: i32) -> bool {
+    return iid >= 0 && (iid as usize) < state.table.indexes && state.meta.idx_dropped[iid]
 }
 
-func TblTruncate(tid: i32) -> bool {
-    if !tbl_valid(tid) { return false }
-    let lo = TblRowLo(tid)
-    let hi = TblRowHi(tid)
+func TblTruncateIn(state: &mut TableEngine, tid: i32) -> bool {
+    if !tbl_validIn(state, tid) { return false }
+    let lo = TblRowLoIn(state, tid)
+    let hi = TblRowHiIn(state, tid)
     for r in lo..hi {
-        if tbl_live(r, tid) {
-            TblDeleteRow(r)
+        if tbl_liveIn(state, r, tid) {
+            TblDeleteRowIn(state, r)
         }
     }
-    g_tbl.row_lo[tid] = TBL_MAX_ROWS as u32
-    g_tbl.row_hi[tid] = 0
+    state.table.row_lo[tid] = TBL_MAX_ROWS as u32
+    state.table.row_hi[tid] = 0
     return true
 }
 
-func TblDropTable(tid: i32) -> bool {
-    if !tbl_valid(tid) || g_meta.tables[tid].dropped { return false }
-    TblTruncate(tid)
-    for i in 0..g_tbl.indexes {
-        if g_tbl.idx_tbl[i] == (tid as u8) {
-            g_meta.idx_dropped[i] = true
+func TblDropTableIn(state: &mut TableEngine, tid: i32) -> bool {
+    if !tbl_validIn(state, tid) || state.meta.tables[tid].dropped { return false }
+    TblTruncateIn(state, tid)
+    for i in 0..state.table.indexes {
+        if state.table.idx_tbl[i] == (tid as u8) {
+            state.meta.idx_dropped[i] = true
         }
     }
-    g_meta.tables[tid].dropped = true
+    state.meta.tables[tid].dropped = true
     return true
 }
 
-func TblDropIndex(name: []u8) -> i32 {
-    let iid = TblFindIndexByName(name)
+func TblDropIndexIn(state: &mut TableEngine, name: []u8) -> i32 {
+    let iid = TblFindIndexByNameIn(state, name)
     if iid < 0 { return -1 }
-    g_meta.idx_dropped[iid] = true
+    state.meta.idx_dropped[iid] = true
     return iid
 }
 
-func TblFindIndexByName(name: []u8) -> i32 {
-    for i in 0..g_tbl.indexes {
-        if g_meta.idx_dropped[i] { continue }
-        if TblEqual(tbl_name(528 + i), name) { return i as i32 }
+func TblFindIndexByNameIn(state: &mut TableEngine, name: []u8) -> i32 {
+    for i in 0..state.table.indexes {
+        if state.meta.idx_dropped[i] { continue }
+        if TblEqual(tbl_nameIn(state, 528 + i), name) { return i as i32 }
     }
     return -1
 }
 
-func TblAlterAddCol(tid: i32, colName: []u8, colType: u8, required: bool, hasDef: bool, defVal: []u8) -> i32 {
-    if !tbl_valid(tid) || g_meta.tables[tid].dropped { return -TBL_ERR_NOT_FOUND }
-    if required && !hasDef && g_tbl.counts[tid] > 0 { return -TBL_ERR_COL }
-    let cid = TblAddCol(tid, colName, colType, false)
+func TblAlterAddColIn(state: &mut TableEngine, tid: i32, colName: []u8, colType: u8, required: bool, hasDef: bool, defVal: []u8) -> i32 {
+    if !tbl_validIn(state, tid) || state.meta.tables[tid].dropped { return -TBL_ERR_NOT_FOUND }
+    if required && !hasDef && state.table.counts[tid] > 0 { return -TBL_ERR_COL }
+    let cid = TblAddColIn(state, tid, colName, colType, false)
     if cid < 0 { return cid }
     if hasDef {
-        if !TblSetDefault(tid, cid, defVal) { return -TBL_ERR_FULL }
+        if !TblSetDefaultIn(state, tid, cid, defVal) { return -TBL_ERR_FULL }
     }
     if required {
-        g_tbl.required[tid * 32 + cid] = true
+        state.table.required[tid * 32 + cid] = true
     }
-    for r in 0..g_tbl.limit {
-        if tbl_live(r, tid) {
+    for r in 0..state.table.limit {
+        if tbl_liveIn(state, r, tid) {
             if hasDef {
-                let rc = TblSetCell(r as i32, cid, defVal)
+                let rc = TblSetCellIn(state, r as i32, cid, defVal)
                 if rc != 0 { return rc }
             } else {
-                let rc = TblSetNull(r as i32, cid)
+                let rc = TblSetNullIn(state, r as i32, cid)
                 if rc != 0 { return rc }
             }
         }
@@ -397,27 +395,148 @@ func TblAlterAddCol(tid: i32, colName: []u8, colType: u8, required: bool, hasDef
     return cid
 }
 
+func TblIndexNameIn(state: &mut TableEngine, iid: i32) -> []u8 {
+    if iid < 0 || (iid as usize) >= state.table.indexes { return b"" }
+    return tbl_nameIn(state, 528 + (iid as usize))
+}
+
+func TblIndexTableIn(state: &mut TableEngine, iid: i32) -> i32 {
+    if iid < 0 || (iid as usize) >= state.table.indexes { return -1 }
+    return state.table.idx_tbl[iid] as i32
+}
+
+func TblIndexColIn(state: &mut TableEngine, iid: i32) -> i32 {
+    if iid < 0 || (iid as usize) >= state.table.indexes { return -1 }
+    return state.table.idx_col[iid] as i32
+}
+
+func TblColCountIn(state: &mut TableEngine, tid: i32) -> usize {
+    if !tbl_validIn(state, tid) { return 0 }
+    return state.table.cols[tid] as usize
+}
+
+func TblHasConstraintsIn(state: &mut TableEngine, tid: i32) -> bool {
+    if !tbl_validIn(state, tid) { return false }
+    return state.meta.tables[tid].pk_ncol > 0 || state.meta.tables[tid].uniq_count > 0 || state.meta.tables[tid].fk_count > 0 || state.meta.tables[tid].chk_count > 0
+}
+
+// Standalone callers continue to use the default instance.
+func TblSetDefault(tid: i32, cid: i32, val: []u8) -> bool {
+    return TblSetDefaultIn(&mut defaultTables, tid, cid, val)
+}
+
+func TblHasDefault(tid: i32, cid: i32) -> bool {
+    return TblHasDefaultIn(&mut defaultTables, tid, cid)
+}
+
+func TblGetDefault(tid: i32, cid: i32) -> []u8 {
+    return TblGetDefaultIn(&mut defaultTables, tid, cid)
+}
+
+func TblSetSerial(tid: i32, cid: i32) {
+    TblSetSerialIn(&mut defaultTables, tid, cid)
+}
+
+func TblIsSerial(tid: i32, cid: i32) -> bool {
+    return TblIsSerialIn(&mut defaultTables, tid, cid)
+}
+
+func TblNextSerial(tid: i32, cid: i32) -> i64 {
+    return TblNextSerialIn(&mut defaultTables, tid, cid)
+}
+
+func TblBumpSerial(tid: i32, cid: i32, seen: i64) {
+    TblBumpSerialIn(&mut defaultTables, tid, cid, seen)
+}
+
+func TblSetCompositePK(tid: i32, cols: []i32) -> bool {
+    return TblSetCompositePKIn(&mut defaultTables, tid, cols)
+}
+
+func TblCompositePKCount(tid: i32) -> usize {
+    return TblCompositePKCountIn(&mut defaultTables, tid)
+}
+
+func TblCompositePKCol(tid: i32, i: usize) -> i32 {
+    return TblCompositePKColIn(&mut defaultTables, tid, i)
+}
+
+func TblAddUnique(tid: i32, cols: []i32) -> bool {
+    return TblAddUniqueIn(&mut defaultTables, tid, cols)
+}
+
+func TblCheckUniqueRow(tid: i32, row: usize) -> bool {
+    return TblCheckUniqueRowIn(&mut defaultTables, tid, row)
+}
+
+func TblAddForeignKey(tid: i32, col: i32, parentTid: i32, parentCol: i32) -> bool {
+    return TblAddForeignKeyIn(&mut defaultTables, tid, col, parentTid, parentCol)
+}
+
+func TblCheckChildFK(tid: i32, row: usize) -> bool {
+    return TblCheckChildFKIn(&mut defaultTables, tid, row)
+}
+
+func TblCheckParentFKDelete(parentTid: i32, row: usize) -> bool {
+    return TblCheckParentFKDeleteIn(&mut defaultTables, parentTid, row)
+}
+
+func TblAddCheck(tid: i32, expr: []u8) -> bool {
+    return TblAddCheckIn(&mut defaultTables, tid, expr)
+}
+
+func TblCheckCount(tid: i32) -> usize {
+    return TblCheckCountIn(&mut defaultTables, tid)
+}
+
+func TblGetCheck(tid: i32, i: usize) -> []u8 {
+    return TblGetCheckIn(&mut defaultTables, tid, i)
+}
+
+func TblIsDropped(tid: i32) -> bool {
+    return TblIsDroppedIn(&mut defaultTables, tid)
+}
+
+func TblIndexDropped(iid: i32) -> bool {
+    return TblIndexDroppedIn(&mut defaultTables, iid)
+}
+
+func TblTruncate(tid: i32) -> bool {
+    return TblTruncateIn(&mut defaultTables, tid)
+}
+
+func TblDropTable(tid: i32) -> bool {
+    return TblDropTableIn(&mut defaultTables, tid)
+}
+
+func TblDropIndex(name: []u8) -> i32 {
+    return TblDropIndexIn(&mut defaultTables, name)
+}
+
+func TblFindIndexByName(name: []u8) -> i32 {
+    return TblFindIndexByNameIn(&mut defaultTables, name)
+}
+
+func TblAlterAddCol(tid: i32, colName: []u8, colType: u8, required: bool, hasDef: bool, defVal: []u8) -> i32 {
+    return TblAlterAddColIn(&mut defaultTables, tid, colName, colType, required, hasDef, defVal)
+}
+
 func TblIndexName(iid: i32) -> []u8 {
-    if iid < 0 || (iid as usize) >= g_tbl.indexes { return b"" }
-    return tbl_name(528 + (iid as usize))
+    return TblIndexNameIn(&mut defaultTables, iid)
 }
 
 func TblIndexTable(iid: i32) -> i32 {
-    if iid < 0 || (iid as usize) >= g_tbl.indexes { return -1 }
-    return g_tbl.idx_tbl[iid] as i32
+    return TblIndexTableIn(&mut defaultTables, iid)
 }
 
 func TblIndexCol(iid: i32) -> i32 {
-    if iid < 0 || (iid as usize) >= g_tbl.indexes { return -1 }
-    return g_tbl.idx_col[iid] as i32
+    return TblIndexColIn(&mut defaultTables, iid)
 }
 
 func TblColCount(tid: i32) -> usize {
-    if !tbl_valid(tid) { return 0 }
-    return g_tbl.cols[tid] as usize
+    return TblColCountIn(&mut defaultTables, tid)
 }
 
 func TblHasConstraints(tid: i32) -> bool {
-    if !tbl_valid(tid) { return false }
-    return g_meta.tables[tid].pk_ncol > 0 || g_meta.tables[tid].uniq_count > 0 || g_meta.tables[tid].fk_count > 0 || g_meta.tables[tid].chk_count > 0
+    return TblHasConstraintsIn(&mut defaultTables, tid)
 }

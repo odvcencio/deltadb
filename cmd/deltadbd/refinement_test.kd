@@ -82,19 +82,26 @@ test "a locally published client write needs this election and this round" {
     electedTerm = 1
     db.follower = false
     assert(observeReplica())
+    let items = watchWal(WatchTopic.Table, b"items")?
+    let key = watchWal(WatchTopic.Key, b"k")?
+    defer invalidateWatchers()
     clients[1].tx = -1
     assert(expectPG(1,b"CREATE TABLE items (id INT PRIMARY KEY)",67))
     var seen: [3]u64 = [1,2,3]
     assert(noQuorum(finishRound(1,seen,1)))
     assert(observeReplica() && replayed == 0 && certifiedIndex == 0)
+    assert(storage.WalDurableLSN() == 1 && peekWal(items)? == 0)
     assert(expectPG(1,b"SELECT * FROM items",69))
     finishRound(1,seen,2)?
     assert(observeReplica() && replayed == 1 && certifiedTerm == 1)
+    assert(acknowledgeWal(items, 1) && peekWal(key)? == 0)
     assert(expectPG(1,b"SELECT * FROM items",84))
     assert(expectResp(b"SET k v\r\n",b"+OK\r\n"))
     assert(expectResp(b"GET k\r\n",b"$-1\r\n"))
     assert(observeReplica())
+    assert(storage.WalDurableLSN() == 2 && peekWal(key)? == 0)
     finishRound(2,seen,2)?
+    assert(acknowledgeWal(key, 2) && peekWal(items)? == 0)
     assert(expectResp(b"GET k\r\n",b"$1\r\nv\r\n"))
     // A previous certificate must not release the new client result.
     assert(certifiedIndex == 2)
