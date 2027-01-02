@@ -181,6 +181,8 @@ func (db: &mut Db) restore() -> void ! (EmbedErr | search.SearchErr | Errno) use
 }
 
 // Open or create a directory. Reject simultaneous opens of the same path.
+// Search code_mode is session configuration (not persisted in DSM1 manifest.dsm);
+// call SetSearchCodeMode(true) after Open if code tokenization is required.
 func Open(dir: str) -> Db ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
     let d = str.as_bytes(dir)
     if d.len == 0 || d.len > 900 {
@@ -319,6 +321,7 @@ func CreateTable(db: &mut Db, name: []u8) -> i32 ! EmbedErr {
     if tid < 0 {
         fail EmbedErr.TableErr
     }
+    db.noteCheckpointMutation()
     return tid
 }
 
@@ -331,6 +334,7 @@ func AddCol(db: &mut Db, tid: i32, name: []u8, colType: u8, required: bool, isPr
     if cid < 0 {
         fail EmbedErr.TableErr
     }
+    db.noteCheckpointMutation()
     if required && !isPrimary {
         if !storage.TblRequireIn(db.tables(), tid, cid, false) {
             fail EmbedErr.TableErr
@@ -426,6 +430,8 @@ func DeleteRow(db: &mut Db, row: usize) {
 }
 
 // ── Search API (delegating to deltadb.search) ────────────────────────────────
+// Configure tokenizer code mode for this session. Not persisted in DSM1 manifest.dsm;
+// re-apply after reopening a persistent store.
 func (db: &Db) SetSearchCodeMode(code: bool) {
     if !db.acquire() {
         return
@@ -439,10 +445,16 @@ func IndexDoc(db: &mut Db, extId: u64, docText: []u8) -> i32 uses /fs:rw {
         return -1
     }
     defer db.release()
+    var rc: i32
     if db.persistent {
-        return db.docs().SearchIndexDoc(extId, docText)
+        rc = db.docs().SearchIndexDoc(extId, docText)
+    } else {
+        rc = db.docs().SearchIndexDocMem(extId, docText)
     }
-    return db.docs().SearchIndexDocMem(extId, docText)
+    if rc >= 0 {
+        db.noteCheckpointMutation()
+    }
+    return rc
 }
 
 func IndexDocChecked(db: &mut Db, extId: u64, docText: []u8) -> i32 ! (EmbedErr | search.SearchErr | Errno) uses /fs:rw {
@@ -451,12 +463,15 @@ func IndexDocChecked(db: &mut Db, extId: u64, docText: []u8) -> i32 ! (EmbedErr 
     }
     defer db.release()
     if db.persistent {
-        return db.docs().SearchIndexDocChecked(extId, docText)?
+        let rc = db.docs().SearchIndexDocChecked(extId, docText)?
+        db.noteCheckpointMutation()
+        return rc
     }
     let rc = db.docs().SearchIndexDocMem(extId, docText)
     if rc < 0 {
         fail search.SearchErr.Full
     }
+    db.noteCheckpointMutation()
     return rc
 }
 
@@ -465,7 +480,11 @@ func DeleteDoc(db: &mut Db, extId: u64) -> bool {
         return false
     }
     defer db.release()
-    return db.docs().SearchDeleteDoc(extId)
+    if !db.docs().SearchDeleteDoc(extId) {
+        return false
+    }
+    db.noteCheckpointMutation()
+    return true
 }
 
 func (db: &Db) Search(query: []u8, k: usize, mut outExtIds: []mut u64, mut outScores: []mut f32) -> usize {
@@ -531,6 +550,7 @@ func PutVector(db: &mut Db, id: u32, codes: []u8, norm: f32, tags: u64) {
     }
     defer db.release()
     db.vectors().VecPut(id, codes, norm, tags)
+    db.noteCheckpointMutation()
 }
 
 func (db: &Db) SearchVector(lut: []f32, mask: u64, mut outIds: []mut u32, mut outScores: []mut f32) -> u32 {

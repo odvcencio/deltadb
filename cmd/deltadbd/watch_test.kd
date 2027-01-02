@@ -55,6 +55,8 @@ test "a slow WAL listener must resync while fast peers and reused handles remain
     let slow = watchWal(WatchTopic.Key, b"k")?
     let fast = watchWal(WatchTopic.Key, b"k")?
     let mask = walInterest(5, b"\x01kv")
+    // A truncated tail inside a group preserves already-parsed valid members.
+    assert(walInterest(9, b"\x05\x03\x00\x01kv\x05\xff") == mask)
     for i in 0..WAL_WINDOW + 1 {
         let lsn = (i as u64) + 1
         markCommitted(lsn)

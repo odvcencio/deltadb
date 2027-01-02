@@ -31,6 +31,8 @@ struct Change {
 struct ChangeLog {
     seq: u64,
     committed: u64,
+    extraSeq: u64,
+    extraCommitted: u64,
     entries: [64]Change,
     generation: u64,
     queryLimit: usize,
@@ -44,6 +46,10 @@ struct Cursor {
 }
 
 var changes: [2]ChangeLog
+
+func (db: &Db) noteCheckpointMutation() {
+    db.log[0].extraSeq += 1
+}
 
 // Record only after mutation succeeds, while the owner is still leased.
 // Never truncate a key into a different key or a value into a false result.
@@ -148,7 +154,7 @@ func (db: &Db) CheckpointAt(cursor: &Cursor, expectedEnd: u64) -> void ! (EmbedE
         fail EmbedErr.NotOpen
     }
     defer db.release()
-    if cursor.seq > expectedEnd || expectedEnd != db.log[0].seq || expectedEnd - cursor.seq > CHANGE_CAP {
+    if cursor.seq > expectedEnd || expectedEnd != db.log[0].seq || expectedEnd - cursor.seq > CHANGE_CAP || db.log[0].extraSeq != db.log[0].extraCommitted {
         fail EmbedErr.Lagged
     }
     db.checkpointLocked()?

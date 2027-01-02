@@ -252,12 +252,18 @@ func WireWalRecordPayloadU64(idx: u32) -> u64 {
 
 // Keep WAL, snapshot, and RPC checksums on the same Castagnoli convention.
 var (
-    g_crc_ready: bool = false
+    g_crc_state: i64 // 0 = uninitialized, 1 = initializing, 2 = ready
     g_crc_tab: [1024]u32 // 4 x 256 slice-by-4 Castagnoli CRC-32C table (4 KiB)
 )
 
 func crcInit() {
-    if g_crc_ready { return }
+    while true {
+        let state = atomic.load_i64(&g_crc_state)
+        if state == 2 { return }
+        if state == 0 && atomic.cas_i64(&mut g_crc_state, 0, 1) {
+            break
+        }
+    }
     for i in 0..256 {
         var c: u32 = i as u32
         for _b in 0..8 {
@@ -275,11 +281,11 @@ func crcInit() {
         c = (c >> 8u32) ^ g_crc_tab[(c & 0xffu32) as usize]
         g_crc_tab[768 + i] = c
     }
-    g_crc_ready = true
+    atomic.store_i64(&mut g_crc_state, 2)
 }
 
 func WireCrcExtend(previous: u32, data: []u8) -> u32 {
-    if !g_crc_ready { crcInit() }
+    if atomic.load_i64(&g_crc_state) != 2 { crcInit() }
     var c: u32 = previous ^ 0xffffffffu32
     var i: usize = 0
     let n = data.len

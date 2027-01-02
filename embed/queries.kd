@@ -100,12 +100,14 @@ func (db: &Db) commitQueries() {
         }
         q.dirty = false
         var next = db.evaluate(q)
-        if next.present != q.value.present || next.overflow != q.value.overflow || !text.Equal(next.data[0..next.len], q.value.data[0..q.value.len]) {
+        // Oversized values omit payload bytes, so conservatively bump revision when dirty.
+        if next.overflow || next.present != q.value.present || next.overflow != q.value.overflow || !text.Equal(next.data[0..next.len], q.value.data[0..q.value.len]) {
             next.revision = q.value.revision + 1
             q.value = next
         }
     }
     db.log[0].committed = db.log[0].seq
+    db.log[0].extraCommitted = db.log[0].extraSeq
 }
 
 func (db: &Db) register(kind: u8, source: []u8, column: i32, filter: []u8) -> QueryHandle ! EmbedErr {

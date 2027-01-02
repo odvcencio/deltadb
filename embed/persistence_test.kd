@@ -115,3 +115,35 @@ test "independent persistent checkpoints survive opposite reopen order" {
     assert(first.Search(b"beta", 4, ids[..], scores[..]) == 0)
     assert(second.Search(b"beta", 4, ids[..], scores[..]) == 1)
 }
+
+func testPersistentWriteAndCheckpoint(db: &mut Db, value: []u8) -> bool uses /fs:rw {
+    if Put(db, b"shared", value).err != 0 {
+        return false
+    }
+    return Checkpoint(db).err == 0
+}
+
+test "concurrent persistent checkpoints succeed and remain isolated" {
+    var pathA: [512]u8
+    var pathB: [512]u8
+    let dirA = testUniqueEmbedDir(pathA[..], b"par-a")
+    let dirB = testUniqueEmbedDir(pathB[..], b"par-b")
+    var a = Open(dirA)?
+    var b = Open(dirB)?
+    var okA = false
+    var okB = false
+    par {
+        okA = testPersistentWriteAndCheckpoint(&mut a, b"left")
+        okB = testPersistentWriteAndCheckpoint(&mut b, b"right")
+    }
+    Close(&mut a)
+    Close(&mut b)
+    assert(okA && okB)
+    var ra = Open(dirA)?
+    defer Close(&mut ra)
+    var rb = Open(dirB)?
+    defer Close(&mut rb)
+    var out: [16]u8
+    assert(ra.Read(b"shared", out[..])? == 4 && text.Equal(out[0..4], b"left"))
+    assert(rb.Read(b"shared", out[..])? == 5 && text.Equal(out[0..5], b"right"))
+}

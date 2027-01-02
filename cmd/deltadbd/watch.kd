@@ -196,11 +196,11 @@ func walInterest(kind: u8, payload: []u8) -> u64 {
     var mask: u64
     while p < payload.len {
         if payload.len - p < 3 {
-            return 0
+            return mask
         }
         let end = p + 3 + (wire.WireGetU16LE(payload, p + 1) as usize)
         if end > payload.len {
-            return 0
+            return mask
         }
         mask |= recordInterest(payload[p], payload[p + 3..end])
         p = end

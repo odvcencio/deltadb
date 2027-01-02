@@ -88,3 +88,55 @@ test "checkpoint rejects writes racing a previously validated batch" uses /fs:rw
     db.CheckpointAt(&sub, events[1].seq)?
     assert(db.ReadCommitted(&sub, events[..])? == 2)
 }
+
+test "checkpoint rejects non-kv mutations racing a validated batch" uses /fs:rw {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    let sub = db.SubscribeCommitted()?
+    var events: [2]Change
+    let tid = CreateTable(&mut db, b"docs")?
+    assert(db.ReadChanges(&sub, events[..])? == 0)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    db.CheckpointAt(&sub, sub.seq)?
+    let _cid = AddCol(&mut db, tid, b"body", storage.COL_TEXT, false, false)?
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    assert(IndexDoc(&mut db, 1, b"alpha beta") >= 0)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    assert(IndexDocChecked(&mut db, 2, b"gamma delta")? >= 0)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    assert(DeleteDoc(&mut db, 1))
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    var codes: [32]u8
+    PutVector(&mut db, 7, codes[..], 1.0f32, 1)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    db.CheckpointAt(&sub, sub.seq)?
+}
+
+test "oversized watched values bump revision conservatively across checkpoints" uses /fs:rw {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    let h = db.WatchKey(b"blob")?
+    var handles: [1]QueryHandle
+    handles[0] = h
+    var out: [1]QueryValue
+    var bigA: [160]u8
+    var bigB: [160]u8
+    for i in 0..160 {
+        bigA[i] = 65
+        bigB[i] = 66
+    }
+    Put(&mut db, b"blob", bigA[..])?
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(out[0].present && out[0].overflow && out[0].revision == 2)
+    Put(&mut db, b"blob", bigB[..])?
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(out[0].present && out[0].overflow && out[0].revision == 3)
+}

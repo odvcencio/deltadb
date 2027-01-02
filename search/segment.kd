@@ -1192,7 +1192,13 @@ func (indexState: &mut SearchStore) SearchOpen(dir: str) -> void ! (SearchErr | 
     let opened = fs.open_ro(mp[0..ml].as_str())
     if opened.err == 2 { return }
     let fd = opened?
-    defer fs.close(fd)
+    var openOk = false
+    defer {
+        fs.close(fd)
+        if !openOk {
+            indexState.SearchClose()
+        }
+    }
     let sz = fs.fsize(fd)? as usize
     if sz < 24 || sz > indexState.norm_buf.len { fail SearchErr.Corrupt }
     var off: usize = 0
@@ -1218,9 +1224,9 @@ func (indexState: &mut SearchStore) SearchOpen(dir: str) -> void ! (SearchErr | 
         var fpath: [1200]u8
         let fpl = indexState.segPath(fpath[..], fname[0..fnl])
         segMapFile(fpath[0..fpl].as_str(), sid, &mut indexState.segs[i])?
+        indexState.seg_count = i + 1
         indexState.total_disk_terms += indexState.segs[i].termCount as usize
     }
-    indexState.seg_count = sc
     let tombs = wire.WireGetU32LE(m, p) as usize
     p += 4
     // Rebuild doc registry from mapped segments then apply tombstones
@@ -1259,6 +1265,7 @@ func (indexState: &mut SearchStore) SearchOpen(dir: str) -> void ! (SearchErr | 
             else { indexState.total_tokens = 0 }
         }
     }
+    openOk = true
 }
 
 func (indexState: &mut SearchStore) SearchSaveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
