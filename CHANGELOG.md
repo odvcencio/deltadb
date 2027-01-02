@@ -2,6 +2,24 @@
 
 All notable changes to DeltaDB are documented in this file.
 
+## v0.10.0 (2027-01-01)
+
+### Added
+
+- **Independent Embedded Contexts (`#39`)**: moved mutable storage, search, and vector state out of global singletons into handle-scoped embedded engines (`embed/instance.kd`, `storage/*`, `search/*`, `vector/vector.kd`), allowing parallel independent stores with lease/epoch ownership guards and stale-handle rejection.
+- **Committed Change Streams & Materialized Queries (`#39`)**: added `Subscribe`/`ReadChanges`, `SubscribeCommitted`/`ReadCommitted`, `CheckpointSince`, and `CheckpointAt` in `embed/changes.kd`, plus coalescing `WatchKey`/`WatchRows`/`WatchIndex`/`ReadQueries`/`Unwatch` projections in `embed/queries.kd` (including `QueryOwnerMatches` verification).
+- **WAL Observer Notifications (`#39`)**: added `cmd/deltadbd/watch.kd` durable WAL observer subscriptions with coalesced group notifications, slow-listener resync isolation, and updated `tests/server.protocol` (`main.notifyWal`, `storage.TblSnapshotEncodeIn`).
+
+### Fixed
+
+- **Complete `CheckpointAt` Mutation Tracking (`#39`)**: added `ChangeLog.extraSeq`/`extraCommitted` and `noteCheckpointMutation()` across `CreateTable`, `AddCol`, `IndexDoc`, `IndexDocChecked`, `DeleteDoc`, and `PutVector` so intervening non-KV/non-row mutations fail `CheckpointAt` with `EmbedErr.Lagged`.
+- **Thread-Safe CRC-32C Initialization (`#39`)**: replaced unsynchronized lazy `g_crc_ready` flag in `wire/wire.kd` with atomic `g_crc_state` (`0 -> 1 -> 2` CAS one-time init) for concurrent persistent checkpoints.
+- **Oversized Watched Keys & Search Segment Cleanup (`#39`)**: conservatively bump `QueryValue.revision` when a dirty watched key overflows the 128-byte inline buffer; increment `seg_count` per mapped segment and close partial state on failed `SearchOpen`; preserve accumulated `walInterest` mask on malformed trailing group members; document session-scoped `code_mode` (`DSM1` manifest format unchanged).
+
+### Verification
+
+- Verified on Kuda `0.25.0`: `92/92` tests passing (`73/73` root packages, `19/19` `cmd/deltadbd`), `74/74` verify blocks PROVED, and `tests/server.protocol` verified (`70` protocols, `586` transitions, `3709` reachable states; `49113` schedules, `380538` enabled transitions).
+
 ## [0.9.0] - 2026-12-30
 
 ### Fixed

@@ -1,4 +1,4 @@
-# DeltaDB (`δDB` — `v0.9.0`)
+# DeltaDB (`δDB` — `v0.10.0`)
 
 DeltaDB combines a key-value cache, SQL transactions, quantized vector search, full-text / trigram search, and Raft replication in pure Kuda (`0.21.0`). The server uses Kuda's standard library and has no external package dependencies.
 
