@@ -50,7 +50,7 @@ func testVerifyAllModels(dir: str) -> void ! (EmbedErr | search.SearchErr | Errn
     defer Close(&mut db2)
     let gn2 = Get(&db2, b"greeting", out[..])
     assert(gn2 == 14 && text.Equal(out[0..gn2], b"hello embedded"))
-    let t2 = storage.TblFind(b"notes")
+    let t2 = db2.FindTable(b"notes")
     assert(t2 >= 0 && RowCount(t2) == 1)
     var rows: [8]u32
     assert(SelectEq(t2, 0, b"42", rows[..]) == 1)
@@ -79,4 +79,71 @@ test "checkpoint preserves all four models across close and reopen" {
     let dir = testUniqueEmbedDir(pathBuf[..], b"persist")
     testWriteAllModels(dir)?
     testVerifyAllModels(dir)?
+}
+
+test "independent persistent checkpoints survive opposite reopen order" {
+    var pathA: [512]u8
+    var pathB: [512]u8
+    let dirA = testUniqueEmbedDir(pathA[..], b"owner-a")
+    let dirB = testUniqueEmbedDir(pathB[..], b"owner-b")
+    var a = Open(dirA)?
+    var alias: [544]u8
+    let n = text.Put(alias[..], 0, str.as_bytes(dirA))
+    let m = text.Put(alias[..], n, b"//./")
+    assert(Open(alias[0..m].as_str()).err != 0)
+    var b = Open(dirB)?
+    let start = a.Subscribe()?
+    Put(&mut a, b"same", b"alpha")?
+    Put(&mut b, b"same", b"beta")?
+    assert(IndexDocChecked(&mut a, 2, b"alpha")? >= 0)
+    assert(IndexDocChecked(&mut b, 2, b"beta")? >= 0)
+    var changesOut: [2]Change
+    assert(a.CheckpointSince(&start, changesOut[..])? == 1)
+    assert(text.Equal(changesOut[0].value[0..changesOut[0].valueLen], b"alpha"))
+    Checkpoint(&mut b)?
+    Close(&mut a)
+    Close(&mut b)
+    var second = Open(dirB)?
+    defer Close(&mut second)
+    var first = Open(dirA)?
+    defer Close(&mut first)
+    var out: [32]u8
+    assert(second.Read(b"same", out[..])? == 4 && text.Equal(out[0..4], b"beta"))
+    assert(first.Read(b"same", out[..])? == 5 && text.Equal(out[0..5], b"alpha"))
+    var ids: [4]u64
+    var scores: [4]f32
+    assert(first.Search(b"beta", 4, ids[..], scores[..]) == 0)
+    assert(second.Search(b"beta", 4, ids[..], scores[..]) == 1)
+}
+
+func testPersistentWriteAndCheckpoint(db: &mut Db, value: []u8) -> bool uses /fs:rw {
+    if Put(db, b"shared", value).err != 0 {
+        return false
+    }
+    return Checkpoint(db).err == 0
+}
+
+test "concurrent persistent checkpoints succeed and remain isolated" {
+    var pathA: [512]u8
+    var pathB: [512]u8
+    let dirA = testUniqueEmbedDir(pathA[..], b"par-a")
+    let dirB = testUniqueEmbedDir(pathB[..], b"par-b")
+    var a = Open(dirA)?
+    var b = Open(dirB)?
+    var okA = false
+    var okB = false
+    par {
+        okA = testPersistentWriteAndCheckpoint(&mut a, b"left")
+        okB = testPersistentWriteAndCheckpoint(&mut b, b"right")
+    }
+    Close(&mut a)
+    Close(&mut b)
+    assert(okA && okB)
+    var ra = Open(dirA)?
+    defer Close(&mut ra)
+    var rb = Open(dirB)?
+    defer Close(&mut rb)
+    var out: [16]u8
+    assert(ra.Read(b"shared", out[..])? == 4 && text.Equal(out[0..4], b"left"))
+    assert(rb.Read(b"shared", out[..])? == 5 && text.Equal(out[0..5], b"right"))
 }

@@ -26,7 +26,7 @@ The native Linux server uses five OS threads for its connection handlers and bac
 | `cmd/deltadbd/` | `main.kd`, `group.kd`, `membership.kd`, `extended.kd` | Concurrent dual-protocol PGWire v3 (simple + extended prepared queries) + RESP3/RESP2 (incl. expiry & `MGET`) + Raft leader election/replication TCP server (`116` client workers: `16` RESP3 + `100` PGWire) with CLI flags (`--pg`, `--resp`, `--data`, `--raft`, `--peers`, `--raft-id`, `--raft-voters`, `--raft-batch`, `--page-budget-mb`, `--client-timeout-ms`, `--password`, `--raft-secret`, `--self-check`) |
 | `deploy/` | `deltadb_cell.kd`, `deltadb-k8s.yaml`, `README.md` | Hardened `cells` / Kubernetes `CellPool` manifest (ports `5432`/`6379`/`7100`, `readOnlyRootFilesystem: true`, `/data` volume, probes) plus 3-node Raft `--peers` `StatefulSet` deployment guide |
 | `search/` | `index.kd`, `regex.kd`, `segment.kd`, `trigram.kd`, `unicode.kd` | Standalone scalable search engine (`deltadb.search`: Unicode, trigrams, NFA regex, phrases, BM25, highlights, LSM `mmap_ro` segments, hybrid RRF) |
-| `embed/` | `embed.kd` | Local embedded DeltaDB API (`deltadb.embed`) with SQL, KV, vector, and search predicates |
+| `embed/` | `embed.kd`, `instance.kd`, `changes.kd`, `queries.kd` | Local embedded DeltaDB API (`deltadb.embed`) with SQL, KV, vector, and search predicates (`code_mode` is session-scoped and not persisted in `DSM1` `manifest.dsm`) |
 | `tests/` | `native_wave2`, `native_power_disk`, `deltadb_verify.kd`, `deltadb_e2e.c`, `deltadb_wasm.mjs` | Live TCP wave2 & QEMU power-cut tools, formal state-machine verification, and WASM32/C23 parity checks |
 | `bench/` | `search`, `aggregate`, `client`, `million`, `pipeline` | Standalone search/aggregate/PGWire/pipeline benchmark programs |
 
@@ -207,6 +207,104 @@ directory. Use new data directories for this mode. A cluster started
 without `--raft-voters` keeps its existing wire and storage formats.
 This command changes voting rights within the roster. It cannot add an
 address or migrate an existing fixed-membership directory.
+
+## Use two embedded stores
+
+Use `embed.TryOpenMemory()` or `embed.Open(dir)` and keep each returned
+handle with its own data. The native build reserves two independent engines
+because the tables, indexes and search buffers have fixed capacities. An
+operation holds a lease on its engine. Independent handles can run in parallel.
+Closing a handle invalidates copies of that handle, including saved cursors.
+
+```kuda
+var a = embed.TryOpenMemory()?
+defer embed.Close(&mut a)
+var b = embed.TryOpenMemory()?
+defer embed.Close(&mut b)
+var cursor = a.Subscribe()?
+embed.Put(&mut a, b"color", b"red")?
+embed.Put(&mut b, b"color", b"blue")?
+var batch: [8]embed.Change
+let n = a.ReadChanges(&cursor, batch[..])?
+// The batch contains one set for "color" with the value "red".
+// Advance only after the consumer accepts that batch.
+if n > 0 { cursor.seq = batch[n - 1].seq }
+```
+
+Use `db.Read`, `db.FindTable`, `db.GetCell`, `db.Search` and
+`db.SearchVector` for reads. Handle-free embedded reads work only with
+the default engine open by itself. Direct calls to standalone
+`storage`, `search` and `vector` functions use the default engine.
+Keep those calls out of an embedded process. `OpenMemory()` returns a
+closed handle if both slots are busy. `TryOpenMemory()` reports
+`EmbedErr.Busy`, as does a second open of the same normalized directory.
+Use a single spelling for each directory, without symlinks or parent
+traversal. The registry is local to the process.
+
+`Subscribe()` starts at the current sequence for that handle. The feed
+keeps the last 64 successful KV writes, row mutations and index creations.
+Each event names its source. Row events carry row and column identifiers
+for invalidation. KV events hold up to 96 key bytes and 128 value bytes.
+If `oversized` is set, reload the source before advancing. On
+`EmbedErr.Lagged`, subscribe again and rebuild from the current data.
+The feed is in memory and records individual writes. A persistent consumer
+that needs durability can call `db.CheckpointSince(&cursor, batch[..])`.
+The call captures all pending events and writes the checkpoint under one
+lease. If it fails, discard the output and keep the old cursor.
+
+For multiple readers, call `db.SubscribeCommitted()` once per reader.
+A writer calls `embed.Checkpoint(&mut db)` after each group of writes. A reader
+calls `db.ReadCommitted(&cursor, batch[..])` to copy every change from
+its cursor through the latest successful checkpoint. This read needs
+no disk access. `EmbedErr.Full` means the output slice is too short.
+Advance the cursor only after accepting the whole batch. Even an
+in-memory store needs a checkpoint to publish this feed. Direct reads
+can see writes before the checkpoint.
+
+Pending writes count toward the 64-event capacity. To recover from
+`EmbedErr.Lagged`, pause writes, checkpoint, take a fresh subscription
+and rebuild the reader's snapshot. Both kinds of cursor are local to the
+open handle. Neither follows a remote replica.
+
+For latest-value subscriptions, register after a successful checkpoint.
+Use `db.WatchKey(key)` for an exact key, `db.WatchRows(table)` for
+a row count and `db.WatchIndex(table, column, equals)` for the number
+of rows matching a primary or indexed column. The two counts are decimal
+text. Pass the handles to `db.ReadQueries(handles[..], values[..])` with
+one `embed.QueryValue` per handle. A single lease covers every result.
+Read `data[0..len]` when `present` is true and `overflow` is false.
+Use `revision` to skip unchanged results. A checkpoint refreshes only
+affected projections. Repeated writes coalesce and a slow reader keeps
+the latest committed result even after the raw ring wraps.
+
+Each owner has 32 registrations. Keys can contain up to 96 bytes.
+Equality filters and returned values can contain up to 128 bytes.
+Cancel with `db.Unwatch(&handle)`. A canceled, reopened or foreign
+handle rejects the whole read before any values are copied. Registration
+while writes are pending returns `EmbedErr.Busy`.
+
+A writer that validates events before committing can call
+`db.CheckpointAt(&cursor, end)` with the last sequence it validated.
+An intervening mutation returns `EmbedErr.Lagged`. A failed checkpoint
+leaves the previous committed feed and projected values in effect.
+Individual writes remain visible to direct reads. Applications must
+restore pending writes themselves if they abandon a batch. Checkpoints
+replace individual snapshot files and do not guarantee crash atomicity
+across tables, vectors and search.
+
+The server has a separate internal WAL observer in
+`cmd/deltadbd/watch.kd`. Under the database lock, `watchWal` subscribes
+to a key, a table or the vector index. `peekWal` returns the oldest
+matching log sequence number (LSN), or zero if none is pending. Call
+`acknowledgeWal` after processing that LSN and `unwatchWal` on close.
+A group or a published Raft prefix queues one LSN per interested
+listener. Appending bytes to the WAL alone does not notify listeners.
+DDL and quoted table names can invalidate every table listener.
+
+The server supports 16 listeners with 32 pending LSNs each. Rebuild from
+a fresh snapshot and subscribe again on `WatchErr.Lagged` or
+`WatchErr.Stale`. These observers carry no SQL text or values and have
+no network endpoint.
 
 ## Verify replication safety and progress
 

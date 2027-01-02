@@ -236,7 +236,10 @@ func appendRecord(kind: u8, payload: []u8) -> void ! (DbErr | storage.WalErr | E
     if halted { fail DbErr.Halted; }
     if peerCount > 0 && (db.commit_lsn != storage.WalDurableLSN() || effective.next != 0) { fail DbErr.NoQuorum; }
     let seq = storage.WalAppendDurable(kind,db.term,payload)?
-    if peerCount == 0 { markCommitted(seq); }
+    if peerCount == 0 {
+        markCommitted(seq)
+        notifyWal(seq, walInterest(kind, payload))
+    }
     refreshLog()?
 }
 
@@ -263,13 +266,16 @@ func publishThrough(known: u64, matched: u64) -> void ! (StmtErr | DbErr | stora
     storage.RaftSaveCommit(index)?
     var kind: u8 = 0
     var seq = db.commit_lsn
+    var recipients: u64
     while seq < index {
         seq = seq+1
         let n = storage.WalReadSeq(seq,&mut kind,replay)?
         if n < 0 { fail DbErr.LostEntry; }
         applyCertified(seq,kind,replay[0..n as usize])?
+        recipients |= walInterest(kind, replay[0..n as usize])
     }
     markCommitted(index)
+    notifyWal(index, recipients)
 }
 
 // KV records start with one byte of key length. The WAL supplies the end.
@@ -436,6 +442,7 @@ func recover() -> void ! (StartErr | StmtErr | DbErr | storage.WalErr | Errno) u
         off = next as u64
     }
     if peerCount > 0 && replayed != committed { fail StartErr.DamagedLog }
+    invalidateWatchers()
     markCommitted(committed)
     restoreVoters()?
     refreshLog()?
@@ -2563,6 +2570,7 @@ func applyRaftRequest(k: u8, term: u64, from: u64, index: u64, logTerm: u64, com
         }
         storage.WalReplaceSnapshot(dataDir,index,logTerm,db.commit_lsn,payload)?
         replayed = index
+        invalidateWatchers()
         markCommitted(index)
         effective = applied
         refreshLog()?

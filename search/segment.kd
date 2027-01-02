@@ -112,8 +112,8 @@ func getVarint(data: []u8, pos: usize, outVal: &mut u64) -> usize {
     return pos
 }
 
-func segPath(mut dst: []mut u8, name: []u8) -> usize {
-    var p = srchCopy(dst, 0, g_srch.dir_buf[0..g_srch.dir_len])
+func (indexState: &mut SearchStore) segPath(mut dst: []mut u8, name: []u8) -> usize {
+    var p = srchCopy(dst, 0, indexState.dir_buf[0..indexState.dir_len])
     if p > 0 && p < dst.len { dst[p] = 47; p += 1 }
     p += srchCopy(dst, p, name)
     return p
@@ -160,21 +160,21 @@ func segUnmap(seg: &mut DiskSeg) uses /fs:rw {
     }
 }
 
-func segTermAt(si: usize, idx: usize) -> []u8 {
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].termDirOff as usize) + idx * 16
+func (indexState: &mut SearchStore) segTermAt(si: usize, idx: usize) -> []u8 {
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].termDirOff as usize) + idx * 16
     let srel = wire.WireGetU32LE(data, ent) as usize
     let slen = wire.WireGetU16LE(data, ent + 4) as usize
-    let base = g_srch.segs[si].termStrBase as usize
+    let base = indexState.segs[si].termStrBase as usize
     return data[base + srel..base + srel + slen]
 }
 
-func segFindTerm(si: usize, tok: []u8) -> i32 {
+func (indexState: &mut SearchStore) segFindTerm(si: usize, tok: []u8) -> i32 {
     var lo: usize = 0
-    var hi = g_srch.segs[si].termCount as usize
+    var hi = indexState.segs[si].termCount as usize
     while lo < hi {
         let mid = (lo + hi) >> 1
-        let cmp = srchBytesCmp(segTermAt(si, mid), tok)
+        let cmp = srchBytesCmp(indexState.segTermAt(si, mid), tok)
         if cmp == 0 { return mid as i32 }
         if cmp < 0 { lo = mid + 1 }
         else { hi = mid }
@@ -182,22 +182,22 @@ func segFindTerm(si: usize, tok: []u8) -> i32 {
     return -1
 }
 
-func segLowerBoundTerm(si: usize, pref: []u8) -> usize {
+func (indexState: &mut SearchStore) segLowerBoundTerm(si: usize, pref: []u8) -> usize {
     var lo: usize = 0
-    var hi = g_srch.segs[si].termCount as usize
+    var hi = indexState.segs[si].termCount as usize
     while lo < hi {
         let mid = (lo + hi) >> 1
-        if srchBytesCmp(segTermAt(si, mid), pref) < 0 { lo = mid + 1 }
+        if srchBytesCmp(indexState.segTermAt(si, mid), pref) < 0 { lo = mid + 1 }
         else { hi = mid }
     }
     return lo
 }
 
-func segFindTri(si: usize, key: u32) -> i32 {
-    let data = g_srch.segs[si].data
-    let base = g_srch.segs[si].triDirOff as usize
+func (indexState: &mut SearchStore) segFindTri(si: usize, key: u32) -> i32 {
+    let data = indexState.segs[si].data
+    let base = indexState.segs[si].triDirOff as usize
     var lo: usize = 0
-    var hi = g_srch.segs[si].triCount as usize
+    var hi = indexState.segs[si].triCount as usize
     while lo < hi {
         let mid = (lo + hi) >> 1
         let mk = wire.WireGetU32LE(data, base + mid * 16)
@@ -208,11 +208,11 @@ func segFindTri(si: usize, key: u32) -> i32 {
     return -1
 }
 
-func segFindDoc(si: usize, docId: u32) -> i32 {
-    let data = g_srch.segs[si].data
-    let base = g_srch.segs[si].docDirOff as usize
+func (indexState: &mut SearchStore) segFindDoc(si: usize, docId: u32) -> i32 {
+    let data = indexState.segs[si].data
+    let base = indexState.segs[si].docDirOff as usize
     var lo: usize = 0
-    var hi = g_srch.segs[si].docCount as usize
+    var hi = indexState.segs[si].docCount as usize
     while lo < hi {
         let mid = (lo + hi) >> 1
         let md = wire.WireGetU32LE(data, base + mid * 24)
@@ -223,38 +223,38 @@ func segFindDoc(si: usize, docId: u32) -> i32 {
     return -1
 }
 
-func segReadDocText(si: usize, docId: u32, mut dst: []mut u8) -> usize {
-    let di = segFindDoc(si, docId)
+func (indexState: &mut SearchStore) segReadDocText(si: usize, docId: u32, mut dst: []mut u8) -> usize {
+    let di = indexState.segFindDoc(si, docId)
     if di < 0 { return 0 }
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].docDirOff as usize) + (di as usize) * 24
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].docDirOff as usize) + (di as usize) * 24
     let trel = wire.WireGetU32LE(data, ent + 16) as usize
     let tlen = wire.WireGetU32LE(data, ent + 20) as usize
     if tlen > dst.len { return 0 }
-    let off = (g_srch.segs[si].textBase as usize) + trel
+    let off = (indexState.segs[si].textBase as usize) + trel
     return srchCopy(dst, 0, data[off..off + tlen])
 }
 
-func segTermDf(si: usize, tok: []u8) -> u32 {
-    let ti = segFindTerm(si, tok)
+func (indexState: &mut SearchStore) segTermDf(si: usize, tok: []u8) -> u32 {
+    let ti = indexState.segFindTerm(si, tok)
     if ti < 0 { return 0 }
-    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
-    return wire.WireGetU32LE(g_srch.segs[si].data, ent + 12)
+    let ent = (indexState.segs[si].termDirOff as usize) + (ti as usize) * 16
+    return wire.WireGetU32LE(indexState.segs[si].data, ent + 12)
 }
 
-func segTriDf(si: usize, key: u32) -> u32 {
-    let ti = segFindTri(si, key)
+func (indexState: &mut SearchStore) segTriDf(si: usize, key: u32) -> u32 {
+    let ti = indexState.segFindTri(si, key)
     if ti < 0 { return 0 }
-    let ent = (g_srch.segs[si].triDirOff as usize) + (ti as usize) * 16
-    return wire.WireGetU32LE(g_srch.segs[si].data, ent + 8)
+    let ent = (indexState.segs[si].triDirOff as usize) + (ti as usize) * 16
+    return wire.WireGetU32LE(indexState.segs[si].data, ent + 8)
 }
 
-func segAccumTermBm25(si: usize, tok: []u8, nDocs: f64, totalDf: f64, avgdl: f64) {
-    let ti = segFindTerm(si, tok)
+func (indexState: &mut SearchStore) segAccumTermBm25(si: usize, tok: []u8, nDocs: f64, totalDf: f64, avgdl: f64) {
+    let ti = indexState.segFindTerm(si, tok)
     if ti < 0 { return }
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
-    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].termDirOff as usize) + (ti as usize) * 16
+    var p = (indexState.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
     let df = wire.WireGetU32LE(data, ent + 12) as usize
     var prevDoc: u64 = 0
     for _i in 0..df {
@@ -268,21 +268,21 @@ func segAccumTermBm25(si: usize, tok: []u8, nDocs: f64, totalDf: f64, avgdl: f64
             p = getVarint(data, p, &mut posSkip)
         }
         let d = prevDoc as usize
-        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 {
-            srchScoreBump(prevDoc as u32, srchBm25(nDocs, totalDf, tf as f64, g_srch.doc_len[d] as f64, avgdl))
+        if d < SRC_MAX_DOCS && indexState.doc_live[d] == 1 {
+            indexState.srchScoreBump(prevDoc as u32, srchBm25(nDocs, totalDf, tf as f64, indexState.doc_len[d] as f64, avgdl))
         }
     }
 }
 
-func segAccumPrefixBm25(si: usize, pref: []u8, nDocs: f64, avgdl: f64) {
-    let tc = g_srch.segs[si].termCount as usize
-    var idx = segLowerBoundTerm(si, pref)
-    let data = g_srch.segs[si].data
+func (indexState: &mut SearchStore) segAccumPrefixBm25(si: usize, pref: []u8, nDocs: f64, avgdl: f64) {
+    let tc = indexState.segs[si].termCount as usize
+    var idx = indexState.segLowerBoundTerm(si, pref)
+    let data = indexState.segs[si].data
     while idx < tc {
-        let term = segTermAt(si, idx)
+        let term = indexState.segTermAt(si, idx)
         if term.len < pref.len || !srchBytesEq(term[0..pref.len], pref) { break }
-        let ent = (g_srch.segs[si].termDirOff as usize) + idx * 16
-        var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+        let ent = (indexState.segs[si].termDirOff as usize) + idx * 16
+        var p = (indexState.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
         let df = wire.WireGetU32LE(data, ent + 12) as usize
         var prevDoc: u64 = 0
         for _i in 0..df {
@@ -294,20 +294,20 @@ func segAccumPrefixBm25(si: usize, pref: []u8, nDocs: f64, avgdl: f64) {
             var posSkip: u64 = 0
             for _j in 0..(tf as usize) { p = getVarint(data, p, &mut posSkip) }
             let d = prevDoc as usize
-            if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 {
-                srchScoreBump(prevDoc as u32, srchBm25(nDocs, df as f64, tf as f64, g_srch.doc_len[d] as f64, avgdl))
+            if d < SRC_MAX_DOCS && indexState.doc_live[d] == 1 {
+                indexState.srchScoreBump(prevDoc as u32, srchBm25(nDocs, df as f64, tf as f64, indexState.doc_len[d] as f64, avgdl))
             }
         }
         idx += 1
     }
 }
 
-func segCollectTermDocs(si: usize, tok: []u8, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
-    let ti = segFindTerm(si, tok)
+func (indexState: &mut SearchStore) segCollectTermDocs(si: usize, tok: []u8, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let ti = indexState.segFindTerm(si, tok)
     if ti < 0 { return }
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
-    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].termDirOff as usize) + (ti as usize) * 16
+    var p = (indexState.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
     let df = wire.WireGetU32LE(data, ent + 12) as usize
     var prevDoc: u64 = 0
     for _i in 0..df {
@@ -319,19 +319,19 @@ func segCollectTermDocs(si: usize, tok: []u8, mut outDocs: []mut u32, mut count:
         var posSkip: u64 = 0
         for _j in 0..(tf as usize) { p = getVarint(data, p, &mut posSkip) }
         let d = prevDoc as usize
-        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 && g_srch.cand_mark[d] != gen {
-            g_srch.cand_mark[d] = gen
+        if d < SRC_MAX_DOCS && indexState.doc_live[d] == 1 && indexState.cand_mark[d] != gen {
+            indexState.cand_mark[d] = gen
             if count[0] < outDocs.len { outDocs[count[0]] = prevDoc as u32; count[0] += 1 }
         }
     }
 }
 
-func segLoadDocPositions(si: usize, docId: u32, tok: []u8, mut outPos: []mut u32) -> usize {
-    let ti = segFindTerm(si, tok)
+func (indexState: &mut SearchStore) segLoadDocPositions(si: usize, docId: u32, tok: []u8, mut outPos: []mut u32) -> usize {
+    let ti = indexState.segFindTerm(si, tok)
     if ti < 0 { return 0 }
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].termDirOff as usize) + (ti as usize) * 16
-    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].termDirOff as usize) + (ti as usize) * 16
+    var p = (indexState.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
     let df = wire.WireGetU32LE(data, ent + 12) as usize
     var prevDoc: u64 = 0
     for _i in 0..df {
@@ -358,12 +358,12 @@ func segLoadDocPositions(si: usize, docId: u32, tok: []u8, mut outPos: []mut u32
     return 0
 }
 
-func segCollectTriDocs(si: usize, key: u32, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
-    let ti = segFindTri(si, key)
+func (indexState: &mut SearchStore) segCollectTriDocs(si: usize, key: u32, mut outDocs: []mut u32, mut count: &mut usize, gen: u32) {
+    let ti = indexState.segFindTri(si, key)
     if ti < 0 { return }
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].triDirOff as usize) + (ti as usize) * 16
-    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].triDirOff as usize) + (ti as usize) * 16
+    var p = (indexState.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
     let df = wire.WireGetU32LE(data, ent + 8) as usize
     var prevDoc: u64 = 0
     for _i in 0..df {
@@ -371,19 +371,19 @@ func segCollectTriDocs(si: usize, key: u32, mut outDocs: []mut u32, mut count: &
         p = getVarint(data, p, &mut dDelta)
         prevDoc += dDelta
         let d = prevDoc as usize
-        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 && g_srch.cand_mark[d] != gen {
-            g_srch.cand_mark[d] = gen
+        if d < SRC_MAX_DOCS && indexState.doc_live[d] == 1 && indexState.cand_mark[d] != gen {
+            indexState.cand_mark[d] = gen
             if count[0] < outDocs.len { outDocs[count[0]] = prevDoc as u32; count[0] += 1 }
         }
     }
 }
 
-func segMarkTriDocs(si: usize, key: u32, gen: u32) {
-    let ti = segFindTri(si, key)
+func (indexState: &mut SearchStore) segMarkTriDocs(si: usize, key: u32, gen: u32) {
+    let ti = indexState.segFindTri(si, key)
     if ti < 0 { return }
-    let data = g_srch.segs[si].data
-    let ent = (g_srch.segs[si].triDirOff as usize) + (ti as usize) * 16
-    var p = (g_srch.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
+    let data = indexState.segs[si].data
+    let ent = (indexState.segs[si].triDirOff as usize) + (ti as usize) * 16
+    var p = (indexState.segs[si].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
     let df = wire.WireGetU32LE(data, ent + 8) as usize
     var prevDoc: u64 = 0
     for _i in 0..df {
@@ -391,55 +391,55 @@ func segMarkTriDocs(si: usize, key: u32, gen: u32) {
         p = getVarint(data, p, &mut dDelta)
         prevDoc += dDelta
         let d = prevDoc as usize
-        if d < SRC_MAX_DOCS && g_srch.doc_live[d] == 1 {
-            g_srch.cand_mark[d] = gen
+        if d < SRC_MAX_DOCS && indexState.doc_live[d] == 1 {
+            indexState.cand_mark[d] = gen
         }
     }
 }
 
 // Shell-sort term indices lexicographically (O(N log^1.5 N), zero extra memory).
-func sortActiveTerms(n: usize) {
-    for i in 0..n { g_srch.sort_idx[i] = i as u32 }
+func (indexState: &mut SearchStore) sortActiveTerms(n: usize) {
+    for i in 0..n { indexState.sort_idx[i] = i as u32 }
     var gap = n / 2
     while gap > 0 {
         var i = gap
         while i < n {
-            let cur = g_srch.sort_idx[i]
-            let co = g_srch.term_off[cur as usize] as usize
-            let cl = g_srch.term_len[cur as usize] as usize
-            let cs = g_srch.term_pool[co..co + cl]
+            let cur = indexState.sort_idx[i]
+            let co = indexState.term_off[cur as usize] as usize
+            let cl = indexState.term_len[cur as usize] as usize
+            let cs = indexState.term_pool[co..co + cl]
             var j = i
             while j >= gap {
-                let prev = g_srch.sort_idx[j - gap]
-                let po = g_srch.term_off[prev as usize] as usize
-                let pl = g_srch.term_len[prev as usize] as usize
-                if srchBytesCmp(g_srch.term_pool[po..po + pl], cs) <= 0 { break }
-                g_srch.sort_idx[j] = prev
+                let prev = indexState.sort_idx[j - gap]
+                let po = indexState.term_off[prev as usize] as usize
+                let pl = indexState.term_len[prev as usize] as usize
+                if srchBytesCmp(indexState.term_pool[po..po + pl], cs) <= 0 { break }
+                indexState.sort_idx[j] = prev
                 j -= gap
             }
-            g_srch.sort_idx[j] = cur
+            indexState.sort_idx[j] = cur
             i += 1
         }
         gap = gap / 2
     }
 }
 
-func sortActiveTris(n: usize) {
-    for i in 0..n { g_srch.sort_idx[i] = i as u32 }
+func (indexState: &mut SearchStore) sortActiveTris(n: usize) {
+    for i in 0..n { indexState.sort_idx[i] = i as u32 }
     var gap = n / 2
     while gap > 0 {
         var i = gap
         while i < n {
-            let cur = g_srch.sort_idx[i]
-            let ck = g_srch.tri_key[cur as usize]
+            let cur = indexState.sort_idx[i]
+            let ck = indexState.tri_key[cur as usize]
             var j = i
             while j >= gap {
-                let prev = g_srch.sort_idx[j - gap]
-                if g_srch.tri_key[prev as usize] <= ck { break }
-                g_srch.sort_idx[j] = prev
+                let prev = indexState.sort_idx[j - gap]
+                if indexState.tri_key[prev as usize] <= ck { break }
+                indexState.sort_idx[j] = prev
                 j -= gap
             }
-            g_srch.sort_idx[j] = cur
+            indexState.sort_idx[j] = cur
             i += 1
         }
         gap = gap / 2
@@ -455,31 +455,31 @@ func pwriteAll(fd: i32, off: u64, data: []u8) -> void ! (SearchErr | Errno) uses
     }
 }
 
-func srchKeepDocInDiskCompact(d: usize) -> bool {
+func (indexState: &mut SearchStore) srchKeepDocInDiskCompact(d: usize) -> bool {
     if d >= SRC_MAX_DOCS { return false }
-    if g_srch.doc_live[d] == 1 { return true }
+    if indexState.doc_live[d] == 1 { return true }
     // Preserve disk versions superseded by unflushed active replacements until the replacement is durable.
-    return g_srch.doc_live[d] == 2 && g_srch.doc_superseded_by_act[d] == 1
+    return indexState.doc_live[d] == 2 && indexState.doc_superseded_by_act[d] == 1
 }
 
-func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit: bool, outRenamed: &mut bool) -> void ! (SearchErr | Errno) uses /fs:rw {
+func (indexState: &mut SearchStore) saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit: bool, outRenamed: &mut bool) -> void ! (SearchErr | Errno) uses /fs:rw {
     outRenamed[0] = false
     var tombs: u32 = 0
     let mask: u8 = if useNewDiskBit { 2 } else { 1 }
-    for d in 0..(g_srch.doc_next_id as usize) {
-        if g_srch.doc_live[d] == 2 && (g_srch.doc_on_disk[d] & mask) != 0 {
-            if includePendingTombs || g_srch.doc_superseded_by_act[d] == 0 {
+    for d in 0..(indexState.doc_next_id as usize) {
+        if indexState.doc_live[d] == 2 && (indexState.doc_on_disk[d] & mask) != 0 {
+            if includePendingTombs || indexState.doc_superseded_by_act[d] == 0 {
                 tombs += 1
             }
         }
     }
     let totalBytes = 16 + segCount * 4 + 4 + (tombs as usize) * 4 + 4
-    if totalBytes > g_srch.norm_buf.len { fail SearchErr.Full }
+    if totalBytes > indexState.norm_buf.len { fail SearchErr.Full }
 
     var tmpP: [1200]u8
     var dstP: [1200]u8
-    let tl = segPath(tmpP[..], b"manifest.tmp")
-    let dl = segPath(dstP[..], b"manifest.dsm")
+    let tl = indexState.segPath(tmpP[..], b"manifest.tmp")
+    let dl = indexState.segPath(dstP[..], b"manifest.dsm")
     let tmpStr = tmpP[0..tl].as_str()
     let fd = fs.open_rw(tmpStr)?
     var committed = false
@@ -491,16 +491,16 @@ func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit:
     var w: SegWriter
     w.fd = fd
     swPutU32(&mut w, MAN_MAGIC)?
-    swPutU32(&mut w, g_srch.next_seg_id)?
-    swPutU32(&mut w, g_srch.doc_next_id)?
+    swPutU32(&mut w, indexState.next_seg_id)?
+    swPutU32(&mut w, indexState.doc_next_id)?
     swPutU32(&mut w, segCount as u32)?
     for i in 0..segCount {
-        swPutU32(&mut w, g_srch.segs[i].segId)?
+        swPutU32(&mut w, indexState.segs[i].segId)?
     }
     swPutU32(&mut w, tombs)?
-    for d in 0..(g_srch.doc_next_id as usize) {
-        if g_srch.doc_live[d] == 2 && (g_srch.doc_on_disk[d] & mask) != 0 {
-            if includePendingTombs || g_srch.doc_superseded_by_act[d] == 0 {
+    for d in 0..(indexState.doc_next_id as usize) {
+        if indexState.doc_live[d] == 2 && (indexState.doc_on_disk[d] & mask) != 0 {
+            if includePendingTombs || indexState.doc_superseded_by_act[d] == 0 {
                 swPutU32(&mut w, d as u32)?
             }
         }
@@ -513,28 +513,28 @@ func saveManifestWith(segCount: usize, includePendingTombs: bool, useNewDiskBit:
     fs.rename(tmpStr, dstP[0..dl].as_str())?
     committed = true
     outRenamed[0] = true
-    fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
+    fs.sync_dir(indexState.dir_buf[0..indexState.dir_len].as_str())?
 }
 
-func saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
+func (indexState: &mut SearchStore) saveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
     var renamed = false
-    saveManifestWith(g_srch.seg_count, false, false, &mut renamed)?
+    indexState.saveManifestWith(indexState.seg_count, false, false, &mut renamed)?
 }
 
 // Flushes active mutable buffer into an immutable CRC-protected DSI1 disk segment,
 // maps it zero-copy via fs.mmap_ro, updates manifest.dsm, and resets active memory
 // ONLY after mapping and manifest publication succeed.
-func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
-    if !g_srch.has_dir || g_srch.act_doc_count == 0 { return }
-    if g_srch.seg_count >= SRC_MAX_SEGS {
-        searchCompactDiskOnly()?
+func (indexState: &mut SearchStore) SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !indexState.has_dir || indexState.act_doc_count == 0 { return }
+    if indexState.seg_count >= SRC_MAX_SEGS {
+        indexState.searchCompactDiskOnly()?
     }
-    let segId = g_srch.next_seg_id
-    g_srch.next_seg_id += 1
+    let segId = indexState.next_seg_id
+    indexState.next_seg_id += 1
     var fname: [64]u8
     let fnl = segFileName(segId, fname[..])
     var fpath: [1200]u8
-    let fpl = segPath(fpath[..], fname[0..fnl])
+    let fpl = indexState.segPath(fpath[..], fname[0..fnl])
     let pathStr = fpath[0..fpl].as_str()
     let fd = fs.open_rw(pathStr)?
     var fdOpen = true
@@ -551,40 +551,40 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     let postBase = swPos(&w)
 
     // 1. Term postings (sorted lexicographically by term)
-    sortActiveTerms(g_srch.term_count)
+    indexState.sortActiveTerms(indexState.term_count)
     var outTerms: usize = 0
-    for oi in 0..g_srch.term_count {
-        let tidx = g_srch.sort_idx[oi] as usize
+    for oi in 0..indexState.term_count {
+        let tidx = indexState.sort_idx[oi] as usize
         let preRel = (swPos(&w) - postBase) as u32
         var df: u32 = 0
         var prevDoc: u64 = 0
-        var cur = g_srch.term_post_head[tidx]
+        var cur = indexState.term_post_head[tidx]
         while cur != 0 {
             let idx = (cur - 1) as usize
-            let d = g_srch.post_doc[idx]
-            if g_srch.doc_live[d as usize] == 1 {
+            let d = indexState.post_doc[idx]
+            if indexState.doc_live[d as usize] == 1 {
                 let du = d as u64
                 swPutVarint(&mut w, du - prevDoc)?
                 prevDoc = du
-                swPutVarint(&mut w, g_srch.post_tf[idx] as u64)?
+                swPutVarint(&mut w, indexState.post_tf[idx] as u64)?
                 var prevPos: u64 = 0
-                var pn = g_srch.post_pos_head[idx]
+                var pn = indexState.post_pos_head[idx]
                 while pn != 0 {
                     let pi = (pn - 1) as usize
-                    let pv = g_srch.pos_val[pi] as u64
+                    let pv = indexState.pos_val[pi] as u64
                     swPutVarint(&mut w, pv - prevPos)?
                     prevPos = pv
-                    pn = g_srch.pos_next[pi]
+                    pn = indexState.pos_next[pi]
                 }
                 df += 1
             }
-            cur = g_srch.post_next[idx]
+            cur = indexState.post_next[idx]
         }
         if df > 0 {
-            g_srch.flush_term_post[outTerms] = preRel
-            g_srch.flush_term_len[outTerms] = g_srch.term_len[tidx] as u16
-            g_srch.flush_term_df[outTerms] = df
-            g_srch.sort_idx[outTerms] = tidx as u32
+            indexState.flush_term_post[outTerms] = preRel
+            indexState.flush_term_len[outTerms] = indexState.term_len[tidx] as u16
+            indexState.flush_term_df[outTerms] = df
+            indexState.sort_idx[outTerms] = tidx as u32
             outTerms += 1
         }
     }
@@ -592,29 +592,29 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     // 2. Trigram postings (sorted numerically by triKey)
     var outTris: usize = 0
     // Save sorted term ids in cand_docs temporarily
-    for i in 0..outTerms { g_srch.cand_docs[i] = g_srch.sort_idx[i] }
-    sortActiveTris(g_srch.tri_count)
-    for oi in 0..g_srch.tri_count {
-        let tidx = g_srch.sort_idx[oi] as usize
+    for i in 0..outTerms { indexState.cand_docs[i] = indexState.sort_idx[i] }
+    indexState.sortActiveTris(indexState.tri_count)
+    for oi in 0..indexState.tri_count {
+        let tidx = indexState.sort_idx[oi] as usize
         let preRel = (swPos(&w) - postBase) as u32
         var df: u32 = 0
         var prevDoc: u64 = 0
-        var cur = g_srch.tri_post_head[tidx]
+        var cur = indexState.tri_post_head[tidx]
         while cur != 0 {
             let idx = (cur - 1) as usize
-            let d = g_srch.tri_doc[idx]
-            if g_srch.doc_live[d as usize] == 1 {
+            let d = indexState.tri_doc[idx]
+            if indexState.doc_live[d as usize] == 1 {
                 let du = d as u64
                 swPutVarint(&mut w, du - prevDoc)?
                 prevDoc = du
                 df += 1
             }
-            cur = g_srch.tri_post_next[idx]
+            cur = indexState.tri_post_next[idx]
         }
         if df > 0 {
-            g_srch.flush_tri_post[outTris] = preRel
-            g_srch.flush_tri_key[outTris] = g_srch.tri_key[tidx]
-            g_srch.flush_tri_df[outTris] = df
+            indexState.flush_tri_post[outTris] = preRel
+            indexState.flush_tri_key[outTris] = indexState.tri_key[tidx]
+            indexState.flush_tri_df[outTris] = df
             outTris += 1
         }
     }
@@ -623,37 +623,37 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     let termStrBase = swPos(&w)
     var strRelCur: u32 = 0
     for i in 0..outTerms {
-        let tidx = g_srch.cand_docs[i] as usize
-        let off = g_srch.term_off[tidx] as usize
-        let len = g_srch.term_len[tidx] as usize
-        g_srch.flush_term_str[i] = strRelCur
-        swWrite(&mut w, g_srch.term_pool[off..off + len])?
+        let tidx = indexState.cand_docs[i] as usize
+        let off = indexState.term_off[tidx] as usize
+        let len = indexState.term_len[tidx] as usize
+        indexState.flush_term_str[i] = strRelCur
+        swWrite(&mut w, indexState.term_pool[off..off + len])?
         strRelCur += len as u32
     }
 
     // 4. Document raw text bytes
     let textBase = swPos(&w)
     var liveDocCount: u32 = 0
-    for i in 0..g_srch.act_doc_count {
-        let d = g_srch.act_doc_id[i]
-        if g_srch.doc_live[d as usize] != 1 { continue }
-        let off = g_srch.act_text_off[i] as usize
-        let len = g_srch.act_text_len[i] as usize
-        swWrite(&mut w, g_srch.act_text_pool[off..off + len])?
+    for i in 0..indexState.act_doc_count {
+        let d = indexState.act_doc_id[i]
+        if indexState.doc_live[d as usize] != 1 { continue }
+        let off = indexState.act_text_off[i] as usize
+        let len = indexState.act_text_len[i] as usize
+        swWrite(&mut w, indexState.act_text_pool[off..off + len])?
         liveDocCount += 1
     }
 
     // 5. Doc directory (sorted by doc_id ascending)
     let docDirOff = swPos(&w)
     var textRelCur: u32 = 0
-    for i in 0..g_srch.act_doc_count {
-        let d = g_srch.act_doc_id[i]
+    for i in 0..indexState.act_doc_count {
+        let d = indexState.act_doc_id[i]
         let du = d as usize
-        if g_srch.doc_live[du] != 1 { continue }
-        let len = g_srch.act_text_len[i]
+        if indexState.doc_live[du] != 1 { continue }
+        let len = indexState.act_text_len[i]
         swPutU32(&mut w, d)?
-        swPutU32(&mut w, g_srch.doc_len[du])?
-        swPutU64(&mut w, g_srch.doc_ext_id[du])?
+        swPutU32(&mut w, indexState.doc_len[du])?
+        swPutU64(&mut w, indexState.doc_ext_id[du])?
         swPutU32(&mut w, textRelCur)?
         swPutU32(&mut w, len)?
         textRelCur += len
@@ -662,19 +662,19 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     // 6. Term directory
     let termDirOff = swPos(&w)
     for i in 0..outTerms {
-        swPutU32(&mut w, g_srch.flush_term_str[i])?
-        swPutU16(&mut w, g_srch.flush_term_len[i])?
+        swPutU32(&mut w, indexState.flush_term_str[i])?
+        swPutU16(&mut w, indexState.flush_term_len[i])?
         swPutU16(&mut w, 0)?
-        swPutU32(&mut w, g_srch.flush_term_post[i])?
-        swPutU32(&mut w, g_srch.flush_term_df[i])?
+        swPutU32(&mut w, indexState.flush_term_post[i])?
+        swPutU32(&mut w, indexState.flush_term_df[i])?
     }
 
     // 7. Trigram directory
     let triDirOff = swPos(&w)
     for i in 0..outTris {
-        swPutU32(&mut w, g_srch.flush_tri_key[i])?
-        swPutU32(&mut w, g_srch.flush_tri_post[i])?
-        swPutU32(&mut w, g_srch.flush_tri_df[i])?
+        swPutU32(&mut w, indexState.flush_tri_key[i])?
+        swPutU32(&mut w, indexState.flush_tri_post[i])?
+        swPutU32(&mut w, indexState.flush_tri_df[i])?
         swPutU32(&mut w, 0)?
     }
     swFlush(&mut w)?
@@ -707,36 +707,36 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
     fs.fsync(fd)?
     fs.close(fd)
     fdOpen = false
-    fs.sync_dir(g_srch.dir_buf[0..g_srch.dir_len].as_str())?
+    fs.sync_dir(indexState.dir_buf[0..indexState.dir_len].as_str())?
 
     // Stage mapping and publish manifest BEFORE clearing active state.
-    let si = g_srch.seg_count
+    let si = indexState.seg_count
     var newSeg: DiskSeg
     segMapFile(pathStr, segId, &mut newSeg)?
-    g_srch.segs[si] = newSeg
+    indexState.segs[si] = newSeg
     var renamed = false
-    let manRes = saveManifestWith(si + 1, true, false, &mut renamed)
+    let manRes = indexState.saveManifestWith(si + 1, true, false, &mut renamed)
     if manRes.err != 0 && !renamed {
-        segUnmap(&mut g_srch.segs[si])
+        segUnmap(&mut indexState.segs[si])
         manRes?
     }
     // Once renamed, the manifest references this segment: never unlink it.
     published = true
 
     // Commit point reached: keep in-memory state consistent with the visible manifest.
-    g_srch.seg_count = si + 1
-    g_srch.total_disk_terms += outTerms
-    for d in 0..(g_srch.doc_next_id as usize) {
-        g_srch.doc_superseded_by_act[d] = 0
+    indexState.seg_count = si + 1
+    indexState.total_disk_terms += outTerms
+    for d in 0..(indexState.doc_next_id as usize) {
+        indexState.doc_superseded_by_act[d] = 0
     }
-    for i in 0..g_srch.act_doc_count {
-        let du = g_srch.act_doc_id[i] as usize
-        if g_srch.doc_live[du] == 1 {
-            g_srch.doc_on_disk[du] = g_srch.doc_on_disk[du] | 1
+    for i in 0..indexState.act_doc_count {
+        let du = indexState.act_doc_id[i] as usize
+        if indexState.doc_live[du] == 1 {
+            indexState.doc_on_disk[du] = indexState.doc_on_disk[du] | 1
         }
-        g_srch.doc_act_slot[du] = 0
+        indexState.doc_act_slot[du] = 0
     }
-    srchResetActive()
+    indexState.srchResetActive()
     if manRes.err != 0 {
         manRes?
     }
@@ -745,12 +745,12 @@ func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
 // Streaming K-way merge compaction across existing mapped disk segments only.
 // Does NOT flush active memory, breaking SearchFlush <-> SearchCompact recursion.
 // Preserves disk docs superseded by unflushed active replacements until the replacement is durable.
-func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
-    if !g_srch.has_dir || g_srch.seg_count == 0 { return }
-    if g_srch.seg_count == 1 {
+func (indexState: &mut SearchStore) searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !indexState.has_dir || indexState.seg_count == 0 { return }
+    if indexState.seg_count == 1 {
         var hasDroppable = false
-        for d in 0..(g_srch.doc_next_id as usize) {
-            if g_srch.doc_live[d] == 2 && (g_srch.doc_on_disk[d] & 1) != 0 && g_srch.doc_superseded_by_act[d] == 0 {
+        for d in 0..(indexState.doc_next_id as usize) {
+            if indexState.doc_live[d] == 2 && (indexState.doc_on_disk[d] & 1) != 0 && indexState.doc_superseded_by_act[d] == 0 {
                 hasDroppable = true
                 break
             }
@@ -758,16 +758,16 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         if !hasDroppable { return }
     }
 
-    let nSegs = g_srch.seg_count
-    let newSegId = g_srch.next_seg_id
-    g_srch.next_seg_id += 1
+    let nSegs = indexState.seg_count
+    let newSegId = indexState.next_seg_id
+    indexState.next_seg_id += 1
     var oldIds: [64]u32
-    for s in 0..nSegs { oldIds[s] = g_srch.segs[s].segId }
+    for s in 0..nSegs { oldIds[s] = indexState.segs[s].segId }
 
     var fname: [64]u8
     let fnl = segFileName(newSegId, fname[..])
     var fpath: [1200]u8
-    let fpl = segPath(fpath[..], fname[0..fnl])
+    let fpl = indexState.segPath(fpath[..], fname[0..fnl])
     let pathStr = fpath[0..fpl].as_str()
     let fd = fs.open_rw(pathStr)?
     var fdOpen = true
@@ -775,8 +775,8 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     defer {
         if fdOpen { fs.close(fd) }
         if !published {
-            for d in 0..(g_srch.doc_next_id as usize) {
-                g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] & 1
+            for d in 0..(indexState.doc_next_id as usize) {
+                indexState.doc_on_disk[d] = indexState.doc_on_disk[d] & 1
             }
             fs.unlink(pathStr)
         }
@@ -792,9 +792,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     var tdPath: [1200]u8
     var tsPath: [1200]u8
     var rdPath: [1200]u8
-    let tdl = segPath(tdPath[..], b"compact_td.tmp")
-    let tsl = segPath(tsPath[..], b"compact_ts.tmp")
-    let rdl = segPath(rdPath[..], b"compact_rd.tmp")
+    let tdl = indexState.segPath(tdPath[..], b"compact_td.tmp")
+    let tsl = indexState.segPath(tsPath[..], b"compact_ts.tmp")
+    let rdl = indexState.segPath(rdPath[..], b"compact_rd.tmp")
     let tdStr = tdPath[0..tdl].as_str()
     let tsStr = tsPath[0..tsl].as_str()
     let rdStr = rdPath[0..rdl].as_str()
@@ -821,8 +821,8 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     var rdw: SegWriter; rdw.fd = rdFd
 
     // Clear staging bit (bit 1) of doc_on_disk.
-    for d in 0..(g_srch.doc_next_id as usize) {
-        g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] & 1
+    for d in 0..(indexState.doc_next_id as usize) {
+        indexState.doc_on_disk[d] = indexState.doc_on_disk[d] & 1
     }
 
     // 1. K-way merge term dictionaries
@@ -832,18 +832,18 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     while true {
         var bestSeg: i32 = -1
         for s in 0..nSegs {
-            if tCur[s] >= (g_srch.segs[s].termCount as usize) { continue }
-            if bestSeg < 0 || srchBytesCmp(segTermAt(s, tCur[s]), segTermAt(bestSeg as usize, tCur[bestSeg as usize])) < 0 {
+            if tCur[s] >= (indexState.segs[s].termCount as usize) { continue }
+            if bestSeg < 0 || srchBytesCmp(indexState.segTermAt(s, tCur[s]), indexState.segTermAt(bestSeg as usize, tCur[bestSeg as usize])) < 0 {
                 bestSeg = s as i32
             }
         }
         if bestSeg < 0 { break }
         let bs = bestSeg as usize
-        let term = segTermAt(bs, tCur[bs])
+        let term = indexState.segTermAt(bs, tCur[bs])
         var matchSegs: [64]usize
         var nMatch: usize = 0
         for s in 0..nSegs {
-            if tCur[s] < (g_srch.segs[s].termCount as usize) && srchBytesEq(segTermAt(s, tCur[s]), term) {
+            if tCur[s] < (indexState.segs[s].termCount as usize) && srchBytesEq(indexState.segTermAt(s, tCur[s]), term) {
                 matchSegs[nMatch] = s
                 nMatch += 1
             }
@@ -857,9 +857,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         var hasDoc: [64]bool
         for mi in 0..nMatch {
             let s = matchSegs[mi]
-            let data = g_srch.segs[s].data
-            let ent = (g_srch.segs[s].termDirOff as usize) + tCur[s] * 16
-            curP[mi] = (g_srch.segs[s].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
+            let data = indexState.segs[s].data
+            let ent = (indexState.segs[s].termDirOff as usize) + tCur[s] * 16
+            curP[mi] = (indexState.segs[s].postBase as usize) + (wire.WireGetU32LE(data, ent + 8) as usize)
             remDf[mi] = wire.WireGetU32LE(data, ent + 12) as usize
             if remDf[mi] > 0 {
                 var dDelta: u64 = 0
@@ -887,9 +887,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
             if pick < 0 { break }
             let pm = pick as usize
             let ps = matchSegs[pm]
-            let pdata = g_srch.segs[ps].data
+            let pdata = indexState.segs[ps].data
             let tf = curTf[pm]
-            let live = srchKeepDocInDiskCompact(pickDoc as usize)
+            let live = indexState.srchKeepDocInDiskCompact(pickDoc as usize)
             if live {
                 swPutVarint(&mut w, pickDoc - prevDoc)?
                 prevDoc = pickDoc
@@ -932,9 +932,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         var bestSeg: i32 = -1
         var bestKey: u32 = 0
         for s in 0..nSegs {
-            if rCur[s] >= (g_srch.segs[s].triCount as usize) { continue }
-            let ent = (g_srch.segs[s].triDirOff as usize) + rCur[s] * 16
-            let key = wire.WireGetU32LE(g_srch.segs[s].data, ent)
+            if rCur[s] >= (indexState.segs[s].triCount as usize) { continue }
+            let ent = (indexState.segs[s].triDirOff as usize) + rCur[s] * 16
+            let key = wire.WireGetU32LE(indexState.segs[s].data, ent)
             if bestSeg < 0 || key < bestKey { bestSeg = s as i32; bestKey = key }
         }
         if bestSeg < 0 { break }
@@ -946,14 +946,14 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         var curDoc: [64]u64
         var hasDoc: [64]bool
         for s in 0..nSegs {
-            if rCur[s] >= (g_srch.segs[s].triCount as usize) { continue }
-            let data = g_srch.segs[s].data
-            let ent = (g_srch.segs[s].triDirOff as usize) + rCur[s] * 16
+            if rCur[s] >= (indexState.segs[s].triCount as usize) { continue }
+            let data = indexState.segs[s].data
+            let ent = (indexState.segs[s].triDirOff as usize) + rCur[s] * 16
             if wire.WireGetU32LE(data, ent) != bestKey { continue }
             let mi = nMatch
             nMatch += 1
             matchSegs[mi] = s
-            curP[mi] = (g_srch.segs[s].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
+            curP[mi] = (indexState.segs[s].postBase as usize) + (wire.WireGetU32LE(data, ent + 4) as usize)
             remDf[mi] = wire.WireGetU32LE(data, ent + 8) as usize
             if remDf[mi] > 0 {
                 var dDelta: u64 = 0
@@ -976,8 +976,8 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
             if pick < 0 { break }
             let pm = pick as usize
             let ps = matchSegs[pm]
-            let pdata = g_srch.segs[ps].data
-            if srchKeepDocInDiskCompact(pickDoc as usize) {
+            let pdata = indexState.segs[ps].data
+            if indexState.srchKeepDocInDiskCompact(pickDoc as usize) {
                 if !hasPrev || pickDoc != prevDoc {
                     swPutVarint(&mut w, pickDoc - prevDoc)?
                     prevDoc = pickDoc
@@ -1012,16 +1012,16 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     while rp < tsw.pos {
         var chunk = (tsw.pos - rp) as usize
         if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
-        let nr = fs.pread(tsFd, rp, g_srch.norm_buf[0..chunk])?
+        let nr = fs.pread(tsFd, rp, indexState.norm_buf[0..chunk])?
         if nr == 0 { break }
-        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        swWrite(&mut w, indexState.norm_buf[0..nr])?
         rp += nr as u64
     }
 
     // 4. K-way merge live doc raw texts & doc directory
     let textBase = swPos(&w)
     var ddPath: [1200]u8
-    let ddl = segPath(ddPath[..], b"compact_dd.tmp")
+    let ddl = indexState.segPath(ddPath[..], b"compact_dd.tmp")
     let ddStr = ddPath[0..ddl].as_str()
     let ddFd = fs.open_rw(ddStr)?
     defer {
@@ -1037,29 +1037,29 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         var pickSeg: i32 = -1
         var pickDoc: u32 = 0
         for s in 0..nSegs {
-            if dCur[s] >= (g_srch.segs[s].docCount as usize) { continue }
-            let ent = (g_srch.segs[s].docDirOff as usize) + dCur[s] * 24
-            let d = wire.WireGetU32LE(g_srch.segs[s].data, ent)
+            if dCur[s] >= (indexState.segs[s].docCount as usize) { continue }
+            let ent = (indexState.segs[s].docDirOff as usize) + dCur[s] * 24
+            let d = wire.WireGetU32LE(indexState.segs[s].data, ent)
             if pickSeg < 0 || d < pickDoc { pickSeg = s as i32; pickDoc = d }
         }
         if pickSeg < 0 { break }
         let s = pickSeg as usize
-        let data = g_srch.segs[s].data
-        let ent = (g_srch.segs[s].docDirOff as usize) + dCur[s] * 24
+        let data = indexState.segs[s].data
+        let ent = (indexState.segs[s].docDirOff as usize) + dCur[s] * 24
         dCur[s] += 1
-        if srchKeepDocInDiskCompact(pickDoc as usize) {
+        if indexState.srchKeepDocInDiskCompact(pickDoc as usize) {
             let dlen = wire.WireGetU32LE(data, ent + 4)
             let extId = wire.WireGetU64LE(data, ent + 8)
             let trel = wire.WireGetU32LE(data, ent + 16) as usize
             let tlen = wire.WireGetU32LE(data, ent + 20)
-            let off = (g_srch.segs[s].textBase as usize) + trel
+            let off = (indexState.segs[s].textBase as usize) + trel
             swWrite(&mut w, data[off..off + (tlen as usize)])?
             swPutU32(&mut ddw, pickDoc)?
             swPutU32(&mut ddw, dlen)?
             swPutU64(&mut ddw, extId)?
             swPutU32(&mut ddw, textRelCur)?
             swPutU32(&mut ddw, tlen)?
-            g_srch.doc_on_disk[pickDoc as usize] = g_srch.doc_on_disk[pickDoc as usize] | 2
+            indexState.doc_on_disk[pickDoc as usize] = indexState.doc_on_disk[pickDoc as usize] | 2
             textRelCur += tlen
             liveDocsOut += 1
         }
@@ -1072,9 +1072,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     while rp < ddw.pos {
         var chunk = (ddw.pos - rp) as usize
         if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
-        let nr = fs.pread(ddFd, rp, g_srch.norm_buf[0..chunk])?
+        let nr = fs.pread(ddFd, rp, indexState.norm_buf[0..chunk])?
         if nr == 0 { break }
-        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        swWrite(&mut w, indexState.norm_buf[0..nr])?
         rp += nr as u64
     }
     let termDirOff = swPos(&w)
@@ -1082,9 +1082,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     while rp < tdw.pos {
         var chunk = (tdw.pos - rp) as usize
         if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
-        let nr = fs.pread(tdFd, rp, g_srch.norm_buf[0..chunk])?
+        let nr = fs.pread(tdFd, rp, indexState.norm_buf[0..chunk])?
         if nr == 0 { break }
-        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        swWrite(&mut w, indexState.norm_buf[0..nr])?
         rp += nr as u64
     }
     let triDirOff = swPos(&w)
@@ -1092,9 +1092,9 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     while rp < rdw.pos {
         var chunk = (rdw.pos - rp) as usize
         if chunk > SEG_BUF_CAP { chunk = SEG_BUF_CAP }
-        let nr = fs.pread(rdFd, rp, g_srch.norm_buf[0..chunk])?
+        let nr = fs.pread(rdFd, rp, indexState.norm_buf[0..chunk])?
         if nr == 0 { break }
-        swWrite(&mut w, g_srch.norm_buf[0..nr])?
+        swWrite(&mut w, indexState.norm_buf[0..nr])?
         rp += nr as u64
     }
     swFlush(&mut w)?
@@ -1132,13 +1132,13 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     // Omit pending-replacement tombstones so superseded durable docs remain live on crash before active flush.
     var newSeg: DiskSeg
     segMapFile(pathStr, newSegId, &mut newSeg)?
-    let savedSeg0 = g_srch.segs[0]
-    g_srch.segs[0] = newSeg
+    let savedSeg0 = indexState.segs[0]
+    indexState.segs[0] = newSeg
     var renamed = false
-    let manRes = saveManifestWith(1, false, true, &mut renamed)
+    let manRes = indexState.saveManifestWith(1, false, true, &mut renamed)
     if manRes.err != 0 && !renamed {
-        segUnmap(&mut g_srch.segs[0])
-        g_srch.segs[0] = savedSeg0
+        segUnmap(&mut indexState.segs[0])
+        indexState.segs[0] = savedSeg0
         manRes?
     }
     // Once renamed, the manifest references this compacted segment: never unlink it.
@@ -1147,11 +1147,11 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
     // Commit point reached: swap segment table and shift doc_on_disk bit 1 -> bit 0.
     var saved0Mut = savedSeg0
     segUnmap(&mut saved0Mut)
-    for s in 1..nSegs { segUnmap(&mut g_srch.segs[s]) }
-    g_srch.seg_count = 1
-    g_srch.total_disk_terms = outTerms as usize
-    for d in 0..(g_srch.doc_next_id as usize) {
-        g_srch.doc_on_disk[d] = g_srch.doc_on_disk[d] >> 1
+    for s in 1..nSegs { segUnmap(&mut indexState.segs[s]) }
+    indexState.seg_count = 1
+    indexState.total_disk_terms = outTerms as usize
+    for d in 0..(indexState.doc_next_id as usize) {
+        indexState.doc_on_disk[d] = indexState.doc_on_disk[d] >> 1
     }
     // Preserve old segment files if sync_dir failed after rename until directory durability is confirmed.
     if manRes.err != 0 {
@@ -1161,52 +1161,58 @@ func searchCompactDiskOnly() -> void ! (SearchErr | Errno) uses /fs:rw {
         var oname: [64]u8
         let onl = segFileName(oldIds[s], oname[..])
         var opath: [1200]u8
-        let opl = segPath(opath[..], oname[0..onl])
+        let opl = indexState.segPath(opath[..], oname[0..onl])
         fs.unlink(opath[0..opl].as_str())
     }
 }
 
 // Prunes obsolete disk tombstones first (preventing manifest overflow when active docs exist),
 // flushes active memory (if any), and compacts to a single segment.
-func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
-    if !g_srch.has_dir { return }
-    searchCompactDiskOnly()?
-    if g_srch.act_doc_count > 0 {
-        SearchFlush()?
+func (indexState: &mut SearchStore) SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !indexState.has_dir { return }
+    indexState.searchCompactDiskOnly()?
+    if indexState.act_doc_count > 0 {
+        indexState.SearchFlush()?
     }
-    if g_srch.seg_count > 1 {
-        searchCompactDiskOnly()?
+    if indexState.seg_count > 1 {
+        indexState.searchCompactDiskOnly()?
     }
 }
 
-func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
-    SearchClose()
+func (indexState: &mut SearchStore) SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    indexState.SearchClose()
     fs.mkdir_all(dir)?
     let db = str.as_bytes(dir)
-    if db.len == 0 || db.len > g_srch.dir_buf.len - 64 { fail SearchErr.BadPath }
-    g_srch.dir_len = srchCopy(g_srch.dir_buf[..], 0, db)
-    g_srch.has_dir = true
+    if db.len == 0 || db.len > indexState.dir_buf.len - 64 { fail SearchErr.BadPath }
+    indexState.dir_len = srchCopy(indexState.dir_buf[..], 0, db)
+    indexState.has_dir = true
 
     var mp: [1200]u8
-    let ml = segPath(mp[..], b"manifest.dsm")
+    let ml = indexState.segPath(mp[..], b"manifest.dsm")
     let opened = fs.open_ro(mp[0..ml].as_str())
     if opened.err == 2 { return }
     let fd = opened?
-    defer fs.close(fd)
+    var openOk = false
+    defer {
+        fs.close(fd)
+        if !openOk {
+            indexState.SearchClose()
+        }
+    }
     let sz = fs.fsize(fd)? as usize
-    if sz < 24 || sz > g_srch.norm_buf.len { fail SearchErr.Corrupt }
+    if sz < 24 || sz > indexState.norm_buf.len { fail SearchErr.Corrupt }
     var off: usize = 0
     while off < sz {
-        let nr = fs.pread(fd, off as u64, g_srch.norm_buf[off..sz])?
+        let nr = fs.pread(fd, off as u64, indexState.norm_buf[off..sz])?
         if nr == 0 { fail SearchErr.Corrupt }
         off += nr
     }
-    let m = g_srch.norm_buf[0..sz]
+    let m = indexState.norm_buf[0..sz]
     if wire.WireGetU32LE(m, 0) != MAN_MAGIC || wire.WireCrc(m[0..sz - 4]) != wire.WireGetU32LE(m, sz - 4) {
         fail SearchErr.Corrupt
     }
-    g_srch.next_seg_id = wire.WireGetU32LE(m, 4)
-    g_srch.doc_next_id = wire.WireGetU32LE(m, 8)
+    indexState.next_seg_id = wire.WireGetU32LE(m, 4)
+    indexState.doc_next_id = wire.WireGetU32LE(m, 8)
     let sc = wire.WireGetU32LE(m, 12) as usize
     if sc > SRC_MAX_SEGS || 16 + sc * 4 + 4 > sz - 4 { fail SearchErr.Corrupt }
     var p: usize = 16
@@ -1216,33 +1222,33 @@ func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
         var fname: [64]u8
         let fnl = segFileName(sid, fname[..])
         var fpath: [1200]u8
-        let fpl = segPath(fpath[..], fname[0..fnl])
-        segMapFile(fpath[0..fpl].as_str(), sid, &mut g_srch.segs[i])?
-        g_srch.total_disk_terms += g_srch.segs[i].termCount as usize
+        let fpl = indexState.segPath(fpath[..], fname[0..fnl])
+        segMapFile(fpath[0..fpl].as_str(), sid, &mut indexState.segs[i])?
+        indexState.seg_count = i + 1
+        indexState.total_disk_terms += indexState.segs[i].termCount as usize
     }
-    g_srch.seg_count = sc
     let tombs = wire.WireGetU32LE(m, p) as usize
     p += 4
     // Rebuild doc registry from mapped segments then apply tombstones
     for s in 0..sc {
-        let data = g_srch.segs[s].data
-        let base = g_srch.segs[s].docDirOff as usize
-        for di in 0..(g_srch.segs[s].docCount as usize) {
+        let data = indexState.segs[s].data
+        let base = indexState.segs[s].docDirOff as usize
+        for di in 0..(indexState.segs[s].docCount as usize) {
             let ent = base + di * 24
             let d = wire.WireGetU32LE(data, ent) as usize
             if d < SRC_MAX_DOCS {
                 let dlen = wire.WireGetU32LE(data, ent + 4)
                 let extId = wire.WireGetU64LE(data, ent + 8)
-                if g_srch.doc_live[d] == 0 {
-                    g_srch.doc_live[d] = 1
-                    g_srch.doc_on_disk[d] = 1
-                    g_srch.doc_len[d] = dlen
-                    g_srch.doc_ext_id[d] = extId
+                if indexState.doc_live[d] == 0 {
+                    indexState.doc_live[d] = 1
+                    indexState.doc_on_disk[d] = 1
+                    indexState.doc_len[d] = dlen
+                    indexState.doc_ext_id[d] = extId
                     let slot = srchHashU64(extId, SRC_EXT_HASH - 1)
-                    g_srch.ext_next[d] = g_srch.ext_head[slot]
-                    g_srch.ext_head[slot] = (d + 1) as u32
-                    g_srch.live_docs += 1
-                    g_srch.total_tokens += dlen as u64
+                    indexState.ext_next[d] = indexState.ext_head[slot]
+                    indexState.ext_head[slot] = (d + 1) as u32
+                    indexState.live_docs += 1
+                    indexState.total_tokens += dlen as u64
                 }
             }
         }
@@ -1251,24 +1257,46 @@ func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
         if p + 4 > sz - 4 { break }
         let td = wire.WireGetU32LE(m, p) as usize
         p += 4
-        if td < SRC_MAX_DOCS && g_srch.doc_live[td] == 1 {
-            g_srch.doc_live[td] = 2
-            if g_srch.live_docs > 0 { g_srch.live_docs -= 1 }
-            let dl = g_srch.doc_len[td] as u64
-            if g_srch.total_tokens >= dl { g_srch.total_tokens -= dl }
-            else { g_srch.total_tokens = 0 }
+        if td < SRC_MAX_DOCS && indexState.doc_live[td] == 1 {
+            indexState.doc_live[td] = 2
+            if indexState.live_docs > 0 { indexState.live_docs -= 1 }
+            let dl = indexState.doc_len[td] as u64
+            if indexState.total_tokens >= dl { indexState.total_tokens -= dl }
+            else { indexState.total_tokens = 0 }
         }
     }
+    openOk = true
+}
+
+func (indexState: &mut SearchStore) SearchSaveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
+    if !indexState.has_dir { return }
+    indexState.saveManifest()?
+}
+
+func (indexState: &mut SearchStore) SearchClose() uses /fs:rw {
+    for i in 0..indexState.seg_count {
+        segUnmap(&mut indexState.segs[i])
+    }
+    indexState.SearchReset()
+}
+
+// Standalone callers continue to use the default instance.
+func SearchFlush() -> void ! (SearchErr | Errno) uses /fs:rw {
+    g_srch.SearchFlush()?
+}
+
+func SearchCompact() -> void ! (SearchErr | Errno) uses /fs:rw {
+    g_srch.SearchCompact()?
+}
+
+func SearchOpen(dir: str) -> void ! (SearchErr | Errno) uses /fs:rw {
+    g_srch.SearchOpen(dir)?
 }
 
 func SearchSaveManifest() -> void ! (SearchErr | Errno) uses /fs:rw {
-    if !g_srch.has_dir { return }
-    saveManifest()?
+    g_srch.SearchSaveManifest()?
 }
 
 func SearchClose() uses /fs:rw {
-    for i in 0..g_srch.seg_count {
-        segUnmap(&mut g_srch.segs[i])
-    }
-    SearchReset()
+    g_srch.SearchClose()
 }

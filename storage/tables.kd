@@ -28,6 +28,34 @@ const (
     TBL_ERR_CORRUPT: i32 = 58030
 )
 
+// Keep all row, index, history and undo state together. A server may use
+// the default engine through the free functions. An embedded owner keeps
+// its own engine in static storage. Explicit state parameters let the
+// server protocols verify the actual implementation for both paths.
+struct TableEngine {
+    blobs: BlobSlab,
+    btrees: BTreePool,
+    meta: MetaStore,
+    fts: FtsStore,
+    history: HistRing,
+    view: HistView,
+    pages: RowPages,
+    stats: [16]TblStats,
+    ndvBits: [512]u64,
+    table: TableStorage,
+    undo: RowUndo,
+    memberUndo: MemberUndo,
+    wideIndex: WideIndex,
+}
+
+var defaultTables: TableEngine
+
+// Only transactions need before-images. The standalone server owns these
+// byte buffers. An explicit engine can supply its own workspace for a
+// savepoint. Embedded autocommit engines incur no duplicate allocation.
+var standaloneUndo: [67108864]u8
+var standaloneMemberUndo: [4194304]u8
+
 struct TableStorage {
     // Free slots form a stack. Save its popped prefix during SQL previews.
     free_rows: [1048576]u32,
@@ -74,8 +102,6 @@ struct TableStorage {
     restore_records: [2097152]u32,
 }
 
-var g_tbl: TableStorage
-
 // One before-image per touched row, even across delete and slot reuse.
 struct RowUndo {
     active: bool,
@@ -89,13 +115,11 @@ struct RowUndo {
     nulls: [1048576]u32,
     offsets: [1048576]u32,
     sizes: [1048576]u16,
-    values: [67108864]u8,
+    values: []mut u8,
     bytes: usize,
     popped: [1048576]u32,
     low: usize,
 }
-
-var undo: RowUndo
 
 // Per-member delta undo inside an outer savepoint so group commit validates
 // K concurrent writers in O(K) instead of replaying 0..used from scratch.
@@ -121,164 +145,166 @@ struct MemberUndo {
     nulls: [65536]u32,
     offsets: [65536]u32,
     sizes: [65536]u16,
-    values: [4194304]u8,
+    values: []mut u8,
     popped: [65536]u32,
 }
 
-var memberUndo: MemberUndo
-
-func TblMemberBegin() {
-    memberUndo.active = true
-    memberUndo.overflow = false
-    memberUndo.count = 0
-    memberUndo.bytes = 0
-    memberUndo.low = g_tbl.free_count
-    memberUndo.saved_free = g_tbl.free_count
-    memberUndo.saved_limit = g_tbl.limit
-    memberUndo.saved_tables = g_tbl.tables
-    memberUndo.saved_indexes = g_tbl.indexes
-    memberUndo.saved_blob_alloc = blobs.alloc_count
-    memberUndo.saved_blob_defer = blobs.defer_count
+func TblMemberBeginIn(state: &mut TableEngine, mut workspace: []mut u8) {
+    assert(workspace.len >= MEMBER_VAL_CAP)
+    state.memberUndo.values = workspace
+    state.memberUndo.active = true
+    state.memberUndo.overflow = false
+    state.memberUndo.count = 0
+    state.memberUndo.bytes = 0
+    state.memberUndo.low = state.table.free_count
+    state.memberUndo.saved_free = state.table.free_count
+    state.memberUndo.saved_limit = state.table.limit
+    state.memberUndo.saved_tables = state.table.tables
+    state.memberUndo.saved_indexes = state.table.indexes
+    state.memberUndo.saved_blob_alloc = state.blobs.alloc_count
+    state.memberUndo.saved_blob_defer = state.blobs.defer_count
 }
 
-func TblMemberCommit() {
-    memberUndo.active = false
-    memberUndo.overflow = false
-    memberUndo.count = 0
-    memberUndo.bytes = 0
+func TblMemberCommitIn(state: &mut TableEngine) {
+    state.memberUndo.active = false
+    state.memberUndo.overflow = false
+    state.memberUndo.count = 0
+    state.memberUndo.bytes = 0
 }
 
-func TblMemberRollback() -> bool {
-    memberUndo.active = false
-    if memberUndo.overflow {
-        memberUndo.overflow = false
-        memberUndo.count = 0
-        memberUndo.bytes = 0
+func TblMemberRollbackIn(state: &mut TableEngine) -> bool {
+    state.memberUndo.active = false
+    if state.memberUndo.overflow {
+        state.memberUndo.overflow = false
+        state.memberUndo.count = 0
+        state.memberUndo.bytes = 0
         return false
     }
-    g_tbl.indexes = memberUndo.saved_indexes
-    for k in g_tbl.indexes..TBL_IDX_MAX {
-        if g_tbl.idx_tree[k] >= 0 {
-            BTreeDrop(g_tbl.idx_tree[k])
-            g_tbl.idx_tree[k] = -1
+    state.table.indexes = state.memberUndo.saved_indexes
+    for k in state.table.indexes..TBL_IDX_MAX {
+        if state.table.idx_tree[k] >= 0 {
+            BTreeDropIn(state, state.table.idx_tree[k])
+            state.table.idx_tree[k] = -1
         }
     }
-    var i = memberUndo.count
+    var i = state.memberUndo.count
     while i > 0 {
         i -= 1
-        let r = memberUndo.rows[i] as usize
-        if g_tbl.row_used[r] { detachNoFree(r) }
-        if memberUndo.live[i] {
-            let t = memberUndo.table[i]
-            g_tbl.row_used[r] = true
-            g_tbl.row_tbl[r] = t
-            g_tbl.row_pk[r] = memberUndo.key[i]
-            g_tbl.nulls[r] = memberUndo.nulls[i]
-            g_tbl.counts[t] = g_tbl.counts[t] + 1
-            tblTrackRow(t as usize, r)
-            let at = memberUndo.offsets[i] as usize
-            storeRecord(r, memberUndo.values[at..at + (memberUndo.sizes[i] as usize)])
-            g_tbl.decoded[r] = 0
-            for c in 0..min(4, g_tbl.cols[t] as usize) {
-                refreshNumber(r * 32 + c, t as i32, c as i32, tbl_cell(r, c))
+        let r = state.memberUndo.rows[i] as usize
+        if state.table.row_used[r] { detachNoFreeIn(state, r) }
+        if state.memberUndo.live[i] {
+            let t = state.memberUndo.table[i]
+            state.table.row_used[r] = true
+            state.table.row_tbl[r] = t
+            state.table.row_pk[r] = state.memberUndo.key[i]
+            state.table.nulls[r] = state.memberUndo.nulls[i]
+            state.table.counts[t] = state.table.counts[t] + 1
+            tblTrackRowIn(state, t as usize, r)
+            let at = state.memberUndo.offsets[i] as usize
+            let size = state.memberUndo.sizes[i] as usize
+            let dst = reserveRecordIn(state, r, size)
+            tbl_copy(state.pages.data, dst, state.memberUndo.values[at..at + size])
+            state.table.decoded[r] = 0
+            for c in 0..min(4, state.table.cols[t] as usize) {
+                refreshNumberIn(state, r * 32 + c, t as i32, c as i32, tbl_cellIn(state, r, c))
             }
-            pk_link(r)
-            tbl_reindex(r, -1, false)
+            pk_linkIn(state, r)
+            tbl_reindexIn(state, r, -1, false)
         }
     }
-    blobRollbackTo(memberUndo.saved_blob_alloc, memberUndo.saved_blob_defer)
-    var j = memberUndo.low
-    while j < memberUndo.saved_free {
-        let idx = memberUndo.saved_free - 1 - j
+    blobRollbackToIn(state, state.memberUndo.saved_blob_alloc, state.memberUndo.saved_blob_defer)
+    var j = state.memberUndo.low
+    while j < state.memberUndo.saved_free {
+        let idx = state.memberUndo.saved_free - 1 - j
         if idx < MEMBER_UNDO_CAP {
-            g_tbl.free_rows[j] = memberUndo.popped[idx]
+            state.table.free_rows[j] = state.memberUndo.popped[idx]
         }
         j += 1
     }
-    g_tbl.free_count = memberUndo.saved_free
-    g_tbl.limit = memberUndo.saved_limit
-    g_tbl.tables = memberUndo.saved_tables
-    memberUndo.count = 0
-    memberUndo.bytes = 0
+    state.table.free_count = state.memberUndo.saved_free
+    state.table.limit = state.memberUndo.saved_limit
+    state.table.tables = state.memberUndo.saved_tables
+    state.memberUndo.count = 0
+    state.memberUndo.bytes = 0
     return true
 }
 
-func TblReset() {
-    TblRelease()
-    g_tbl.tables = 0
-    g_tbl.indexes = 0
-    g_tbl.last_used_index = false
-    g_tbl.explain_len = 0
-    for r in 0..g_tbl.limit {
-        if g_tbl.row_used[r] {
-            g_tbl.pk_head[pk_bucket(g_tbl.row_tbl[r],g_tbl.row_pk[r])] = 0
-            g_tbl.row_used[r] = false
+func TblResetIn(state: &mut TableEngine) {
+    TblReleaseIn(state)
+    state.table.tables = 0
+    state.table.indexes = 0
+    state.table.last_used_index = false
+    state.table.explain_len = 0
+    for r in 0..state.table.limit {
+        if state.table.row_used[r] {
+            state.table.pk_head[pk_bucket(state.table.row_tbl[r],state.table.row_pk[r])] = 0
+            state.table.row_used[r] = false
         }
     }
-    g_tbl.limit = 0
-    g_tbl.free_count = 0
+    state.table.limit = 0
+    state.table.free_count = 0
     for t in 0..TBL_MAX_TABLES {
-        g_tbl.row_lo[t] = TBL_MAX_ROWS as u32
-        g_tbl.row_hi[t] = 0
+        state.table.row_lo[t] = TBL_MAX_ROWS as u32
+        state.table.row_hi[t] = 0
     }
-    resetPages()
-    blobReset()
-    BTreeReset()
-    statsReset()
-    metaReset()
-    FtsReset()
-    HistReset()
-    for i in 0..TBL_MAX_TABLES { g_tbl.pk_tree[i] = -1 }
-    for i in 0..TBL_IDX_MAX { g_tbl.idx_tree[i] = -1 }
+    resetPagesIn(state)
+    blobResetIn(state)
+    BTreeResetIn(state)
+    statsResetIn(state)
+    metaResetIn(state)
+    FtsResetIn(state)
+    HistResetIn(state)
+    for i in 0..TBL_MAX_TABLES { state.table.pk_tree[i] = -1 }
+    for i in 0..TBL_IDX_MAX { state.table.idx_tree[i] = -1 }
 }
 
-func tbl_free_list() {
-    g_tbl.free_count = 0
-    for i in 0..g_tbl.limit {
-        let r = g_tbl.limit-1-i
-        if !g_tbl.row_used[r] {
-            g_tbl.free_rows[g_tbl.free_count] = r as u32
-            g_tbl.free_count += 1
+func tbl_free_listIn(state: &mut TableEngine) {
+    state.table.free_count = 0
+    for i in 0..state.table.limit {
+        let r = state.table.limit-1-i
+        if !state.table.row_used[r] {
+            state.table.free_rows[state.table.free_count] = r as u32
+            state.table.free_count += 1
         }
     }
 }
 
-func TblCount() -> u32 { return g_tbl.tables as u32 }
+func TblCountIn(state: &mut TableEngine) -> u32 { return state.table.tables as u32 }
 
-func tbl_valid(t: i32) -> bool {
-    return t >= 0 && (t as usize) < g_tbl.tables
+func tbl_validIn(state: &mut TableEngine, t: i32) -> bool {
+    return t >= 0 && (t as usize) < state.table.tables
 }
 
-func tbl_column(t: i32, c: i32) -> bool {
-    return tbl_valid(t) && c >= 0 && c < (g_tbl.cols[t] as i32)
+func tbl_columnIn(state: &mut TableEngine, t: i32, c: i32) -> bool {
+    return tbl_validIn(state, t) && c >= 0 && c < (state.table.cols[t] as i32)
 }
 
-func tblTrackRow(t: usize, r: usize) {
+func tblTrackRowIn(state: &mut TableEngine, t: usize, r: usize) {
     let ru = r as u32
-    if ru < g_tbl.row_lo[t] { g_tbl.row_lo[t] = ru }
-    if ru + 1 > g_tbl.row_hi[t] { g_tbl.row_hi[t] = ru + 1 }
+    if ru < state.table.row_lo[t] { state.table.row_lo[t] = ru }
+    if ru + 1 > state.table.row_hi[t] { state.table.row_hi[t] = ru + 1 }
 }
 
-func TblRowLo(tid: i32) -> usize {
-    if !tbl_valid(tid) || g_tbl.counts[tid] == 0 { return 0 }
-    let lo = g_tbl.row_lo[tid] as usize
-    let hi = g_tbl.row_hi[tid] as usize
-    if lo >= g_tbl.limit || lo >= hi { return 0 }
+func TblRowLoIn(state: &mut TableEngine, tid: i32) -> usize {
+    if !tbl_validIn(state, tid) || state.table.counts[tid] == 0 { return 0 }
+    let lo = state.table.row_lo[tid] as usize
+    let hi = state.table.row_hi[tid] as usize
+    if lo >= state.table.limit || lo >= hi { return 0 }
     return lo
 }
 
-func TblRowHi(tid: i32) -> usize {
-    if !tbl_valid(tid) || g_tbl.counts[tid] == 0 { return 0 }
-    let lo = g_tbl.row_lo[tid] as usize
-    var hi = g_tbl.row_hi[tid] as usize
-    if hi > g_tbl.limit { hi = g_tbl.limit }
+func TblRowHiIn(state: &mut TableEngine, tid: i32) -> usize {
+    if !tbl_validIn(state, tid) || state.table.counts[tid] == 0 { return 0 }
+    let lo = state.table.row_lo[tid] as usize
+    var hi = state.table.row_hi[tid] as usize
+    if hi > state.table.limit { hi = state.table.limit }
     if lo >= hi { return 0 }
     return hi
 }
 
-func TblRowCount(tid: i32) -> u32 {
-    if !tbl_valid(tid) { return 0 }
-    return g_tbl.counts[tid]
+func TblRowCountIn(state: &mut TableEngine, tid: i32) -> u32 {
+    if !tbl_validIn(state, tid) { return 0 }
+    return state.table.counts[tid]
 }
 
 func TblEqual(a: []u8, b: []u8) -> bool {
@@ -313,129 +339,129 @@ func tbl_slice(data: []u8, off: usize, size: usize) -> []u8 {
     return data[off..off+size]
 }
 
-func tbl_name(i: usize) -> []u8 {
-    return tbl_slice(g_tbl.names, i * 32, g_tbl.lengths[i] as usize)
+func tbl_nameIn(state: &mut TableEngine, i: usize) -> []u8 {
+    return tbl_slice(state.table.names, i * 32, state.table.lengths[i] as usize)
 }
 
-func tbl_save_name(i: usize, name: []u8) {
-    g_tbl.lengths[i] = tbl_copy(g_tbl.names, i * 32, name) as u8
+func tbl_save_nameIn(state: &mut TableEngine, i: usize, name: []u8) {
+    state.table.lengths[i] = tbl_copy(state.table.names, i * 32, name) as u8
 }
 
-func tbl_find_name(start: usize, n: usize, name: []u8) -> i32 {
+func tbl_find_nameIn(state: &mut TableEngine, start: usize, n: usize, name: []u8) -> i32 {
     for i in 0..n {
-        if TblEqual(tbl_name(start + i), name) { return i as i32 }
+        if TblEqual(tbl_nameIn(state, start + i), name) { return i as i32 }
     }
     return -1
 }
 
-func TblTableName(tid: i32) -> []u8 {
-    if !tbl_valid(tid) { return b"" }
-    return tbl_name(tid as usize)
+func TblTableNameIn(state: &mut TableEngine, tid: i32) -> []u8 {
+    if !tbl_validIn(state, tid) { return b"" }
+    return tbl_nameIn(state, tid as usize)
 }
 
-func TblFind(name: []u8) -> i32 {
-    let t = tbl_find_name(0, g_tbl.tables, name)
-    if t >= 0 && g_meta.tables[t].dropped {
-        for i in 0..g_tbl.tables {
-            if !g_meta.tables[i].dropped && TblEqual(tbl_name(i), name) { return i as i32 }
+func TblFindIn(state: &mut TableEngine, name: []u8) -> i32 {
+    let t = tbl_find_nameIn(state, 0, state.table.tables, name)
+    if t >= 0 && state.meta.tables[t].dropped {
+        for i in 0..state.table.tables {
+            if !state.meta.tables[i].dropped && TblEqual(tbl_nameIn(state, i), name) { return i as i32 }
         }
         return -1
     }
     return t
 }
 
-func TblCreate(name: []u8, if_not_exists: bool) -> i32 {
+func TblCreateIn(state: &mut TableEngine, name: []u8, if_not_exists: bool) -> i32 {
     if name.len == 0 || name.len > TBL_NAME_CAP { return -TBL_ERR_FULL }
-    let old: i32 = TblFind(name)
+    let old: i32 = TblFindIn(state, name)
     if old >= 0 {
         if if_not_exists { return old }
         return -TBL_ERR_EXISTS
     }
-    let t: usize = g_tbl.tables
+    let t: usize = state.table.tables
     if t == TBL_MAX_TABLES { return -TBL_ERR_FULL }
-    tbl_save_name(t, name)
-    g_tbl.cols[t] = 0
-    g_tbl.counts[t] = 0
-    g_tbl.row_lo[t] = TBL_MAX_ROWS as u32
-    g_tbl.row_hi[t] = 0
-    g_tbl.pk_col[t] = 255
-    g_tbl.pk_tree[t] = -1
-    g_tbl.tables = t + 1
+    tbl_save_nameIn(state, t, name)
+    state.table.cols[t] = 0
+    state.table.counts[t] = 0
+    state.table.row_lo[t] = TBL_MAX_ROWS as u32
+    state.table.row_hi[t] = 0
+    state.table.pk_col[t] = 255
+    state.table.pk_tree[t] = -1
+    state.table.tables = t + 1
     return t as i32
 }
 
-func TblFindCol(tid: i32, col_name: []u8) -> i32 {
-    if !tbl_valid(tid) { return -1 }
-    return tbl_find_name(16 + (tid as usize) * 32, g_tbl.cols[tid] as usize, col_name)
+func TblFindColIn(state: &mut TableEngine, tid: i32, col_name: []u8) -> i32 {
+    if !tbl_validIn(state, tid) { return -1 }
+    return tbl_find_nameIn(state, 16 + (tid as usize) * 32, state.table.cols[tid] as usize, col_name)
 }
 
-func TblAddCol(tid: i32, col_name: []u8, col_type: u8, is_pk: bool) -> i32 {
-    if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
-    if col_type < 1 || col_type > 4 || (is_pk && g_tbl.pk_col[tid] != 255) { return -TBL_ERR_COL }
-    if TblFindCol(tid, col_name) >= 0 { return -TBL_ERR_EXISTS }
-    let c: usize = g_tbl.cols[tid] as usize
+func TblAddColIn(state: &mut TableEngine, tid: i32, col_name: []u8, col_type: u8, is_pk: bool) -> i32 {
+    if !tbl_validIn(state, tid) { return -TBL_ERR_NOT_FOUND }
+    if col_type < 1 || col_type > 4 || (is_pk && state.table.pk_col[tid] != 255) { return -TBL_ERR_COL }
+    if TblFindColIn(state, tid, col_name) >= 0 { return -TBL_ERR_EXISTS }
+    let c: usize = state.table.cols[tid] as usize
     if c == TBL_MAX_COLS || col_name.len == 0 || col_name.len > TBL_NAME_CAP { return -TBL_ERR_FULL }
     let p: usize = (tid as usize) * 32 + c
-    tbl_save_name(16 + p, col_name)
-    g_tbl.types[p] = col_type
-    g_tbl.required[p] = is_pk
+    tbl_save_nameIn(state, 16 + p, col_name)
+    state.table.types[p] = col_type
+    state.table.required[p] = is_pk
     if is_pk {
-        g_tbl.pk_col[tid] = c as u8
+        state.table.pk_col[tid] = c as u8
         if col_type == COL_INT {
-            g_tbl.pk_tree[tid] = BTreeCreate()
+            state.table.pk_tree[tid] = BTreeCreateIn(state)
         }
     }
-    g_tbl.cols[tid] = (c + 1) as u8
+    state.table.cols[tid] = (c + 1) as u8
     return c as i32
 }
 
-func TblRequire(tid: i32, cid: i32, primary: bool) -> bool {
-    if !tbl_column(tid,cid) || g_tbl.counts[tid] != 0 { return false }
+func TblRequireIn(state: &mut TableEngine, tid: i32, cid: i32, primary: bool) -> bool {
+    if !tbl_columnIn(state, tid,cid) || state.table.counts[tid] != 0 { return false }
     if primary {
-        if g_tbl.pk_col[tid] != 255 { return false }
-        g_tbl.pk_col[tid] = cid as u8
-        if g_tbl.types[tid * 32 + cid] == COL_INT {
-            g_tbl.pk_tree[tid] = BTreeCreate()
+        if state.table.pk_col[tid] != 255 { return false }
+        state.table.pk_col[tid] = cid as u8
+        if state.table.types[tid * 32 + cid] == COL_INT {
+            state.table.pk_tree[tid] = BTreeCreateIn(state)
         }
     }
-    g_tbl.required[tid*32+cid] = true
+    state.table.required[tid*32+cid] = true
     return true
 }
 
-func TblRequired(tid: i32, cid: i32) -> bool {
-    return tbl_column(tid,cid) && g_tbl.required[tid*32+cid]
+func TblRequiredIn(state: &mut TableEngine, tid: i32, cid: i32) -> bool {
+    return tbl_columnIn(state, tid,cid) && state.table.required[tid*32+cid]
 }
 
-func TblIsNull(row: i32, cid: i32) -> bool {
-    return row >= 0 && row < 1048576 && g_tbl.row_used[row] && cid >= 0 && cid < 32 &&
-        (g_tbl.nulls[row] & (1u32 << (cid as u32))) != 0
+func TblIsNullIn(state: &mut TableEngine, row: i32, cid: i32) -> bool {
+    return row >= 0 && row < 1048576 && state.table.row_used[row] && cid >= 0 && cid < 32 &&
+        (state.table.nulls[row] & (1u32 << (cid as u32))) != 0
 }
 
-func TblSetNull(row: i32, cid: i32) -> i32 {
-    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
-    let tid = g_tbl.row_tbl[row] as i32
-    if !tbl_column(tid,cid) || TblRequired(tid,cid) { return -TBL_ERR_COL }
-    if TblIsNull(row,cid) { return 0 }
-    let n = prepareCell(row as usize,cid as usize,b"")
+func TblSetNullIn(state: &mut TableEngine, row: i32, cid: i32) -> i32 {
+    if row < 0 || row >= 1048576 || !state.table.row_used[row] { return -TBL_ERR_NOT_FOUND }
+    let tid = state.table.row_tbl[row] as i32
+    if !tbl_columnIn(state, tid,cid) || TblRequiredIn(state, tid,cid) { return -TBL_ERR_COL }
+    if TblIsNullIn(state, row,cid) { return 0 }
+    let n = prepareCellIn(state, row as usize,cid as usize,b"")
     if n == 0 { return -TBL_ERR_FULL }
-    rememberRow(row as usize)
-    tbl_reindex(row as usize,cid,true)
-    freeCellBlob(row as usize, cid as usize)
-    installCell(row as usize,n)
-    g_tbl.decoded[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
-    g_tbl.nulls[row] |= 1u32 << (cid as u32)
+    rememberRowIn(state, row as usize)
+    tbl_reindexIn(state, row as usize,cid,true)
+    freeCellBlobIn(state, row as usize, cid as usize)
+    installCellIn(state, row as usize,n)
+    state.table.decoded[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
+    state.table.nulls[row] |= 1u32 << (cid as u32)
     return 0
 }
 
-func TblSelectNull(tid: i32, cid: i32, negated: bool, mut out: []mut u32) -> u32 {
-    g_tbl.last_used_index = false
-    if !tbl_column(tid,cid) { return 0 }
+func TblSelectNullIn(state: &mut TableEngine, tid: i32, cid: i32, negated: bool, mut out: []mut u32) -> u32 {
+    state.table.last_used_index = false
+    if !tbl_columnIn(state, tid,cid) { return 0 }
     var n: usize
-    let lo = TblRowLo(tid)
-    let hi = TblRowHi(tid)
+    let lo = TblRowLoIn(state, tid)
+    let hi = TblRowHiIn(state, tid)
     for r in lo..hi {
         if n == out.len { break }
-        if tbl_live(r,tid) && SqlNullHit(TblIsNull(r as i32,cid),negated) {
+        if tbl_liveIn(state, r,tid) && SqlNullHit(TblIsNullIn(state, r as i32,cid),negated) {
             out[n] = r as u32
             n += 1
         }
@@ -443,23 +469,23 @@ func TblSelectNull(tid: i32, cid: i32, negated: bool, mut out: []mut u32) -> u32
     return n as u32
 }
 
-func TblColPgOid(tid: i32, cid: i32) -> u32 {
-    if !tbl_column(tid, cid) { return 0 }
-    let ty: u8 = g_tbl.types[tid * 32 + cid]
+func TblColPgOidIn(state: &mut TableEngine, tid: i32, cid: i32) -> u32 {
+    if !tbl_columnIn(state, tid, cid) { return 0 }
+    let ty: u8 = state.table.types[tid * 32 + cid]
     if ty == COL_INT { return 20 }
     if ty == COL_TEXT { return 25 }
     if ty == COL_FLOAT { return 700 }
     return 16
 }
 
-func tbl_live(r: usize, t: i32) -> bool {
-    return g_tbl.row_used[r] && g_tbl.row_tbl[r] == (t as u8)
+func tbl_liveIn(state: &mut TableEngine, r: usize, t: i32) -> bool {
+    return state.table.row_used[r] && state.table.row_tbl[r] == (t as u8)
 }
 
-func TblFindIndex(tid: i32, cid: i32) -> i32 {
-    if !tbl_column(tid, cid) { return -1 }
-    for i in 0..g_tbl.indexes {
-        if !g_meta.idx_dropped[i] && g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
+func TblFindIndexIn(state: &mut TableEngine, tid: i32, cid: i32) -> i32 {
+    if !tbl_columnIn(state, tid, cid) { return -1 }
+    for i in 0..state.table.indexes {
+        if !state.meta.idx_dropped[i] && state.table.idx_tbl[i] == (tid as u8) && state.table.idx_col[i] == (cid as u8) { return i as i32 }
     }
     return -1
 }
@@ -470,31 +496,31 @@ func IdxStart(val: []u8) -> usize {
 
 // At most 8192 rows occupy 16384 slots. A full probe always finds room
 // for a new row, even if every unused slot is a tombstone.
-func idx_change(i: usize, r: usize, remove: bool) {
-    if TblIsNull(r as i32,g_tbl.idx_col[i] as i32) { return }
-    let col = g_tbl.idx_col[i] as usize
-    if g_tbl.idx_tree[i] >= 0 {
-        let raw = tbl_cell(r, col)
+func idx_changeIn(state: &mut TableEngine, i: usize, r: usize, remove: bool) {
+    if TblIsNullIn(state, r as i32,state.table.idx_col[i] as i32) { return }
+    let col = state.table.idx_col[i] as usize
+    if state.table.idx_tree[i] >= 0 {
+        let raw = tbl_cellIn(state, r, col)
         if raw.len > 0 {
             let parsed = text.ParseInt(raw)
             if parsed.err == 0 {
-                if remove { BTreeDelete(g_tbl.idx_tree[i], parsed.val, r as u32) }
-                else { BTreeInsert(g_tbl.idx_tree[i], parsed.val, r as u32) }
+                if remove { BTreeDeleteIn(state, state.table.idx_tree[i], parsed.val, r as u32) }
+                else { BTreeInsertIn(state, state.table.idx_tree[i], parsed.val, r as u32) }
             }
         }
     }
-    if wideIndex.wide[i] { wideChange(i,r,remove); return }
-    let start: usize = IdxStart(tbl_cell(r, col))
+    if state.wideIndex.wide[i] { wideChangeIn(state, i,r,remove); return }
+    let start: usize = IdxStart(tbl_cellIn(state, r, col))
     let entry: u16 = (r + 1) as u16
     for j in 0..16384 {
         let p: usize = i * 16384 + ((start + j) & 16383)
-        let old: u16 = g_tbl.slots[p]
+        let old: u16 = state.table.slots[p]
         if remove && old == entry {
-            g_tbl.slots[p] = 65535
+            state.table.slots[p] = 65535
             return
         }
         if !remove && (old == 0 || old == 65535) {
-            g_tbl.slots[p] = entry
+            state.table.slots[p] = entry
             return
         }
     }
@@ -504,81 +530,81 @@ func idx_change(i: usize, r: usize, remove: bool) {
 // slot linearizes every probe chain, including one spanning slot zero.
 // Without a vacancy every probe traverses the whole ring. A tombstone
 // keeps a chain open but cannot stand for a live row.
-func indexComplete(i: usize) -> bool {
-    if wideIndex.wide[i] { return wideComplete(i) }
-    let tid = g_tbl.idx_tbl[i] as i32
-    let col = g_tbl.idx_col[i] as i32
-    if !tbl_column(tid,col) { return false }
+func indexCompleteIn(state: &mut TableEngine, i: usize) -> bool {
+    if state.wideIndex.wide[i] { return wideCompleteIn(state, i) }
+    let tid = state.table.idx_tbl[i] as i32
+    let col = state.table.idx_col[i] as i32
+    if !tbl_columnIn(state, tid,col) { return false }
     let base = i*TBL_IDX_SLOTS
     var origin: usize
-    while origin < TBL_IDX_SLOTS && g_tbl.slots[base+origin] != 0 { origin += 1 }
+    while origin < TBL_IDX_SLOTS && state.table.slots[base+origin] != 0 { origin += 1 }
     var seen: [8192]bool
     var first: usize
     for offset in 0..TBL_IDX_SLOTS {
-        let entry = g_tbl.slots[base+((origin+offset)&16383)]
+        let entry = state.table.slots[base+((origin+offset)&16383)]
         if entry == 0 {
             first = offset+1
             continue
         }
         if entry == 65535 { continue }
         let r = (entry as usize)-1
-        if r >= g_tbl.limit || r >= seen.len || seen[r] || !tbl_live(r,tid) || TblIsNull(r as i32,col) { return false }
+        if r >= state.table.limit || r >= seen.len || seen[r] || !tbl_liveIn(state, r,tid) || TblIsNullIn(state, r as i32,col) { return false }
         if origin < TBL_IDX_SLOTS {
-            let start = (IdxStart(tbl_cell(r,col as usize))+TBL_IDX_SLOTS-origin)&16383
+            let start = (IdxStart(tbl_cellIn(state, r,col as usize))+TBL_IDX_SLOTS-origin)&16383
             if !SqlProbeReachable(first as u32,start as u32,offset as u32) { return false }
         }
         seen[r] = true
     }
-    for r in 0..g_tbl.limit {
-        if seen[r] != (tbl_live(r,tid) && !TblIsNull(r as i32,col)) { return false }
+    for r in 0..state.table.limit {
+        if seen[r] != (tbl_liveIn(state, r,tid) && !TblIsNullIn(state, r as i32,col)) { return false }
     }
     return true
 }
 
-func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> i32 {
-    if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
-    if !tbl_column(tid, cid) { return -TBL_ERR_COL }
-    let old: i32 = tbl_find_name(528, g_tbl.indexes, idx_name)
+func TblCreateIndexIn(state: &mut TableEngine, idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> i32 {
+    if !tbl_validIn(state, tid) { return -TBL_ERR_NOT_FOUND }
+    if !tbl_columnIn(state, tid, cid) { return -TBL_ERR_COL }
+    let old: i32 = tbl_find_nameIn(state, 528, state.table.indexes, idx_name)
     if old >= 0 {
         if if_not_exists { return old }
         return -TBL_ERR_EXISTS
     }
-    let i: usize = g_tbl.indexes
+    let i: usize = state.table.indexes
     if i == TBL_IDX_MAX || idx_name.len == 0 || idx_name.len > TBL_NAME_CAP { return -TBL_ERR_FULL }
-    tbl_save_name(528 + i, idx_name)
-    g_tbl.idx_tbl[i] = tid as u8
-    g_tbl.idx_col[i] = cid as u8
-    if g_tbl.types[tid * 32 + cid] == COL_INT && !(cid == (g_tbl.pk_col[tid] as i32) && g_tbl.pk_tree[tid] >= 0) {
-        g_tbl.idx_tree[i] = BTreeCreate()
+    tbl_save_nameIn(state, 528 + i, idx_name)
+    state.table.idx_tbl[i] = tid as u8
+    state.table.idx_col[i] = cid as u8
+    if state.table.types[tid * 32 + cid] == COL_INT && !(cid == (state.table.pk_col[tid] as i32) && state.table.pk_tree[tid] >= 0) {
+        state.table.idx_tree[i] = BTreeCreateIn(state)
     } else {
-        g_tbl.idx_tree[i] = -1
+        state.table.idx_tree[i] = -1
     }
-    wideIndex.wide[i] = false
-    if g_tbl.limit > 8192 { wideBuild(i) } else {
-        for j in 0..16384 { g_tbl.slots[i * 16384 + j] = 0 }
-        for r in 0..g_tbl.limit {
-            if tbl_live(r, tid) { idx_change(i, r, false) }
+    state.wideIndex.wide[i] = false
+    if state.table.limit > 8192 { wideBuildIn(state, i) } else {
+        for j in 0..16384 { state.table.slots[i * 16384 + j] = 0 }
+        for r in 0..state.table.limit {
+            if tbl_liveIn(state, r, tid) { idx_changeIn(state, i, r, false) }
         }
     }
-    if !indexComplete(i) { return -TBL_ERR_CORRUPT }
-    g_tbl.indexes = i + 1
+    if !indexCompleteIn(state, i) { return -TBL_ERR_CORRUPT }
+    state.table.indexes = i + 1
     return i as i32
 }
 
-func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
-    if iid < 0 || (iid as usize) >= g_tbl.indexes || val.len > TBL_VAL_CAP { return 0 }
+func IdxLookupIn(state: &mut TableEngine, iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
+    if iid < 0 || (iid as usize) >= state.table.indexes || val.len > TBL_VAL_CAP { return 0 }
     var scratch: [20]u8
-    let key = cellKey(g_tbl.idx_tbl[iid] as i32,g_tbl.idx_col[iid] as i32,val,scratch)
-    if wideIndex.wide[iid] { return wideLookup(iid as usize,key,out_rows) }
+    let key = cellKeyIn(state, state.table.idx_tbl[iid] as i32,state.table.idx_col[iid] as i32,val,scratch)
+    if state.wideIndex.wide[iid] { return wideLookupIn(state, iid as usize,key,out_rows) }
     let start: usize = IdxStart(key)
     var n: usize = 0
     for j in 0..16384 {
         let p: usize = (iid as usize) * 16384 + ((start + j) & 16383)
-        let entry: u16 = g_tbl.slots[p]
+        let entry: u16 = state.table.slots[p]
         if entry == 0 || n == out_rows.len { break }
         if entry != 65535 {
             let r: usize = (entry as usize) - 1
-            if SqlIndexHit(tbl_live(r,g_tbl.idx_tbl[iid] as i32),TblIsNull(r as i32,g_tbl.idx_col[iid] as i32),TblEqual(tbl_cell(r, g_tbl.idx_col[iid] as usize), key)) {
+            if SqlIndexHit(tbl_liveIn(state, r,state.table.idx_tbl[iid] as i32),TblIsNullIn(state, r as i32,state.table.idx_col[iid] as i32),TblEqual(tbl_cellIn(state, r, state.table.idx_col[iid] as usize), key)) {
                 out_rows[n] = r as u32
                 n = n + 1
             }
@@ -587,11 +613,11 @@ func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
     return n as u32
 }
 
-func tbl_reindex(r: usize, cid: i32, remove: bool) {
-    if g_tbl.indexes == 0 { return }
-    for i in 0..g_tbl.indexes {
-        if g_tbl.idx_tbl[i] == g_tbl.row_tbl[r] && (cid < 0 || g_tbl.idx_col[i] == (cid as u8)) {
-            idx_change(i, r, remove)
+func tbl_reindexIn(state: &mut TableEngine, r: usize, cid: i32, remove: bool) {
+    if state.table.indexes == 0 { return }
+    for i in 0..state.table.indexes {
+        if state.table.idx_tbl[i] == state.table.row_tbl[r] && (cid < 0 || state.table.idx_col[i] == (cid as u8)) {
+            idx_changeIn(state, i, r, remove)
         }
     }
 }
@@ -602,252 +628,256 @@ func pk_bucket(t: u8, key: i64) -> usize {
     return (x >> 46) as usize
 }
 
-func pk_link(r: usize) {
-    let t = g_tbl.row_tbl[r]
-    let b = pk_bucket(t,g_tbl.row_pk[r])
-    g_tbl.pk_next[r] = g_tbl.pk_head[b]
-    g_tbl.pk_head[b] = (r+1) as u32
-    if g_tbl.pk_tree[t] >= 0 {
-        BTreeInsert(g_tbl.pk_tree[t], g_tbl.row_pk[r], r as u32)
+func pk_linkIn(state: &mut TableEngine, r: usize) {
+    let t = state.table.row_tbl[r]
+    let b = pk_bucket(t,state.table.row_pk[r])
+    state.table.pk_next[r] = state.table.pk_head[b]
+    state.table.pk_head[b] = (r+1) as u32
+    if state.table.pk_tree[t] >= 0 {
+        BTreeInsertIn(state, state.table.pk_tree[t], state.table.row_pk[r], r as u32)
     }
 }
 
-func pk_unlink(r: usize) {
-    let t = g_tbl.row_tbl[r]
-    if g_tbl.pk_tree[t] >= 0 {
-        BTreeDelete(g_tbl.pk_tree[t], g_tbl.row_pk[r], r as u32)
+func pk_unlinkIn(state: &mut TableEngine, r: usize) {
+    let t = state.table.row_tbl[r]
+    if state.table.pk_tree[t] >= 0 {
+        BTreeDeleteIn(state, state.table.pk_tree[t], state.table.row_pk[r], r as u32)
     }
-    let b = pk_bucket(t,g_tbl.row_pk[r])
-    var link = g_tbl.pk_head[b]
+    let b = pk_bucket(t,state.table.row_pk[r])
+    var link = state.table.pk_head[b]
     var prev: u32 = 0
     while link != 0 {
         let row = (link as usize)-1
         if row == r {
-            if prev == 0 { g_tbl.pk_head[b] = g_tbl.pk_next[r] }
-            else { g_tbl.pk_next[(prev as usize)-1] = g_tbl.pk_next[r] }
+            if prev == 0 { state.table.pk_head[b] = state.table.pk_next[r] }
+            else { state.table.pk_next[(prev as usize)-1] = state.table.pk_next[r] }
             break
         }
         prev = link
-        link = g_tbl.pk_next[row]
+        link = state.table.pk_next[row]
     }
 }
 
-func detachNoFree(r: usize) {
-    tbl_reindex(r,-1,true)
-    pk_unlink(r)
-    freeRecord(r)
-    let t = g_tbl.row_tbl[r]
-    g_tbl.row_used[r] = false
-    g_tbl.counts[t] = g_tbl.counts[t]-1
+func detachNoFreeIn(state: &mut TableEngine, r: usize) {
+    tbl_reindexIn(state, r,-1,true)
+    pk_unlinkIn(state, r)
+    freeRecordIn(state, r)
+    let t = state.table.row_tbl[r]
+    state.table.row_used[r] = false
+    state.table.counts[t] = state.table.counts[t]-1
 }
 
-func detach(r: usize) {
-    freeRowBlobs(r)
-    detachNoFree(r)
+func detachIn(state: &mut TableEngine, r: usize) {
+    freeRowBlobsIn(state, r)
+    detachNoFreeIn(state, r)
 }
 
-func TblDeleteRow(r: usize) {
-    if r >= TBL_MAX_ROWS || !g_tbl.row_used[r] { return; }
-    if g_fts.count > 0 { FtsOnRowDelete(r, g_tbl.row_tbl[r]) }
-    rememberRow(r)
-    detach(r)
-    g_tbl.free_rows[g_tbl.free_count] = r as u32
-    g_tbl.free_count = g_tbl.free_count+1
+func TblDeleteRowIn(state: &mut TableEngine, r: usize) {
+    if r >= TBL_MAX_ROWS || !state.table.row_used[r] { return; }
+    if state.fts.count > 0 { FtsOnRowDeleteIn(state, r, state.table.row_tbl[r]) }
+    rememberRowIn(state, r)
+    detachIn(state, r)
+    state.table.free_rows[state.table.free_count] = r as u32
+    state.table.free_count = state.table.free_count+1
 }
 
-func rememberRow(r: usize) {
-    if !undo.active { return; }
-    if memberUndo.active && !memberUndo.overflow {
-        let sz = pages.sizes[r] as usize
-        if memberUndo.count >= MEMBER_UNDO_CAP || (g_tbl.row_used[r] && memberUndo.bytes + sz > MEMBER_VAL_CAP) {
-            memberUndo.overflow = true
+func rememberRowIn(state: &mut TableEngine, r: usize) {
+    if !state.undo.active { return; }
+    if state.memberUndo.active && !state.memberUndo.overflow {
+        let sz = state.pages.sizes[r] as usize
+        if state.memberUndo.count >= MEMBER_UNDO_CAP || (state.table.row_used[r] && state.memberUndo.bytes + sz > MEMBER_VAL_CAP) {
+            state.memberUndo.overflow = true
         } else {
-            let m = memberUndo.count
-            memberUndo.rows[m] = r as u32
-            memberUndo.live[m] = g_tbl.row_used[r]
-            if g_tbl.row_used[r] {
-                memberUndo.table[m] = g_tbl.row_tbl[r]
-                memberUndo.key[m] = g_tbl.row_pk[r]
-                memberUndo.nulls[m] = g_tbl.nulls[r]
-                memberUndo.offsets[m] = memberUndo.bytes as u32
-                memberUndo.sizes[m] = pages.sizes[r]
+            let m = state.memberUndo.count
+            state.memberUndo.rows[m] = r as u32
+            state.memberUndo.live[m] = state.table.row_used[r]
+            if state.table.row_used[r] {
+                state.memberUndo.table[m] = state.table.row_tbl[r]
+                state.memberUndo.key[m] = state.table.row_pk[r]
+                state.memberUndo.nulls[m] = state.table.nulls[r]
+                state.memberUndo.offsets[m] = state.memberUndo.bytes as u32
+                state.memberUndo.sizes[m] = state.pages.sizes[r]
                 if sz != 0 {
-                    let at = rowOffset(r)
-                    tbl_copy(memberUndo.values, memberUndo.bytes, pages.data[at..at + sz])
-                    memberUndo.bytes += sz
+                    let at = rowOffsetIn(state, r)
+                    tbl_copy(state.memberUndo.values, state.memberUndo.bytes, state.pages.data[at..at + sz])
+                    state.memberUndo.bytes += sz
                 }
             }
-            memberUndo.count = m + 1
+            state.memberUndo.count = m + 1
         }
     }
-    if undo.seen[r] { return; }
-    undo.seen[r] = true
-    undo.rows[undo.count] = r as u32
-    undo.count = undo.count+1
-    undo.live[r] = g_tbl.row_used[r]
-    if !undo.live[r] { return; }
-    undo.table[r] = g_tbl.row_tbl[r]
-    undo.key[r] = g_tbl.row_pk[r]
-    undo.nulls[r] = g_tbl.nulls[r]
-    undo.offsets[r] = undo.bytes as u32
-    undo.sizes[r] = pages.sizes[r]
-    if pages.sizes[r] != 0 {
-        let at = rowOffset(r)
-        let n = pages.sizes[r] as usize
-        assert(undo.bytes+n <= undo.values.len)
-        tbl_copy(undo.values,undo.bytes,pages.data[at..at+n])
-        undo.bytes += n
+    if state.undo.seen[r] { return; }
+    state.undo.seen[r] = true
+    state.undo.rows[state.undo.count] = r as u32
+    state.undo.count = state.undo.count+1
+    state.undo.live[r] = state.table.row_used[r]
+    if !state.undo.live[r] { return; }
+    state.undo.table[r] = state.table.row_tbl[r]
+    state.undo.key[r] = state.table.row_pk[r]
+    state.undo.nulls[r] = state.table.nulls[r]
+    state.undo.offsets[r] = state.undo.bytes as u32
+    state.undo.sizes[r] = state.pages.sizes[r]
+    if state.pages.sizes[r] != 0 {
+        let at = rowOffsetIn(state, r)
+        let n = state.pages.sizes[r] as usize
+        assert(state.undo.bytes+n <= state.undo.values.len)
+        tbl_copy(state.undo.values,state.undo.bytes,state.pages.data[at..at+n])
+        state.undo.bytes += n
     }
 }
 
-func TblSavepoint() {
-    undo.active = true
-    undo.low = g_tbl.free_count
-    undo.saved_pool_len = 0
-    blobs.alloc_count = 0
-    blobs.defer_count = 0
-    blobs.overflow = false
-    g_tbl.saved_tables = g_tbl.tables
-    g_tbl.saved_indexes = g_tbl.indexes
-    g_tbl.saved_free = g_tbl.free_count
-    g_tbl.saved_limit = g_tbl.limit
-    metaSavepoint()
+func TblSavepointIn(state: &mut TableEngine, mut workspace: []mut u8) {
+    assert(workspace.len >= 67108864)
+    state.undo.values = workspace
+    state.undo.active = true
+    state.undo.low = state.table.free_count
+    state.undo.saved_pool_len = 0
+    state.blobs.alloc_count = 0
+    state.blobs.defer_count = 0
+    state.blobs.overflow = false
+    state.table.saved_tables = state.table.tables
+    state.table.saved_indexes = state.table.indexes
+    state.table.saved_free = state.table.free_count
+    state.table.saved_limit = state.table.limit
+    metaSavepointIn(state)
 }
 
-func TblReleaseHistory(lsn: u64) {
-    HistRecordFromUndo(lsn)
-    TblRelease()
+func TblReleaseHistoryIn(state: &mut TableEngine, lsn: u64) {
+    HistRecordFromUndoIn(state, lsn)
+    TblReleaseIn(state)
 }
 
-func TblRelease() {
-    for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
-    undo.count = 0
-    undo.bytes = 0
-    undo.active = false
-    blobRelease()
+func TblReleaseIn(state: &mut TableEngine) {
+    for i in 0..state.undo.count { state.undo.seen[state.undo.rows[i]] = false; }
+    state.undo.count = 0
+    state.undo.bytes = 0
+    state.undo.active = false
+    blobReleaseIn(state)
 }
 
-func TblUndo() {
-    g_tbl.indexes = g_tbl.saved_indexes
-    for k in g_tbl.indexes..TBL_IDX_MAX {
-        if g_tbl.idx_tree[k] >= 0 {
-            BTreeDrop(g_tbl.idx_tree[k])
-            g_tbl.idx_tree[k] = -1
+func TblUndoIn(state: &mut TableEngine) {
+    state.table.indexes = state.table.saved_indexes
+    for k in state.table.indexes..TBL_IDX_MAX {
+        if state.table.idx_tree[k] >= 0 {
+            BTreeDropIn(state, state.table.idx_tree[k])
+            state.table.idx_tree[k] = -1
         }
     }
-    for i in 0..undo.count {
-        let r = undo.rows[i] as usize
-        if g_tbl.row_used[r] { detachNoFree(r); }
+    for i in 0..state.undo.count {
+        let r = state.undo.rows[i] as usize
+        if state.table.row_used[r] { detachNoFreeIn(state, r); }
     }
     // Release all replacement slots before allocating any original.
-    for i in 0..undo.count {
-        let r = undo.rows[i] as usize
-        if undo.live[r] {
-            let t = undo.table[r]
-            g_tbl.row_used[r] = true
-            g_tbl.row_tbl[r] = t
-            g_tbl.row_pk[r] = undo.key[r]
-            g_tbl.nulls[r] = undo.nulls[r]
-            g_tbl.counts[t] = g_tbl.counts[t]+1
-            tblTrackRow(t as usize, r)
-            let at = undo.offsets[r] as usize
-            storeRecord(r,undo.values[at..at+(undo.sizes[r] as usize)])
-            g_tbl.decoded[r] = 0
-            for c in 0..min(4,g_tbl.cols[t] as usize) {
-                refreshNumber(r*32+c,t as i32,c as i32,tbl_cell(r,c))
+    for i in 0..state.undo.count {
+        let r = state.undo.rows[i] as usize
+        if state.undo.live[r] {
+            let t = state.undo.table[r]
+            state.table.row_used[r] = true
+            state.table.row_tbl[r] = t
+            state.table.row_pk[r] = state.undo.key[r]
+            state.table.nulls[r] = state.undo.nulls[r]
+            state.table.counts[t] = state.table.counts[t]+1
+            tblTrackRowIn(state, t as usize, r)
+            let at = state.undo.offsets[r] as usize
+            let size = state.undo.sizes[r] as usize
+            let dst = reserveRecordIn(state, r, size)
+            tbl_copy(state.pages.data, dst, state.undo.values[at..at + size])
+            state.table.decoded[r] = 0
+            for c in 0..min(4,state.table.cols[t] as usize) {
+                refreshNumberIn(state, r*32+c,t as i32,c as i32,tbl_cellIn(state, r,c))
             }
-            pk_link(r)
-            tbl_reindex(r,-1,false)
+            pk_linkIn(state, r)
+            tbl_reindexIn(state, r,-1,false)
         }
     }
-    for j in undo.low..g_tbl.saved_free { g_tbl.free_rows[j] = undo.popped[j]; }
-    g_tbl.free_count = g_tbl.saved_free
-    g_tbl.limit = g_tbl.saved_limit
-    g_tbl.tables = g_tbl.saved_tables
-    metaUndo()
-    blobRollbackAll()
-    if g_fts.count > 0 { FtsRebuildAll() }
-    for i in 0..undo.count { undo.seen[undo.rows[i]] = false; }
-    undo.count = 0
-    undo.bytes = 0
-    undo.active = false
+    for j in state.undo.low..state.table.saved_free { state.table.free_rows[j] = state.undo.popped[j]; }
+    state.table.free_count = state.table.saved_free
+    state.table.limit = state.table.saved_limit
+    state.table.tables = state.table.saved_tables
+    metaUndoIn(state)
+    blobRollbackAllIn(state)
+    if state.fts.count > 0 { FtsRebuildAllIn(state) }
+    for i in 0..state.undo.count { state.undo.seen[state.undo.rows[i]] = false; }
+    state.undo.count = 0
+    state.undo.bytes = 0
+    state.undo.active = false
 }
 
-func pk_exists(tid: i32, pk: i64) -> bool {
-    var link = g_tbl.pk_head[pk_bucket(tid as u8,pk)]
+func pk_existsIn(state: &mut TableEngine, tid: i32, pk: i64) -> bool {
+    var link = state.table.pk_head[pk_bucket(tid as u8,pk)]
     while link != 0 {
         let r = (link as usize)-1
-        if tbl_live(r,tid) && g_tbl.row_pk[r] == pk { return true; }
-        link = g_tbl.pk_next[r]
+        if tbl_liveIn(state, r,tid) && state.table.row_pk[r] == pk { return true; }
+        link = state.table.pk_next[r]
     }
     return false
 }
 
-func TblRekey(r: usize, pk: i64) -> i32 {
-    if r >= TBL_MAX_ROWS || !g_tbl.row_used[r] { return -TBL_ERR_NOT_FOUND; }
-    if g_tbl.row_pk[r] == pk { return 0; }
-    if pk_exists(g_tbl.row_tbl[r] as i32,pk) { return -TBL_ERR_DUP_PK; }
-    rememberRow(r)
-    pk_unlink(r)
-    g_tbl.row_pk[r] = pk
-    pk_link(r)
+func TblRekeyIn(state: &mut TableEngine, r: usize, pk: i64) -> i32 {
+    if r >= TBL_MAX_ROWS || !state.table.row_used[r] { return -TBL_ERR_NOT_FOUND; }
+    if state.table.row_pk[r] == pk { return 0; }
+    if pk_existsIn(state, state.table.row_tbl[r] as i32,pk) { return -TBL_ERR_DUP_PK; }
+    rememberRowIn(state, r)
+    pk_unlinkIn(state, r)
+    state.table.row_pk[r] = pk
+    pk_linkIn(state, r)
     return 0
 }
 
-func TblInsertAuto(tid: i32) -> i32 {
-    var key = TblRowCount(tid) as i64
-    while pk_exists(tid,key) { key = key+1; }
-    return TblInsert(tid,key)
+func TblInsertAutoIn(state: &mut TableEngine, tid: i32) -> i32 {
+    var key = TblRowCountIn(state, tid) as i64
+    while pk_existsIn(state, tid,key) { key = key+1; }
+    return TblInsertIn(state, tid,key)
 }
 
-func TblInsert(tid: i32, pk: i64) -> i32 {
-    if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
-    if pk_exists(tid,pk) { return -TBL_ERR_DUP_PK; }
-    var free = g_tbl.limit
-    if g_tbl.free_count > 0 {
-        g_tbl.free_count -= 1
-        free = g_tbl.free_rows[g_tbl.free_count] as usize
-        if undo.active && g_tbl.free_count < undo.low {
-            undo.low = g_tbl.free_count
-            undo.popped[undo.low] = free as u32
+func TblInsertIn(state: &mut TableEngine, tid: i32, pk: i64) -> i32 {
+    if !tbl_validIn(state, tid) { return -TBL_ERR_NOT_FOUND }
+    if pk_existsIn(state, tid,pk) { return -TBL_ERR_DUP_PK; }
+    var free = state.table.limit
+    if state.table.free_count > 0 {
+        state.table.free_count -= 1
+        free = state.table.free_rows[state.table.free_count] as usize
+        if state.undo.active && state.table.free_count < state.undo.low {
+            state.undo.low = state.table.free_count
+            state.undo.popped[state.undo.low] = free as u32
         }
-        if memberUndo.active && !memberUndo.overflow && g_tbl.free_count < memberUndo.low {
-            let idx = memberUndo.saved_free - 1 - g_tbl.free_count
+        if state.memberUndo.active && !state.memberUndo.overflow && state.table.free_count < state.memberUndo.low {
+            let idx = state.memberUndo.saved_free - 1 - state.table.free_count
             if idx >= MEMBER_UNDO_CAP {
-                memberUndo.overflow = true
+                state.memberUndo.overflow = true
             } else {
-                memberUndo.low = g_tbl.free_count
-                memberUndo.popped[idx] = free as u32
+                state.memberUndo.low = state.table.free_count
+                state.memberUndo.popped[idx] = free as u32
             }
         }
     } else {
         if free == TBL_MAX_ROWS { return -TBL_ERR_FULL }
         if free == 8192 {
-            for i in 0..g_tbl.indexes {
-                if !wideIndex.wide[i] { wideBuild(i); assert(indexComplete(i)) }
+            for i in 0..state.table.indexes {
+                if !state.wideIndex.wide[i] { wideBuildIn(state, i); assert(indexCompleteIn(state, i)) }
             }
         }
-        g_tbl.limit += 1
+        state.table.limit += 1
     }
-    rememberRow(free)
-    g_tbl.row_used[free] = true
-    g_tbl.row_tbl[free] = tid as u8
-    g_tbl.row_pk[free] = pk
-    g_tbl.nulls[free] = 0
-    g_tbl.decoded[free] = 0
-    pk_link(free)
-    g_tbl.counts[tid] = g_tbl.counts[tid] + 1
-    tblTrackRow(tid as usize, free)
-    pages.sizes[free] = 0
-    tbl_reindex(free, -1, false)
+    rememberRowIn(state, free)
+    state.table.row_used[free] = true
+    state.table.row_tbl[free] = tid as u8
+    state.table.row_pk[free] = pk
+    state.table.nulls[free] = 0
+    state.table.decoded[free] = 0
+    pk_linkIn(state, free)
+    state.table.counts[tid] = state.table.counts[tid] + 1
+    tblTrackRowIn(state, tid as usize, free)
+    state.pages.sizes[free] = 0
+    tbl_reindexIn(state, free, -1, false)
     return free as i32
 }
 
 // Store and probe integer columns with the same decimal spelling. Old
 // snapshots also enter through TblSetCell, before their indexes are rebuilt.
 // Preserve empty cells and never reinterpret TEXT keys as numbers.
-func cellKey(tid: i32, cid: i32, val: []u8, mut scratch: []mut u8) -> []u8 {
-    if val.len < 2 || TblColPgOid(tid,cid) != 20 { return val }
+func cellKeyIn(state: &mut TableEngine, tid: i32, cid: i32, val: []u8, mut scratch: []mut u8) -> []u8 {
+    if val.len < 2 || TblColPgOidIn(state, tid,cid) != 20 { return val }
     return integerKey(val,scratch)
 }
 
@@ -861,24 +891,24 @@ func integerKey(val: []u8, mut scratch: []mut u8) -> []u8 {
 
 // Decode each integer once. Restoring a snapshot also uses TblSetCell.
 // Empty cells have no sort key and compare before nonempty cells.
-func refreshNumber(p: usize, tid: i32, cid: i32, value: []u8) {
+func refreshNumberIn(state: &mut TableEngine, p: usize, tid: i32, cid: i32, value: []u8) {
     let bit = 1u32 << (cid as u32)
-    g_tbl.decoded[p/32] &= 0xffffffffu32 ^ bit
-    if cid < 4 && value.len > 0 && TblColPgOid(tid,cid) == 20 {
+    state.table.decoded[p/32] &= 0xffffffffu32 ^ bit
+    if cid < 4 && value.len > 0 && TblColPgOidIn(state, tid,cid) == 20 {
         let parsed = text.ParseInt(value)
-        g_tbl.row_number[(p/32)*4+(cid as usize)] = parsed ?? 0i64
-        if parsed.err == 0 && value[0] != 43 { g_tbl.decoded[p/32] |= bit }
+        state.table.row_number[(p/32)*4+(cid as usize)] = parsed ?? 0i64
+        if parsed.err == 0 && value[0] != 43 { state.table.decoded[p/32] |= bit }
     }
 }
 
-func TblFindIntTree(tid: i32, cid: i32) -> i32 {
-    if !tbl_column(tid, cid) || g_tbl.types[tid * 32 + cid] != COL_INT { return -1 }
-    if cid == (g_tbl.pk_col[tid] as i32) && BTreeHealthy(g_tbl.pk_tree[tid]) {
-        return g_tbl.pk_tree[tid]
+func TblFindIntTreeIn(state: &mut TableEngine, tid: i32, cid: i32) -> i32 {
+    if !tbl_columnIn(state, tid, cid) || state.table.types[tid * 32 + cid] != COL_INT { return -1 }
+    if cid == (state.table.pk_col[tid] as i32) && BTreeHealthyIn(state, state.table.pk_tree[tid]) {
+        return state.table.pk_tree[tid]
     }
-    for i in 0..g_tbl.indexes {
-        if !g_meta.idx_dropped[i] && g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) && BTreeHealthy(g_tbl.idx_tree[i]) {
-            return g_tbl.idx_tree[i]
+    for i in 0..state.table.indexes {
+        if !state.meta.idx_dropped[i] && state.table.idx_tbl[i] == (tid as u8) && state.table.idx_col[i] == (cid as u8) && BTreeHealthyIn(state, state.table.idx_tree[i]) {
+            return state.table.idx_tree[i]
         }
     }
     return -1
@@ -886,42 +916,42 @@ func TblFindIntTree(tid: i32, cid: i32) -> i32 {
 
 // Ordered LIMIT/OFFSET scan directly from B+ tree leaves in O(log N + K).
 // Only applies when cid is NOT NULL so SQL NULLS FIRST/LAST stays exact.
-func TblSelectOrderedLimit(tid: i32, cid: i32, desc: bool, skip: usize, limit: usize, mut out: []mut u32) -> i32 {
-    if !TblRequired(tid, cid) { return -1 }
-    let tree = TblFindIntTree(tid, cid)
+func TblSelectOrderedLimitIn(state: &mut TableEngine, tid: i32, cid: i32, desc: bool, skip: usize, limit: usize, mut out: []mut u32) -> i32 {
+    if !TblRequiredIn(state, tid, cid) { return -1 }
+    let tree = TblFindIntTreeIn(state, tid, cid)
     if tree < 0 { return -1 }
-    return BTreeRange(tree, 0, false, 0, false, false, false, desc, skip, limit, out) as i32
+    return BTreeRangeIn(state, tree, 0, false, 0, false, false, false, desc, skip, limit, out) as i32
 }
 
 // Range COUNT directly from B+ tree leaves in O(log N + K) with zero row copies.
-func TblCountIntRange(tid: i32, cid: i32, low: i64, openLow: bool, high: i64, openHigh: bool) -> i64 {
-    if !TblRequired(tid, cid) { return -1 }
-    let tree = TblFindIntTree(tid, cid)
+func TblCountIntRangeIn(state: &mut TableEngine, tid: i32, cid: i32, low: i64, openLow: bool, high: i64, openHigh: bool) -> i64 {
+    if !TblRequiredIn(state, tid, cid) { return -1 }
+    let tree = TblFindIntTreeIn(state, tid, cid)
     if tree < 0 { return -1 }
-    return BTreeCountRange(tree, low, openLow, high, openHigh, true, true) as i64
+    return BTreeCountRangeIn(state, tree, low, openLow, high, openHigh, true, true) as i64
 }
 
 // Each decoded bit says row_number was obtained from this nonempty
 // cell using the same signed parser as the SQL evaluator. Legacy or
 // malformed values require the ordinary path, including its errors.
-func TblSelectIntRange(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
-    if TblColPgOid(tid,cid) != 20 { return -1 }
-    let tree = TblFindIntTree(tid, cid)
-    if tree >= 0 && TblRequired(tid, cid) {
-        g_tbl.last_used_index = true
-        return BTreeRange(tree, low, openLow, high, openHigh, true, true, false, 0, out.len, out) as i32
+func TblSelectIntRangeIn(state: &mut TableEngine, tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
+    if TblColPgOidIn(state, tid,cid) != 20 { return -1 }
+    let tree = TblFindIntTreeIn(state, tid, cid)
+    if tree >= 0 && TblRequiredIn(state, tid, cid) {
+        state.table.last_used_index = true
+        return BTreeRangeIn(state, tree, low, openLow, high, openHigh, true, true, false, 0, out.len, out) as i32
     }
-    if out.len < g_tbl.limit || cid >= 4 { return -1 }
-    g_tbl.last_used_index = false
+    if out.len < state.table.limit || cid >= 4 { return -1 }
+    state.table.last_used_index = false
     let bit = 1u32 << (cid as u32)
     var kept: usize
-    let rlo = TblRowLo(tid)
-    let rhi = TblRowHi(tid)
+    let rlo = TblRowLoIn(state, tid)
+    let rhi = TblRowHiIn(state, tid)
     for r in rlo..rhi {
-        if !tbl_live(r,tid) { continue }
-        let missing = (g_tbl.nulls[r] & bit) != 0
-        if !missing && (g_tbl.decoded[r] & bit) == 0 { return -1 }
-        let v = g_tbl.row_number[r*4+(cid as usize)]
+        if !tbl_liveIn(state, r,tid) { continue }
+        let missing = (state.table.nulls[r] & bit) != 0
+        if !missing && (state.table.decoded[r] & bit) == 0 { return -1 }
+        let v = state.table.row_number[r*4+(cid as usize)]
         let hit = SqlRangeHit(missing,v < low,v == low,v > high,v == high,openLow,openHigh)
         if hit {
             out[kept] = r as u32
@@ -931,15 +961,15 @@ func TblSelectIntRange(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, o
     return kept as i32
 }
 
-func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
+func TblCompareIntIn(state: &mut TableEngine, a: i32, b: i32, col: i32) -> i32 {
     if a < 0 || b < 0 || a >= 1048576 || b >= 1048576 || col < 0 || col >= 32 { return 0 }
-    if TblIsNull(a,col) {
-        if TblIsNull(b,col) { return 0 }
+    if TblIsNullIn(state, a,col) {
+        if TblIsNullIn(state, b,col) { return 0 }
         return 1
     }
-    if TblIsNull(b,col) { return -1 }
-    let x = tbl_cell(a as usize,col as usize)
-    let y = tbl_cell(b as usize,col as usize)
+    if TblIsNullIn(state, b,col) { return -1 }
+    let x = tbl_cellIn(state, a as usize,col as usize)
+    let y = tbl_cellIn(state, b as usize,col as usize)
     if x.len == 0 {
         if y.len == 0 { return 0 }
         return -1
@@ -948,8 +978,8 @@ func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
     var lhs: i64
     var rhs: i64
     if col < 4 {
-        lhs = g_tbl.row_number[a*4+col]
-        rhs = g_tbl.row_number[b*4+col]
+        lhs = state.table.row_number[a*4+col]
+        rhs = state.table.row_number[b*4+col]
     } else {
         lhs = text.ParseInt(x) ?? 0i64
         rhs = text.ParseInt(y) ?? 0i64
@@ -959,15 +989,15 @@ func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
     return 0
 }
 
-func TblCompareText(a: i32, b: i32, col: i32) -> i32 {
+func TblCompareTextIn(state: &mut TableEngine, a: i32, b: i32, col: i32) -> i32 {
     if a < 0 || b < 0 || a >= 1048576 || b >= 1048576 || col < 0 || col >= 32 { return 0 }
-    if TblIsNull(a,col) {
-        if TblIsNull(b,col) { return 0 }
+    if TblIsNullIn(state, a,col) {
+        if TblIsNullIn(state, b,col) { return 0 }
         return 1
     }
-    if TblIsNull(b,col) { return -1 }
-    let x = tbl_cell(a as usize, col as usize)
-    let y = tbl_cell(b as usize, col as usize)
+    if TblIsNullIn(state, b,col) { return -1 }
+    let x = tbl_cellIn(state, a as usize, col as usize)
+    let y = tbl_cellIn(state, b as usize, col as usize)
     for i in 0..x.len {
         if i == y.len || x[i] > y[i] { return 1 }
         if x[i] < y[i] { return -1 }
@@ -976,49 +1006,49 @@ func TblCompareText(a: i32, b: i32, col: i32) -> i32 {
     return 0
 }
 
-func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
-    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return -TBL_ERR_NOT_FOUND }
-    if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return -TBL_ERR_COL }
+func TblSetCellIn(state: &mut TableEngine, row: i32, cid: i32, val: []u8) -> i32 {
+    if row < 0 || row >= 1048576 || !state.table.row_used[row] { return -TBL_ERR_NOT_FOUND }
+    if !tbl_columnIn(state, state.table.row_tbl[row] as i32, cid) { return -TBL_ERR_COL }
     if val.len > TBL_VAL_CAP { return -TBL_ERR_FULL }
     let p: usize = (row * 32 + cid) as usize
     var scratch: [20]u8
-    let key = cellKey(g_tbl.row_tbl[row] as i32,cid,val,scratch)
+    let key = cellKeyIn(state, state.table.row_tbl[row] as i32,cid,val,scratch)
     var blobOff: u32 = 0
     if key.len > TBL_INLINE_CAP {
-        if !blobCanAlloc(key.len) { return -TBL_ERR_FULL }
+        if !blobCanAllocIn(state, key.len) { return -TBL_ERR_FULL }
     }
-    let n = prepareCellWithBlob(row as usize,cid as usize,key,0)
+    let n = prepareCellWithBlobIn(state, row as usize,cid as usize,key,0)
     if n == 0 { return -TBL_ERR_FULL }
     if key.len > TBL_INLINE_CAP {
-        let allocated = blobAlloc(key)
+        let allocated = blobAllocIn(state, key)
         if allocated < 0 { return -TBL_ERR_FULL }
         blobOff = allocated as u32
-        let _re = prepareCellWithBlob(row as usize,cid as usize,key,blobOff)
+        let _re = prepareCellWithBlobIn(state, row as usize,cid as usize,key,blobOff)
     }
-    rememberRow(row as usize)
-    if g_fts.count > 0 { FtsOnCellBefore(row as usize, g_tbl.row_tbl[row], cid) }
-    tbl_reindex(row as usize, cid, true)
-    freeCellBlob(row as usize, cid as usize)
-    g_tbl.nulls[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
-    refreshNumber(p,g_tbl.row_tbl[row] as i32,cid,key)
-    installCell(row as usize,n)
-    let tid = g_tbl.row_tbl[row] as usize
-    if cid == (g_tbl.pk_col[tid] as i32) && key.len > 0 {
+    rememberRowIn(state, row as usize)
+    if state.fts.count > 0 { FtsOnCellBeforeIn(state, row as usize, state.table.row_tbl[row], cid) }
+    tbl_reindexIn(state, row as usize, cid, true)
+    freeCellBlobIn(state, row as usize, cid as usize)
+    state.table.nulls[row] &= 0xffffffffu32 ^ (1u32 << (cid as u32))
+    refreshNumberIn(state, p,state.table.row_tbl[row] as i32,cid,key)
+    installCellIn(state, row as usize,n)
+    let tid = state.table.row_tbl[row] as usize
+    if cid == (state.table.pk_col[tid] as i32) && key.len > 0 {
         var new_pk = TxHashBytes(key) as i64
-        if g_tbl.types[tid * 32 + (cid as usize)] == COL_INT {
+        if state.table.types[tid * 32 + (cid as usize)] == COL_INT {
             let parsed = text.ParseInt(key)
             if parsed.err == 0 {
                 new_pk = parsed.val
             }
         }
-        if new_pk != g_tbl.row_pk[row as usize] {
-            pk_unlink(row as usize)
-            g_tbl.row_pk[row as usize] = new_pk
-            pk_link(row as usize)
+        if new_pk != state.table.row_pk[row as usize] {
+            pk_unlinkIn(state, row as usize)
+            state.table.row_pk[row as usize] = new_pk
+            pk_linkIn(state, row as usize)
         }
     }
-    tbl_reindex(row as usize, cid, false)
-    if g_fts.count > 0 { FtsOnCellAfter(row as usize, g_tbl.row_tbl[row], cid, key) }
+    tbl_reindexIn(state, row as usize, cid, false)
+    if state.fts.count > 0 { FtsOnCellAfterIn(state, row as usize, state.table.row_tbl[row], cid, key) }
     return 0
 }
 
@@ -1040,10 +1070,10 @@ func isCanonicalInt(b: []u8) -> bool {
 // Single-pass inline row writer for fresh INSERT rows (no blobs, no FTS).
 // Packs all columns into pages.scratch once, updates row_number/decoded/nulls,
 // and calls tbl_reindex(r, -1, false) once instead of N separate TblSetCell calls.
-func TblSetRowInline(row: i32, tid: i32, ncols: usize, valsBuf: []u8, offs: []usize, lens: []usize, ints: []i64, isNull: []bool) -> i32 {
-    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] || g_fts.count > 0 { return -1 }
+func TblSetRowInlineIn(state: &mut TableEngine, row: i32, tid: i32, ncols: usize, valsBuf: []u8, offs: []usize, lens: []usize, ints: []i64, isNull: []bool) -> i32 {
+    if row < 0 || row >= 1048576 || !state.table.row_used[row] || state.fts.count > 0 { return -1 }
     let r = row as usize
-    if pages.sizes[r] != 0 || ncols != (g_tbl.cols[tid] as usize) { return -1 }
+    if state.pages.sizes[r] != 0 || ncols != (state.table.cols[tid] as usize) { return -1 }
     var scratch: [20]u8
     var n: usize = 0
     var nullBits: u32 = 0
@@ -1051,146 +1081,147 @@ func TblSetRowInline(row: i32, tid: i32, ncols: usize, valsBuf: []u8, offs: []us
     for c in 0..ncols {
         if isNull[c] {
             nullBits |= 1u32 << (c as u32)
-            pages.scratch[n] = 0
+            state.pages.scratch[n] = 0
             n += 1
         } else {
             let off = offs[c]
             let ln = lens[c]
             if off > valsBuf.len || ln > valsBuf.len - off { return -1 }
             let raw = valsBuf[off..off + ln]
-            let isInt = TblColPgOid(tid, c as i32) == 20
+            let isInt = TblColPgOidIn(state, tid, c as i32) == 20
             if isInt && isCanonicalInt(raw) {
-                if raw.len > TBL_INLINE_CAP || n + 1 + raw.len > pages.scratch.len { return -1 }
-                pages.scratch[n] = raw.len as u8
+                if raw.len > TBL_INLINE_CAP || n + 1 + raw.len > state.pages.scratch.len { return -1 }
+                state.pages.scratch[n] = raw.len as u8
                 n += 1
-                n += tbl_copy(pages.scratch, n, raw)
+                n += tbl_copy(state.pages.scratch, n, raw)
                 if c < 4 {
-                    g_tbl.row_number[r * 4 + c] = ints[c]
+                    state.table.row_number[r * 4 + c] = ints[c]
                     decBits |= 1u32 << (c as u32)
                 }
             } else {
-                let key = cellKey(tid, c as i32, raw, scratch)
-                if key.len > TBL_INLINE_CAP || n + 1 + key.len > pages.scratch.len { return -1 }
-                pages.scratch[n] = key.len as u8
+                let key = cellKeyIn(state, tid, c as i32, raw, scratch)
+                if key.len > TBL_INLINE_CAP || n + 1 + key.len > state.pages.scratch.len { return -1 }
+                state.pages.scratch[n] = key.len as u8
                 n += 1
-                n += tbl_copy(pages.scratch, n, key)
+                n += tbl_copy(state.pages.scratch, n, key)
                 if c < 4 && key.len > 0 && isInt {
                     let parsed = text.ParseInt(key)
-                    g_tbl.row_number[r * 4 + c] = parsed ?? 0i64
+                    state.table.row_number[r * 4 + c] = parsed ?? 0i64
                     if parsed.err == 0 && key[0] != 43 { decBits |= 1u32 << (c as u32) }
                 }
             }
         }
     }
     if n > ncols {
-        if (8usize << sizeClass(n)) > TblPageBudget() - pages.bytes + rowSlotBytes(r) {
+        if (8usize << sizeClass(n)) > TblPageBudgetIn(state) - state.pages.bytes + rowSlotBytesIn(state, r) {
             return -TBL_ERR_FULL
         }
     }
-    rememberRow(r)
-    tbl_reindex(r, -1, true)
-    g_tbl.nulls[r] = nullBits
-    g_tbl.decoded[r] = decBits
+    rememberRowIn(state, r)
+    tbl_reindexIn(state, r, -1, true)
+    state.table.nulls[r] = nullBits
+    state.table.decoded[r] = decBits
     if n > ncols {
-        storeRecord(r, pages.scratch[0..n])
+        let dst = reserveRecordIn(state, r, n)
+        tbl_copy(state.pages.data, dst, state.pages.scratch[0..n])
     } else {
-        freeRecord(r)
+        freeRecordIn(state, r)
     }
-    tbl_reindex(r, -1, false)
+    tbl_reindexIn(state, r, -1, false)
     return 0
 }
 
 // Borrow a read-only cell until the next table mutation. Call TblIsNull
 // separately because null and empty cells both have zero payload bytes.
-func TblCellView(row: i32, cid: i32) -> []u8 {
-    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return b"" }
-    if !tbl_column(g_tbl.row_tbl[row] as i32,cid) { return b"" }
-    return tbl_cell(row as usize,cid as usize)
+func TblCellViewIn(state: &mut TableEngine, row: i32, cid: i32) -> []u8 {
+    if row < 0 || row >= 1048576 || !state.table.row_used[row] { return b"" }
+    if !tbl_columnIn(state, state.table.row_tbl[row] as i32,cid) { return b"" }
+    return tbl_cellIn(state, row as usize,cid as usize)
 }
 
-func TblGetCell(row: i32, cid: i32, mut dst: []mut u8) -> usize {
-    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] { return 0 }
-    if !tbl_column(g_tbl.row_tbl[row] as i32, cid) { return 0 }
-    return tbl_copy(dst, 0, tbl_cell(row as usize, cid as usize))
+func TblGetCellIn(state: &mut TableEngine, row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    if row < 0 || row >= 1048576 || !state.table.row_used[row] { return 0 }
+    if !tbl_columnIn(state, state.table.row_tbl[row] as i32, cid) { return 0 }
+    return tbl_copy(dst, 0, tbl_cellIn(state, row as usize, cid as usize))
 }
 
-func TblLookupPKReadOnly(tid: i32, pk: i64) -> i32 {
-    if !tbl_valid(tid) { return -1 }
-    var link = g_tbl.pk_head[pk_bucket(tid as u8, pk)]
+func TblLookupPKReadOnlyIn(state: &mut TableEngine, tid: i32, pk: i64) -> i32 {
+    if !tbl_validIn(state, tid) { return -1 }
+    var link = state.table.pk_head[pk_bucket(tid as u8, pk)]
     var steps: usize = 0
     while link != 0 && steps < 1024 {
         steps += 1
         let r = (link as usize) - 1
         if r >= TBL_MAX_ROWS { return -1 }
-        if tbl_live(r, tid) && g_tbl.row_pk[r] == pk { return r as i32 }
-        link = g_tbl.pk_next[r]
+        if tbl_liveIn(state, r, tid) && state.table.row_pk[r] == pk { return r as i32 }
+        link = state.table.pk_next[r]
     }
     return -1
 }
 
-func TblFindReadOnly(name: []u8) -> i32 {
-    let t = tbl_find_name(0, g_tbl.tables, name)
-    if t >= 0 && g_meta.tables[t].dropped {
-        for i in 0..g_tbl.tables {
-            if !g_meta.tables[i].dropped && TblEqual(tbl_name(i), name) { return i as i32 }
+func TblFindReadOnlyIn(state: &mut TableEngine, name: []u8) -> i32 {
+    let t = tbl_find_nameIn(state, 0, state.table.tables, name)
+    if t >= 0 && state.meta.tables[t].dropped {
+        for i in 0..state.table.tables {
+            if !state.meta.tables[i].dropped && TblEqual(tbl_nameIn(state, i), name) { return i as i32 }
         }
         return -1
     }
     return t
 }
 
-func TblFindColReadOnly(tid: i32, col_name: []u8) -> i32 {
-    if !tbl_valid(tid) { return -1 }
-    return tbl_find_name(16 + (tid as usize) * 32, g_tbl.cols[tid] as usize, col_name)
+func TblFindColReadOnlyIn(state: &mut TableEngine, tid: i32, col_name: []u8) -> i32 {
+    if !tbl_validIn(state, tid) { return -1 }
+    return tbl_find_nameIn(state, 16 + (tid as usize) * 32, state.table.cols[tid] as usize, col_name)
 }
 
-func TblFindIndexReadOnly(tid: i32, cid: i32) -> i32 {
-    if !tbl_column(tid, cid) { return -1 }
-    for i in 0..g_tbl.indexes {
-        if !g_meta.idx_dropped[i] && g_tbl.idx_tbl[i] == (tid as u8) && g_tbl.idx_col[i] == (cid as u8) { return i as i32 }
+func TblFindIndexReadOnlyIn(state: &mut TableEngine, tid: i32, cid: i32) -> i32 {
+    if !tbl_columnIn(state, tid, cid) { return -1 }
+    for i in 0..state.table.indexes {
+        if !state.meta.idx_dropped[i] && state.table.idx_tbl[i] == (tid as u8) && state.table.idx_col[i] == (cid as u8) { return i as i32 }
     }
     return -1
 }
 
-func IdxLookupReadOnly(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
-    return IdxLookup(iid, val, out_rows)
+func IdxLookupReadOnlyIn(state: &mut TableEngine, iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
+    return IdxLookupIn(state, iid, val, out_rows)
 }
 
-func TblGetCellReadOnly(row: i32, cid: i32, mut dst: []mut u8) -> usize {
-    return TblGetCell(row, cid, dst)
+func TblGetCellReadOnlyIn(state: &mut TableEngine, row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    return TblGetCellIn(state, row, cid, dst)
 }
 
-func TblLastUsedIndex() -> bool { return g_tbl.last_used_index }
+func TblLastUsedIndexIn(state: &mut TableEngine) -> bool { return state.table.last_used_index }
 
-func TblLimit() -> usize { return g_tbl.limit }
+func TblLimitIn(state: &mut TableEngine) -> usize { return state.table.limit }
 
-func TblRowLive(r: usize, tid: i32) -> bool {
-    return r < g_tbl.limit && tbl_live(r, tid)
+func TblRowLiveIn(state: &mut TableEngine, r: usize, tid: i32) -> bool {
+    return r < state.table.limit && tbl_liveIn(state, r, tid)
 }
 
-func TblIntCached(r: usize, cid: i32) -> bool {
-    return r < TBL_MAX_ROWS && cid >= 0 && cid < 4 && (g_tbl.decoded[r] & (1u32 << (cid as u32))) != 0
+func TblIntCachedIn(state: &mut TableEngine, r: usize, cid: i32) -> bool {
+    return r < TBL_MAX_ROWS && cid >= 0 && cid < 4 && (state.table.decoded[r] & (1u32 << (cid as u32))) != 0
 }
 
-func TblFastInt(r: usize, cid: i32) -> i64 {
-    return g_tbl.row_number[r * 4 + (cid as usize)]
+func TblFastIntIn(state: &mut TableEngine, r: usize, cid: i32) -> i64 {
+    return state.table.row_number[r * 4 + (cid as usize)]
 }
 
-func TblSelectIntRangeReadOnly(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
-    if TblColPgOid(tid, cid) != 20 || !TblRequired(tid, cid) { return -1 }
-    let tree = TblFindIntTree(tid, cid)
+func TblSelectIntRangeReadOnlyIn(state: &mut TableEngine, tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
+    if TblColPgOidIn(state, tid, cid) != 20 || !TblRequiredIn(state, tid, cid) { return -1 }
+    let tree = TblFindIntTreeIn(state, tid, cid)
     if tree < 0 { return -1 }
-    return BTreeRange(tree, low, openLow, high, openHigh, true, true, false, 0, out.len, out) as i32
+    return BTreeRangeIn(state, tree, low, openLow, high, openHigh, true, true, false, 0, out.len, out) as i32
 }
 
-func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut u32) -> u32 {
-    if tbl_column(tid, where_cid) && where_cid == (g_tbl.pk_col[tid] as i32) && where_val.len > 0 && where_val.len <= TBL_VAL_CAP {
-        if g_tbl.types[(tid as usize) * 32 + (where_cid as usize)] == COL_INT {
+func TblSelectEqIn(state: &mut TableEngine, tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut u32) -> u32 {
+    if tbl_columnIn(state, tid, where_cid) && where_cid == (state.table.pk_col[tid] as i32) && where_val.len > 0 && where_val.len <= TBL_VAL_CAP {
+        if state.table.types[(tid as usize) * 32 + (where_cid as usize)] == COL_INT {
             let parsed = text.ParseInt(where_val)
             if parsed.err == 0 {
-                g_tbl.last_used_index = true
-                let r = TblLookupPKReadOnly(tid, parsed.val)
-                if r >= 0 && !TblIsNull(r, where_cid) && tbl_cell(r as usize, where_cid as usize).len > 0 {
+                state.table.last_used_index = true
+                let r = TblLookupPKReadOnlyIn(state, tid, parsed.val)
+                if r >= 0 && !TblIsNullIn(state, r, where_cid) && tbl_cellIn(state, r as usize, where_cid as usize).len > 0 {
                     if out_rows.len > 0 {
                         out_rows[0] = r as u32
                         return 1
@@ -1199,9 +1230,9 @@ func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut 
                 return 0
             }
         } else {
-            g_tbl.last_used_index = true
-            let r = TblLookupPKReadOnly(tid, TxHashBytes(where_val) as i64)
-            if r >= 0 && !TblIsNull(r, where_cid) && TblEqual(tbl_cell(r as usize, where_cid as usize), where_val) {
+            state.table.last_used_index = true
+            let r = TblLookupPKReadOnlyIn(state, tid, TxHashBytes(where_val) as i64)
+            if r >= 0 && !TblIsNullIn(state, r, where_cid) && TblEqual(tbl_cellIn(state, r as usize, where_cid as usize), where_val) {
                 if out_rows.len > 0 {
                     out_rows[0] = r as u32
                     return 1
@@ -1210,18 +1241,18 @@ func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut 
             return 0
         }
     }
-    let i: i32 = TblFindIndex(tid, where_cid)
-    g_tbl.last_used_index = i >= 0
-    if i >= 0 { return IdxLookup(i, where_val, out_rows) }
-    if !tbl_column(tid, where_cid) || where_val.len > TBL_VAL_CAP { return 0 }
+    let i: i32 = TblFindIndexIn(state, tid, where_cid)
+    state.table.last_used_index = i >= 0
+    if i >= 0 { return IdxLookupIn(state, i, where_val, out_rows) }
+    if !tbl_columnIn(state, tid, where_cid) || where_val.len > TBL_VAL_CAP { return 0 }
     var scratch: [20]u8
-    let key = cellKey(tid,where_cid,where_val,scratch)
+    let key = cellKeyIn(state, tid,where_cid,where_val,scratch)
     var n: usize = 0
-    let lo = TblRowLo(tid)
-    let hi = TblRowHi(tid)
+    let lo = TblRowLoIn(state, tid)
+    let hi = TblRowHiIn(state, tid)
     for r in lo..hi {
         if n == out_rows.len { break }
-        if tbl_live(r, tid) && SqlEqualHit(TblIsNull(r as i32,where_cid),false,TblEqual(tbl_cell(r, where_cid as usize), key)) {
+        if tbl_liveIn(state, r, tid) && SqlEqualHit(TblIsNullIn(state, r as i32,where_cid),false,TblEqual(tbl_cellIn(state, r, where_cid as usize), key)) {
             out_rows[n] = r as u32
             n = n + 1
         }
@@ -1229,52 +1260,57 @@ func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut 
     return n as u32
 }
 
+// Use the engine's full row scratch to avoid silently capping aggregate counts.
+func TblCountEqIn(state: &mut TableEngine, tid: i32, cid: i32, val: []u8) -> u32 {
+    return TblSelectEqIn(state, tid, cid, val, state.table.scratch_rows)
+}
+
 // Collect matches before mutating any probe chain.
-func TblUpdateWhere(tid: i32, where_cid: i32, where_val: []u8, set_cid: i32, set_val: []u8) -> i32 {
-    if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
-    if !tbl_column(tid, where_cid) || !tbl_column(tid, set_cid) { return -TBL_ERR_COL }
+func TblUpdateWhereIn(state: &mut TableEngine, mut workspace: []mut u8, tid: i32, where_cid: i32, where_val: []u8, set_cid: i32, set_val: []u8) -> i32 {
+    if !tbl_validIn(state, tid) { return -TBL_ERR_NOT_FOUND }
+    if !tbl_columnIn(state, tid, where_cid) || !tbl_columnIn(state, tid, set_cid) { return -TBL_ERR_COL }
     if set_val.len > TBL_VAL_CAP { return -TBL_ERR_FULL }
-    let n: u32 = TblSelectEq(tid, where_cid, where_val, g_tbl.scratch_rows)
+    let n: u32 = TblSelectEqIn(state, tid, where_cid, where_val, state.table.scratch_rows)
     // The pool is append-only. Check all matches before changing the first row.
     var scratch: [20]u8
-    let key = cellKey(tid,set_cid,set_val,scratch)
-    if key.len > TBL_INLINE_CAP && (n as usize) > TblBlobFreeBudget() / blobWidth(blobClass(key.len)) {
+    let key = cellKeyIn(state, tid,set_cid,set_val,scratch)
+    if key.len > TBL_INLINE_CAP && (n as usize) > TblBlobFreeBudgetIn(state) / blobWidth(blobClass(key.len)) {
         return -TBL_ERR_FULL
     }
-    let owned = !undo.active
-    if owned { TblSavepoint() }
+    let owned = !state.undo.active
+    if owned { TblSavepointIn(state, workspace) }
     for i in 0..n {
-        let rc = TblSetCell(g_tbl.scratch_rows[i] as i32, set_cid, set_val)
+        let rc = TblSetCellIn(state, state.table.scratch_rows[i] as i32, set_cid, set_val)
         if rc != 0 {
-            if owned { TblUndo() }
+            if owned { TblUndoIn(state) }
             return rc
         }
     }
-    if owned { TblRelease() }
+    if owned { TblReleaseIn(state) }
     return n as i32
 }
 
-func TblDeleteWhere(tid: i32, where_cid: i32, where_val: []u8) -> i32 {
-    if !tbl_valid(tid) { return -TBL_ERR_NOT_FOUND }
-    if !tbl_column(tid, where_cid) { return -TBL_ERR_COL }
-    let n: u32 = TblSelectEq(tid, where_cid, where_val, g_tbl.scratch_rows)
-    for i in 0..n { TblDeleteRow(g_tbl.scratch_rows[i] as usize) }
+func TblDeleteWhereIn(state: &mut TableEngine, tid: i32, where_cid: i32, where_val: []u8) -> i32 {
+    if !tbl_validIn(state, tid) { return -TBL_ERR_NOT_FOUND }
+    if !tbl_columnIn(state, tid, where_cid) { return -TBL_ERR_COL }
+    let n: u32 = TblSelectEqIn(state, tid, where_cid, where_val, state.table.scratch_rows)
+    for i in 0..n { TblDeleteRowIn(state, state.table.scratch_rows[i] as usize) }
     return n as i32
 }
 
-func TblSelectJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32, is_left_join: bool, mut out_left: []mut u32, mut out_right: []mut i32) -> u32 {
-    g_tbl.last_used_index = false
-    if !tbl_column(left_tid, left_cid) || !tbl_column(right_tid, right_cid) { return 0 }
-    g_tbl.last_used_index = TblFindIndex(right_tid, right_cid) >= 0
+func TblSelectJoinIn(state: &mut TableEngine, left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32, is_left_join: bool, mut out_left: []mut u32, mut out_right: []mut i32) -> u32 {
+    state.table.last_used_index = false
+    if !tbl_columnIn(state, left_tid, left_cid) || !tbl_columnIn(state, right_tid, right_cid) { return 0 }
+    state.table.last_used_index = TblFindIndexIn(state, right_tid, right_cid) >= 0
     var n: usize = 0
-    let lo = TblRowLo(left_tid)
-    let hi = TblRowHi(left_tid)
+    let lo = TblRowLoIn(state, left_tid)
+    let hi = TblRowHiIn(state, left_tid)
     for r in lo..hi {
         if n == out_left.len || n == out_right.len { break }
-        if tbl_live(r, left_tid) {
+        if tbl_liveIn(state, r, left_tid) {
             var hits: u32
-            if !TblIsNull(r as i32,left_cid) {
-                hits = TblSelectEq(right_tid, right_cid, tbl_cell(r, left_cid as usize), g_tbl.scratch_rows)
+            if !TblIsNullIn(state, r as i32,left_cid) {
+                hits = TblSelectEqIn(state, right_tid, right_cid, tbl_cellIn(state, r, left_cid as usize), state.table.scratch_rows)
             }
             if SqlNullFill(is_left_join,hits) {
                 out_left[n] = r as u32
@@ -1284,7 +1320,7 @@ func TblSelectJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32,
             for j in 0..hits {
                 if n == out_left.len || n == out_right.len { break }
                 out_left[n] = r as u32
-                out_right[n] = g_tbl.scratch_rows[j] as i32
+                out_right[n] = state.table.scratch_rows[j] as i32
                 n = n + 1
             }
         }
@@ -1292,41 +1328,41 @@ func TblSelectJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32,
     return n as u32
 }
 
-func tbl_append(text: []u8) {
-    g_tbl.explain_len = g_tbl.explain_len + tbl_copy(g_tbl.explain_buf, g_tbl.explain_len, text)
+func tbl_appendIn(state: &mut TableEngine, text: []u8) {
+    state.table.explain_len = state.table.explain_len + tbl_copy(state.table.explain_buf, state.table.explain_len, text)
 }
 
-func tbl_plan(t: i32, c: i32, mut out: []mut u8) -> usize {
-    let i: i32 = TblFindIndex(t, c)
+func tbl_planIn(state: &mut TableEngine, t: i32, c: i32, mut out: []mut u8) -> usize {
+    let i: i32 = TblFindIndexIn(state, t, c)
     if i >= 0 {
-        tbl_append(b"IndexScan on ")
-        tbl_append(tbl_name(t as usize))
-        tbl_append(b"(")
-        tbl_append(tbl_name(528 + (i as usize)))
-        tbl_append(b")")
+        tbl_appendIn(state, b"IndexScan on ")
+        tbl_appendIn(state, tbl_nameIn(state, t as usize))
+        tbl_appendIn(state, b"(")
+        tbl_appendIn(state, tbl_nameIn(state, 528 + (i as usize)))
+        tbl_appendIn(state, b")")
     } else {
-        tbl_append(b"SeqScan on ")
-        tbl_append(tbl_name(t as usize))
+        tbl_appendIn(state, b"SeqScan on ")
+        tbl_appendIn(state, tbl_nameIn(state, t as usize))
     }
-    return tbl_copy(out, 0, tbl_slice(g_tbl.explain_buf, 0, g_tbl.explain_len))
+    return tbl_copy(out, 0, tbl_slice(state.table.explain_buf, 0, state.table.explain_len))
 }
 
-func TblExplain(tid: i32, where_cid: i32, mut out: []mut u8) -> usize {
-    if !tbl_column(tid, where_cid) { return 0 }
-    g_tbl.explain_len = 0
-    return tbl_plan(tid, where_cid, out)
+func TblExplainIn(state: &mut TableEngine, tid: i32, where_cid: i32, mut out: []mut u8) -> usize {
+    if !tbl_columnIn(state, tid, where_cid) { return 0 }
+    state.table.explain_len = 0
+    return tbl_planIn(state, tid, where_cid, out)
 }
 
-func TblExplainJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32, is_left_join: bool, mut out: []mut u8) -> usize {
-    if !tbl_column(left_tid, left_cid) || !tbl_column(right_tid, right_cid) { return 0 }
-    g_tbl.explain_len = 0
-    if is_left_join { tbl_append(b"Left ") }
-    else { tbl_append(b"Inner ") }
-    if TblFindIndex(right_tid, right_cid) >= 0 { tbl_append(b"Index ") }
-    tbl_append(b"Nested Loop on ")
-    tbl_append(tbl_name(left_tid as usize))
-    tbl_append(b" -> ")
-    return tbl_plan(right_tid, right_cid, out)
+func TblExplainJoinIn(state: &mut TableEngine, left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32, is_left_join: bool, mut out: []mut u8) -> usize {
+    if !tbl_columnIn(state, left_tid, left_cid) || !tbl_columnIn(state, right_tid, right_cid) { return 0 }
+    state.table.explain_len = 0
+    if is_left_join { tbl_appendIn(state, b"Left ") }
+    else { tbl_appendIn(state, b"Inner ") }
+    if TblFindIndexIn(state, right_tid, right_cid) >= 0 { tbl_appendIn(state, b"Index ") }
+    tbl_appendIn(state, b"Nested Loop on ")
+    tbl_appendIn(state, tbl_nameIn(state, left_tid as usize))
+    tbl_appendIn(state, b" -> ")
+    return tbl_planIn(state, right_tid, right_cid, out)
 }
 
 // TBS1 uses little-endian integers. Each schema record has two attributes,
@@ -1339,36 +1375,36 @@ func tbl_schema_write(mut dst: []mut u8, off: usize, a: u8, b: u8, name: []u8) -
     return off + 3 + tbl_copy(dst, off + 3, name)
 }
 
-func TblSnapshotEncode(mut dst: []mut u8) -> usize {
+func TblSnapshotEncodeIn(state: &mut TableEngine, mut dst: []mut u8) -> usize {
     if dst.len < 14 { return 0 }
     wire.WirePutU32LE(dst, 0, 0x31534254)
     var version: u16 = 2
-    dst[6] = g_tbl.tables as u8
-    dst[7] = g_tbl.indexes as u8
-    let wide = g_tbl.limit > 8192
+    dst[6] = state.table.tables as u8
+    dst[7] = state.table.indexes as u8
+    let wide = state.table.limit > 8192
     var off: usize = 10
     if wide { off = 12 }
-    for t in 0..g_tbl.tables {
-        off = tbl_schema_write(dst, off, g_tbl.cols[t], g_tbl.pk_col[t], tbl_name(t))
+    for t in 0..state.table.tables {
+        off = tbl_schema_write(dst, off, state.table.cols[t], state.table.pk_col[t], tbl_nameIn(state, t))
         if off == 0 { return 0 }
-        for c in 0..g_tbl.cols[t] {
+        for c in 0..state.table.cols[t] {
             let p: usize = t * 32 + c
             var flag: u8
-            if g_tbl.required[p] && g_tbl.pk_col[t] != c as u8 {
+            if state.table.required[p] && state.table.pk_col[t] != c as u8 {
                 flag = 1
                 version = 3
             }
-            off = tbl_schema_write(dst, off, g_tbl.types[p], flag, tbl_name(16 + p))
+            off = tbl_schema_write(dst, off, state.table.types[p], flag, tbl_nameIn(state, 16 + p))
             if off == 0 { return 0 }
         }
     }
-    for i in 0..g_tbl.indexes {
-        off = tbl_schema_write(dst, off, g_tbl.idx_tbl[i], g_tbl.idx_col[i], tbl_name(528 + i))
+    for i in 0..state.table.indexes {
+        off = tbl_schema_write(dst, off, state.table.idx_tbl[i], state.table.idx_col[i], tbl_nameIn(state, 528 + i))
         if off == 0 { return 0 }
     }
     var count: u32 = 0
-    for r in 0..g_tbl.limit {
-        if g_tbl.row_used[r] {
+    for r in 0..state.table.limit {
+        if state.table.row_used[r] {
             if wide {
                 if off+13 > dst.len { return 0 }
                 wire.WirePutU16LE(dst,off,(r>>16) as u16)
@@ -1377,19 +1413,19 @@ func TblSnapshotEncode(mut dst: []mut u8) -> usize {
             if off + 11 > dst.len { return 0 }
             count = count + 1
             wire.WirePutU16LE(dst, off, r as u16)
-            let t: u8 = g_tbl.row_tbl[r]
+            let t: u8 = state.table.row_tbl[r]
             dst[off + 2] = t
-            wire.WirePutU64LE(dst, off + 3, g_tbl.row_pk[r] as u64)
+            wire.WirePutU64LE(dst, off + 3, state.table.row_pk[r] as u64)
             off = off + 11
-            for c in 0..g_tbl.cols[t] {
-                if TblIsNull(r as i32,c as i32) {
+            for c in 0..state.table.cols[t] {
+                if TblIsNullIn(state, r as i32,c as i32) {
                     if off + 4 > dst.len { return 0 }
                     version = 3
                     wire.WirePutU32LE(dst,off,0xffffffff)
                     off += 4
                     continue
                 }
-                let val: []u8 = tbl_cell(r, c)
+                let val: []u8 = tbl_cellIn(state, r, c)
                 if off + 4 + val.len > dst.len { return 0 }
                 wire.WirePutU32LE(dst, off, val.len as u32)
                 off = off + 4 + tbl_copy(dst, off + 4, val)
@@ -1421,7 +1457,7 @@ func tbl_schema_end(src: []u8, off: usize, prev: []usize, n: usize) -> usize {
 // The first pass validates the entire payload using offsets into immutable
 // input. The second follows the same cursor and installs the checked data.
 // Supports both TBS1 v1 (u8 lengths, <=8 cols) and v2 (u32 LE lengths, <=32 cols).
-func tbl_restore(src: []u8, apply: bool) -> bool {
+func tbl_restoreIn(state: &mut TableEngine, src: []u8, apply: bool) -> bool {
     if src.len < 10 { return false }
     var ver: u16 = wire.WireGetU16LE(src, 4)
     let wide = ver == 4
@@ -1453,7 +1489,7 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         let n: u8 = src[off]
         let pk: u8 = src[off + 1]
         if n > max_cols || (pk != 255 && pk >= n) { return false }
-        if apply { TblCreate(src[off+3..end], false) }
+        if apply { TblCreateIn(state, src[off+3..end], false) }
         off = end
         for c in 0..n {
             let next: usize = tbl_schema_end(src, off, columns, c)
@@ -1464,8 +1500,8 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             columns[c] = off
             integer[t*32+c] = src[off] == COL_INT
             if apply {
-                TblAddCol(t as i32, src[off+3..next], src[off], pk == (c as u8))
-                g_tbl.required[t*32+c] = required[t*32+c]
+                TblAddColIn(state, t as i32, src[off+3..next], src[off], pk == (c as u8))
+                state.table.required[t*32+c] = required[t*32+c]
             }
             off = next
         }
@@ -1481,7 +1517,7 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
     var slots: usize = TBL_IDX_SLOTS
     if wide { slots = 2097152 }
     if !apply {
-        for i in 0..slots { g_tbl.restore_records[i] = 0 }
+        for i in 0..slots { state.table.restore_records[i] = 0 }
     }
     var lower: usize = 0
     for j in 0..rows {
@@ -1498,25 +1534,25 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         if r < lower || r >= TBL_MAX_ROWS || (!wide && r >= 8192) || t >= tables { return false }
         lower = r + 1
         if apply {
-            g_tbl.row_used[r] = true
-            g_tbl.row_tbl[r] = t as u8
-            g_tbl.row_pk[r] = key as i64
-            g_tbl.nulls[r] = 0
-            g_tbl.decoded[r] = 0
-            pk_link(r)
-            g_tbl.counts[t] = g_tbl.counts[t] + 1
-            tblTrackRow(t, r)
-            pages.sizes[r] = 0
-            g_tbl.limit = r+1
+            state.table.row_used[r] = true
+            state.table.row_tbl[r] = t as u8
+            state.table.row_pk[r] = key as i64
+            state.table.nulls[r] = 0
+            state.table.decoded[r] = 0
+            pk_linkIn(state, r)
+            state.table.counts[t] = state.table.counts[t] + 1
+            tblTrackRowIn(state, t, r)
+            state.pages.sizes[r] = 0
+            state.table.limit = r+1
         } else {
             // Validate in scratch space without touching the live index.
             // At most j slots are occupied, so j+1 probes always suffice.
             let start = ((((key ^ ((t as u64)*0x9e3779b9u64))*0x9e3779b97f4a7c15u64)>>43) as usize)
             for k in 0..j+1 {
                 let slot = (start+k) & (slots-1)
-                let p = g_tbl.restore_records[slot] as usize
+                let p = state.table.restore_records[slot] as usize
                 if p == 0 {
-                    g_tbl.restore_records[slot] = off as u32
+                    state.table.restore_records[slot] = off as u32
                     break
                 }
                 if src[p + 2] == (t as u8) && wire.WireGetU64LE(src, p + 3) == key { return false }
@@ -1538,12 +1574,12 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
             }
             if !TableCellFrame(ver,required[t*32+c],size,max_val,src.len-off) { return false }
             if size == 4294967295 {
-                if apply { g_tbl.nulls[r] |= 1u32 << (c as u32) }
+                if apply { state.table.nulls[r] |= 1u32 << (c as u32) }
                 continue
             }
             let value = src[off..off+size]
             if apply {
-                if TblSetCell(r as i32, c as i32, value) != 0 { return false }
+                if TblSetCellIn(state, r as i32, c as i32, value) != 0 { return false }
             } else {
                 if size != 0 { material = true }
                 // Validate the whole snapshot before TblReset. Legacy integer
@@ -1564,7 +1600,7 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         }
         if !apply && material {
             budget += 8usize << sizeClass(packed)
-            if budget > TblPageBudget() { return false }
+            if budget > TblPageBudgetIn(state) { return false }
         }
     }
     if off != src.len { return false }
@@ -1572,13 +1608,13 @@ func tbl_restore(src: []u8, apply: bool) -> bool {
         for i in 0..indexes {
             let p: usize = names[i]
             let end: usize = p + 3 + (src[p + 2] as usize)
-            if TblCreateIndex(src[p+3..end], src[p] as i32, src[p + 1] as i32, false) != i as i32 { return false }
+            if TblCreateIndexIn(state, src[p+3..end], src[p] as i32, src[p + 1] as i32, false) != i as i32 { return false }
         }
     }
     return true
 }
 
-func TblSnapshotDecode(src: []u8) -> i32 {
+func TblSnapshotDecodeIn(state: &mut TableEngine, src: []u8) -> i32 {
     if src.len < 14 || wire.WireGetU32LE(src, 0) != 0x31534254 {
         return -TBL_ERR_CORRUPT
     }
@@ -1588,55 +1624,55 @@ func TblSnapshotDecode(src: []u8) -> i32 {
     }
     let end: usize = src.len - 4
     if wire.WireCrc(src[0..end]) != wire.WireGetU32LE(src, end) { return -TBL_ERR_CORRUPT }
-    if !tbl_restore(src[0..end], false) { return -TBL_ERR_CORRUPT }
-    TblReset()
-    if !tbl_restore(src[0..end], true) { return -TBL_ERR_CORRUPT }
-    tbl_free_list()
+    if !tbl_restoreIn(state, src[0..end], false) { return -TBL_ERR_CORRUPT }
+    TblResetIn(state)
+    if !tbl_restoreIn(state, src[0..end], true) { return -TBL_ERR_CORRUPT }
+    tbl_free_listIn(state)
     return TBL_OK
 }
 
-func TblColumnName(tid: i32, cid: i32) -> []u8 {
-    if !tbl_column(tid, cid) { return b"" }
-    return tbl_name(16 + (tid as usize) * 32 + (cid as usize))
+func TblColumnNameIn(state: &mut TableEngine, tid: i32, cid: i32) -> []u8 {
+    if !tbl_columnIn(state, tid, cid) { return b"" }
+    return tbl_nameIn(state, 16 + (tid as usize) * 32 + (cid as usize))
 }
 
-func TblPrimaryColumn(tid: i32) -> i32 {
-    if !tbl_valid(tid) || g_tbl.pk_col[tid] == 255 { return -1 }
-    return g_tbl.pk_col[tid] as i32
+func TblPrimaryColumnIn(state: &mut TableEngine, tid: i32) -> i32 {
+    if !tbl_validIn(state, tid) || state.table.pk_col[tid] == 255 { return -1 }
+    return state.table.pk_col[tid] as i32
 }
 
-func TblColIndexed(tid: i32, cid: i32) -> bool {
-    if !tbl_column(tid, cid) { return true }
-    return cid == (g_tbl.pk_col[tid] as i32) || TblFindIndex(tid, cid) >= 0
+func TblColIndexedIn(state: &mut TableEngine, tid: i32, cid: i32) -> bool {
+    if !tbl_columnIn(state, tid, cid) { return true }
+    return cid == (state.table.pk_col[tid] as i32) || TblFindIndexIn(state, tid, cid) >= 0
 }
 
 // In-place fixed-width arithmetic update for cached, unindexed, non-null INT columns.
 // Returns -1 when length changes or preconditions fail so callers fall back to TblSetCell.
-func TblAddIntCellFast(row: i32, cid: i32, delta: i64) -> i32 {
-    if row < 0 || row >= 1048576 || !g_tbl.row_used[row] || cid < 0 || cid >= 4 || g_fts.count > 0 { return -1 }
+func TblAddIntCellFastIn(state: &mut TableEngine, row: i32, cid: i32, delta: i64) -> i32 {
+    if row < 0 || row >= 1048576 || !state.table.row_used[row] || cid < 0 || cid >= 4 || state.fts.count > 0 { return -1 }
     let r = row as usize
-    let tid = g_tbl.row_tbl[r] as i32
-    if pages.sizes[r] == 0 || TblColPgOid(tid, cid) != 20 || TblColIndexed(tid, cid) { return -1 }
-    if TblIsNull(row, cid) || !TblIntCached(r, cid) { return -1 }
-    let nextV = g_tbl.row_number[r * 4 + (cid as usize)] + delta
+    let tid = state.table.row_tbl[r] as i32
+    if state.pages.sizes[r] == 0 || TblColPgOidIn(state, tid, cid) != 20 || TblColIndexedIn(state, tid, cid) { return -1 }
+    if TblIsNullIn(state, row, cid) || !TblIntCachedIn(state, r, cid) { return -1 }
+    let nextV = state.table.row_number[r * 4 + (cid as usize)] + delta
     var numBuf: [24]u8
     let formatted = text.FormatI64(nextV, numBuf) ?? b"0"
-    var off = rowOffset(r)
-    let end = off + (pages.sizes[r] as usize)
+    var off = rowOffsetIn(state, r)
+    let end = off + (state.pages.sizes[r] as usize)
     for _c in 0..cid {
         if off >= end { return -1 }
-        off = nextCell(off)
+        off = nextCellIn(state, off)
     }
     if off >= end { return -1 }
-    let clen = pages.data[off] as usize
+    let clen = state.pages.data[off] as usize
     if clen != formatted.len || clen > TBL_INLINE_CAP || off + 1 + clen > end { return -1 }
-    rememberRow(r)
-    let _w = tbl_copy(pages.data, off + 1, formatted)
-    g_tbl.row_number[r * 4 + (cid as usize)] = nextV
+    rememberRowIn(state, r)
+    let _w = tbl_copy(state.pages.data, off + 1, formatted)
+    state.table.row_number[r * 4 + (cid as usize)] = nextV
     return 0
 }
 
-func tblGroupAggRange256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, lo: usize, hi: usize, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool, mut ok: &mut bool) {
+func tblGroupAggRange256In(state: &TableEngine, tid: i32, gCol: i32, valCol: i32, needMinMax: bool, lo: usize, hi: usize, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool, mut ok: &mut bool) {
     let t = tid as u8
     let gBit = 1u32 << (gCol as u32)
     let hasVal = valCol >= 0
@@ -1648,24 +1684,24 @@ func tblGroupAggRange256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, lo:
     }
     let gOff = gCol as usize
     for r in lo..hi {
-        if !g_tbl.row_used[r] || g_tbl.row_tbl[r] != t { continue }
-        if (g_tbl.nulls[r] & gBit) != 0 || (g_tbl.decoded[r] & gBit) == 0 {
+        if !state.table.row_used[r] || state.table.row_tbl[r] != t { continue }
+        if (state.table.nulls[r] & gBit) != 0 || (state.table.decoded[r] & gBit) == 0 {
             ok[0] = false
             return
         }
-        let gv = g_tbl.row_number[r * 4 + gOff]
+        let gv = state.table.row_number[r * 4 + gOff]
         if gv < 0 || gv >= 256 {
             ok[0] = false
             return
         }
         let g = gv as usize
         cnt[g] += 1
-        if hasVal && (g_tbl.nulls[r] & vBit) == 0 {
-            if (g_tbl.decoded[r] & vBit) == 0 {
+        if hasVal && (state.table.nulls[r] & vBit) == 0 {
+            if (state.table.decoded[r] & vBit) == 0 {
                 ok[0] = false
                 return
             }
-            let iv = g_tbl.row_number[r * 4 + vOff]
+            let iv = state.table.row_number[r * 4 + vOff]
             vcnt[g] += 1
             sum[g] += iv
             if needMinMax {
@@ -1682,7 +1718,7 @@ func tblGroupAggRange256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, lo:
     }
 }
 
-func tblGroupAggRange256NoMM(tid: i32, gCol: i32, valCol: i32, lo: usize, hi: usize, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut ok: &mut bool) {
+func tblGroupAggRange256NoMMIn(state: &TableEngine, tid: i32, gCol: i32, valCol: i32, lo: usize, hi: usize, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut ok: &mut bool) {
     let t = tid as u8
     let gBit = 1u32 << (gCol as u32)
     let hasVal = valCol >= 0
@@ -1694,33 +1730,33 @@ func tblGroupAggRange256NoMM(tid: i32, gCol: i32, valCol: i32, lo: usize, hi: us
     }
     let gOff = gCol as usize
     for r in lo..hi {
-        if !g_tbl.row_used[r] || g_tbl.row_tbl[r] != t { continue }
-        if (g_tbl.nulls[r] & gBit) != 0 || (g_tbl.decoded[r] & gBit) == 0 {
+        if !state.table.row_used[r] || state.table.row_tbl[r] != t { continue }
+        if (state.table.nulls[r] & gBit) != 0 || (state.table.decoded[r] & gBit) == 0 {
             ok[0] = false
             return
         }
-        let gv = g_tbl.row_number[r * 4 + gOff]
+        let gv = state.table.row_number[r * 4 + gOff]
         if gv < 0 || gv >= 256 {
             ok[0] = false
             return
         }
         let g = gv as usize
         cnt[g] += 1
-        if hasVal && (g_tbl.nulls[r] & vBit) == 0 {
-            if (g_tbl.decoded[r] & vBit) == 0 {
+        if hasVal && (state.table.nulls[r] & vBit) == 0 {
+            if (state.table.decoded[r] & vBit) == 0 {
                 ok[0] = false
                 return
             }
             vcnt[g] += 1
-            sum[g] += g_tbl.row_number[r * 4 + vOff]
+            sum[g] += state.table.row_number[r * 4 + vOff]
         }
     }
 }
 
 // Direct-storage 4-way parallel GROUP BY for cached INT group keys in 0..255.
 // Returns false on NULL group key, uncached integer, or key outside 0..255.
-func TblGroupAggDirect256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool) -> bool {
-    if !tbl_valid(tid) || gCol < 0 || gCol >= 4 || valCol >= 4 { return false }
+func TblGroupAggDirect256In(state: &mut TableEngine, tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool) -> bool {
+    if !tbl_validIn(state, tid) || gCol < 0 || gCol >= 4 || valCol >= 4 { return false }
     if cnt.len < 256 || vcnt.len < 256 || sum.len < 256 || mn.len < 256 || mx.len < 256 || has.len < 256 { return false }
     for g in 0..256 {
         cnt[g] = 0
@@ -1730,15 +1766,15 @@ func TblGroupAggDirect256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mu
         mx[g] = 0
         has[g] = false
     }
-    let lo = TblRowLo(tid)
-    let hi = TblRowHi(tid)
+    let lo = TblRowLoIn(state, tid)
+    let hi = TblRowHiIn(state, tid)
     if hi <= lo { return true }
     if hi - lo < 32768 {
         var ok: bool = true
         if needMinMax {
-            tblGroupAggRange256(tid, gCol, valCol, true, lo, hi, cnt, vcnt, sum, mn, mx, has, &mut ok)
+            tblGroupAggRange256In(state, tid, gCol, valCol, true, lo, hi, cnt, vcnt, sum, mn, mx, has, &mut ok)
         } else {
-            tblGroupAggRange256NoMM(tid, gCol, valCol, lo, hi, cnt, vcnt, sum, &mut ok)
+            tblGroupAggRange256NoMMIn(state, tid, gCol, valCol, lo, hi, cnt, vcnt, sum, &mut ok)
         }
         return ok
     }
@@ -1752,10 +1788,10 @@ func TblGroupAggDirect256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mu
         var c2: [256]i64; var vc2: [256]i64; var s2: [256]i64; var ok2: bool = true
         var c3: [256]i64; var vc3: [256]i64; var s3: [256]i64; var ok3: bool = true
         par {
-            tblGroupAggRange256NoMM(tid, gCol, valCol, lo, m1, c0[..], vc0[..], s0[..], &mut ok0)
-            tblGroupAggRange256NoMM(tid, gCol, valCol, m1, m2, c1[..], vc1[..], s1[..], &mut ok1)
-            tblGroupAggRange256NoMM(tid, gCol, valCol, m2, m3, c2[..], vc2[..], s2[..], &mut ok2)
-            tblGroupAggRange256NoMM(tid, gCol, valCol, m3, hi, c3[..], vc3[..], s3[..], &mut ok3)
+            tblGroupAggRange256NoMMIn(state, tid, gCol, valCol, lo, m1, c0[..], vc0[..], s0[..], &mut ok0)
+            tblGroupAggRange256NoMMIn(state, tid, gCol, valCol, m1, m2, c1[..], vc1[..], s1[..], &mut ok1)
+            tblGroupAggRange256NoMMIn(state, tid, gCol, valCol, m2, m3, c2[..], vc2[..], s2[..], &mut ok2)
+            tblGroupAggRange256NoMMIn(state, tid, gCol, valCol, m3, hi, c3[..], vc3[..], s3[..], &mut ok3)
         }
         if !ok0 || !ok1 || !ok2 || !ok3 { return false }
         for g in 0..256 {
@@ -1766,17 +1802,282 @@ func TblGroupAggDirect256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mu
         return true
     }
     var ok: bool = true
-    tblGroupAggRange256(tid, gCol, valCol, true, lo, hi, cnt, vcnt, sum, mn, mx, has, &mut ok)
+    tblGroupAggRange256In(state, tid, gCol, valCol, true, lo, hi, cnt, vcnt, sum, mn, mx, has, &mut ok)
     return ok
 }
 
-func TblScan(tid: i32, mut rows: []mut u32) -> usize {
+func TblScanIn(state: &mut TableEngine, tid: i32, mut rows: []mut u32) -> usize {
     var n: usize = 0
-    let lo = TblRowLo(tid)
-    let hi = TblRowHi(tid)
+    let lo = TblRowLoIn(state, tid)
+    let hi = TblRowHiIn(state, tid)
     for r in lo..hi {
         if n == rows.len { break }
-        if tbl_live(r, tid) { rows[n] = r as u32; n = n + 1 }
+        if tbl_liveIn(state, r, tid) { rows[n] = r as u32; n = n + 1 }
     }
     return n
+}
+
+// Standalone callers continue to use the default instance.
+func TblMemberBegin() {
+    TblMemberBeginIn(&mut defaultTables, standaloneMemberUndo[..])
+}
+
+func TblMemberCommit() {
+    TblMemberCommitIn(&mut defaultTables)
+}
+
+func TblMemberRollback() -> bool {
+    return TblMemberRollbackIn(&mut defaultTables)
+}
+
+func TblReset() {
+    TblResetIn(&mut defaultTables)
+}
+
+func TblCount() -> u32 {
+    return TblCountIn(&mut defaultTables)
+}
+
+func TblRowLo(tid: i32) -> usize {
+    return TblRowLoIn(&mut defaultTables, tid)
+}
+
+func TblRowHi(tid: i32) -> usize {
+    return TblRowHiIn(&mut defaultTables, tid)
+}
+
+func TblRowCount(tid: i32) -> u32 {
+    return TblRowCountIn(&mut defaultTables, tid)
+}
+
+func TblTableName(tid: i32) -> []u8 {
+    return TblTableNameIn(&mut defaultTables, tid)
+}
+
+func TblFind(name: []u8) -> i32 {
+    return TblFindIn(&mut defaultTables, name)
+}
+
+func TblCreate(name: []u8, if_not_exists: bool) -> i32 {
+    return TblCreateIn(&mut defaultTables, name, if_not_exists)
+}
+
+func TblFindCol(tid: i32, col_name: []u8) -> i32 {
+    return TblFindColIn(&mut defaultTables, tid, col_name)
+}
+
+func TblAddCol(tid: i32, col_name: []u8, col_type: u8, is_pk: bool) -> i32 {
+    return TblAddColIn(&mut defaultTables, tid, col_name, col_type, is_pk)
+}
+
+func TblRequire(tid: i32, cid: i32, primary: bool) -> bool {
+    return TblRequireIn(&mut defaultTables, tid, cid, primary)
+}
+
+func TblRequired(tid: i32, cid: i32) -> bool {
+    return TblRequiredIn(&mut defaultTables, tid, cid)
+}
+
+func TblIsNull(row: i32, cid: i32) -> bool {
+    return TblIsNullIn(&mut defaultTables, row, cid)
+}
+
+func TblSetNull(row: i32, cid: i32) -> i32 {
+    return TblSetNullIn(&mut defaultTables, row, cid)
+}
+
+func TblSelectNull(tid: i32, cid: i32, negated: bool, mut out: []mut u32) -> u32 {
+    return TblSelectNullIn(&mut defaultTables, tid, cid, negated, out)
+}
+
+func TblColPgOid(tid: i32, cid: i32) -> u32 {
+    return TblColPgOidIn(&mut defaultTables, tid, cid)
+}
+
+func TblFindIndex(tid: i32, cid: i32) -> i32 {
+    return TblFindIndexIn(&mut defaultTables, tid, cid)
+}
+
+func TblCreateIndex(idx_name: []u8, tid: i32, cid: i32, if_not_exists: bool) -> i32 {
+    return TblCreateIndexIn(&mut defaultTables, idx_name, tid, cid, if_not_exists)
+}
+
+func IdxLookup(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
+    return IdxLookupIn(&mut defaultTables, iid, val, out_rows)
+}
+
+func TblDeleteRow(r: usize) {
+    TblDeleteRowIn(&mut defaultTables, r)
+}
+
+func TblSavepoint() {
+    TblSavepointIn(&mut defaultTables, standaloneUndo[..])
+}
+
+func TblReleaseHistory(lsn: u64) {
+    TblReleaseHistoryIn(&mut defaultTables, lsn)
+}
+
+func TblRelease() {
+    TblReleaseIn(&mut defaultTables)
+}
+
+func TblUndo() {
+    TblUndoIn(&mut defaultTables)
+}
+
+func TblRekey(r: usize, pk: i64) -> i32 {
+    return TblRekeyIn(&mut defaultTables, r, pk)
+}
+
+func TblInsertAuto(tid: i32) -> i32 {
+    return TblInsertAutoIn(&mut defaultTables, tid)
+}
+
+func TblInsert(tid: i32, pk: i64) -> i32 {
+    return TblInsertIn(&mut defaultTables, tid, pk)
+}
+
+func TblFindIntTree(tid: i32, cid: i32) -> i32 {
+    return TblFindIntTreeIn(&mut defaultTables, tid, cid)
+}
+
+func TblSelectOrderedLimit(tid: i32, cid: i32, desc: bool, skip: usize, limit: usize, mut out: []mut u32) -> i32 {
+    return TblSelectOrderedLimitIn(&mut defaultTables, tid, cid, desc, skip, limit, out)
+}
+
+func TblCountIntRange(tid: i32, cid: i32, low: i64, openLow: bool, high: i64, openHigh: bool) -> i64 {
+    return TblCountIntRangeIn(&mut defaultTables, tid, cid, low, openLow, high, openHigh)
+}
+
+func TblSelectIntRange(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
+    return TblSelectIntRangeIn(&mut defaultTables, tid, cid, low, high, openLow, openHigh, out)
+}
+
+func TblCompareInt(a: i32, b: i32, col: i32) -> i32 {
+    return TblCompareIntIn(&mut defaultTables, a, b, col)
+}
+
+func TblCompareText(a: i32, b: i32, col: i32) -> i32 {
+    return TblCompareTextIn(&mut defaultTables, a, b, col)
+}
+
+func TblSetCell(row: i32, cid: i32, val: []u8) -> i32 {
+    return TblSetCellIn(&mut defaultTables, row, cid, val)
+}
+
+func TblSetRowInline(row: i32, tid: i32, ncols: usize, valsBuf: []u8, offs: []usize, lens: []usize, ints: []i64, isNull: []bool) -> i32 {
+    return TblSetRowInlineIn(&mut defaultTables, row, tid, ncols, valsBuf, offs, lens, ints, isNull)
+}
+
+func TblCellView(row: i32, cid: i32) -> []u8 {
+    return TblCellViewIn(&mut defaultTables, row, cid)
+}
+
+func TblGetCell(row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    return TblGetCellIn(&mut defaultTables, row, cid, dst)
+}
+
+func TblLookupPKReadOnly(tid: i32, pk: i64) -> i32 {
+    return TblLookupPKReadOnlyIn(&mut defaultTables, tid, pk)
+}
+
+func TblFindReadOnly(name: []u8) -> i32 {
+    return TblFindReadOnlyIn(&mut defaultTables, name)
+}
+
+func TblFindColReadOnly(tid: i32, col_name: []u8) -> i32 {
+    return TblFindColReadOnlyIn(&mut defaultTables, tid, col_name)
+}
+
+func TblFindIndexReadOnly(tid: i32, cid: i32) -> i32 {
+    return TblFindIndexReadOnlyIn(&mut defaultTables, tid, cid)
+}
+
+func IdxLookupReadOnly(iid: i32, val: []u8, mut out_rows: []mut u32) -> u32 {
+    return IdxLookupReadOnlyIn(&mut defaultTables, iid, val, out_rows)
+}
+
+func TblGetCellReadOnly(row: i32, cid: i32, mut dst: []mut u8) -> usize {
+    return TblGetCellReadOnlyIn(&mut defaultTables, row, cid, dst)
+}
+
+func TblLastUsedIndex() -> bool {
+    return TblLastUsedIndexIn(&mut defaultTables)
+}
+
+func TblLimit() -> usize {
+    return TblLimitIn(&mut defaultTables)
+}
+
+func TblRowLive(r: usize, tid: i32) -> bool {
+    return TblRowLiveIn(&mut defaultTables, r, tid)
+}
+
+func TblIntCached(r: usize, cid: i32) -> bool {
+    return TblIntCachedIn(&mut defaultTables, r, cid)
+}
+
+func TblFastInt(r: usize, cid: i32) -> i64 {
+    return TblFastIntIn(&mut defaultTables, r, cid)
+}
+
+func TblSelectIntRangeReadOnly(tid: i32, cid: i32, low: i64, high: i64, openLow: bool, openHigh: bool, mut out: []mut u32) -> i32 {
+    return TblSelectIntRangeReadOnlyIn(&mut defaultTables, tid, cid, low, high, openLow, openHigh, out)
+}
+
+func TblSelectEq(tid: i32, where_cid: i32, where_val: []u8, mut out_rows: []mut u32) -> u32 {
+    return TblSelectEqIn(&mut defaultTables, tid, where_cid, where_val, out_rows)
+}
+
+func TblUpdateWhere(tid: i32, where_cid: i32, where_val: []u8, set_cid: i32, set_val: []u8) -> i32 {
+    return TblUpdateWhereIn(&mut defaultTables, standaloneUndo[..], tid, where_cid, where_val, set_cid, set_val)
+}
+
+func TblDeleteWhere(tid: i32, where_cid: i32, where_val: []u8) -> i32 {
+    return TblDeleteWhereIn(&mut defaultTables, tid, where_cid, where_val)
+}
+
+func TblSelectJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32, is_left_join: bool, mut out_left: []mut u32, mut out_right: []mut i32) -> u32 {
+    return TblSelectJoinIn(&mut defaultTables, left_tid, left_cid, right_tid, right_cid, is_left_join, out_left, out_right)
+}
+
+func TblExplain(tid: i32, where_cid: i32, mut out: []mut u8) -> usize {
+    return TblExplainIn(&mut defaultTables, tid, where_cid, out)
+}
+
+func TblExplainJoin(left_tid: i32, left_cid: i32, right_tid: i32, right_cid: i32, is_left_join: bool, mut out: []mut u8) -> usize {
+    return TblExplainJoinIn(&mut defaultTables, left_tid, left_cid, right_tid, right_cid, is_left_join, out)
+}
+
+func TblSnapshotEncode(mut dst: []mut u8) -> usize {
+    return TblSnapshotEncodeIn(&mut defaultTables, dst)
+}
+
+func TblSnapshotDecode(src: []u8) -> i32 {
+    return TblSnapshotDecodeIn(&mut defaultTables, src)
+}
+
+func TblColumnName(tid: i32, cid: i32) -> []u8 {
+    return TblColumnNameIn(&mut defaultTables, tid, cid)
+}
+
+func TblPrimaryColumn(tid: i32) -> i32 {
+    return TblPrimaryColumnIn(&mut defaultTables, tid)
+}
+
+func TblColIndexed(tid: i32, cid: i32) -> bool {
+    return TblColIndexedIn(&mut defaultTables, tid, cid)
+}
+
+func TblAddIntCellFast(row: i32, cid: i32, delta: i64) -> i32 {
+    return TblAddIntCellFastIn(&mut defaultTables, row, cid, delta)
+}
+
+func TblGroupAggDirect256(tid: i32, gCol: i32, valCol: i32, needMinMax: bool, mut cnt: []mut i64, mut vcnt: []mut i64, mut sum: []mut i64, mut mn: []mut i64, mut mx: []mut i64, mut has: []mut bool) -> bool {
+    return TblGroupAggDirect256In(&mut defaultTables, tid, gCol, valCol, needMinMax, cnt, vcnt, sum, mn, mx, has)
+}
+
+func TblScan(tid: i32, mut rows: []mut u32) -> usize {
+    return TblScanIn(&mut defaultTables, tid, rows)
 }

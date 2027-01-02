@@ -76,7 +76,7 @@ func testStageSupersededAt64Segs(dir: str) -> void ! (SearchErr | Errno) uses /f
     // Replace durable doc 20 in active memory (unflushed!).
     assert(SearchIndexDoc(20, b"segdoc_20 new_unflushed_replacement_beta") >= 0)
     // Run the disk-only compaction step that SearchFlush() runs at seg_count == 64.
-    searchCompactDiskOnly()?
+    g_srch.searchCompactDiskOnly()?
     assert(SearchSegmentCount() == 1)
 }
 
@@ -107,7 +107,7 @@ func testVerifyNewReplacementAndZeroTombs(dir: str) -> void ! (SearchErr | Errno
     assert(SearchBm25(b"new_unflushed_replacement_beta", 10, ids[..], scores[..]) == 1 && ids[0] == 20)
     // Verify obsolete tombstone was pruned from manifest.dsm (header 16 + 1 seg 4 + tombs_cnt 4 + crc 4 = 28 B).
     var mp: [600]u8
-    let ml = segPath(mp[..], b"manifest.dsm")
+    let ml = g_srch.segPath(mp[..], b"manifest.dsm")
     let fd = fs.open_ro(mp[0..ml].as_str())?
     defer fs.close(fd)
     assert(fs.fsize(fd)? == 28)
@@ -204,7 +204,7 @@ func testWrite16500Tombstones(dir: str) -> void ! (SearchErr | Errno) uses /fs:r
     }
     SearchCompact()?
     var mp: [600]u8
-    let ml = segPath(mp[..], b"manifest.dsm")
+    let ml = g_srch.segPath(mp[..], b"manifest.dsm")
     let fd = fs.open_ro(mp[0..ml].as_str())?
     defer fs.close(fd)
     // 0 tombstones serialized -> manifest is exactly 28 bytes (well under 65536 B!).

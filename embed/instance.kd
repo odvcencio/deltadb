@@ -1,0 +1,199 @@
+// The first owner uses the engines also available to standalone callers.
+// A second owner has separate row pages, undo logs, indexes, search mappings,
+// vector data and checkpoint buffers. The native compiler currently permits
+// 1.5 GiB of package data. Two full engines fit in that budget.
+pkg embed
+
+import (
+    std.text
+    deltadb.storage
+    deltadb.search
+    deltadb.vector
+)
+
+const MAX_DATABASES: usize = 2
+
+struct Engine {
+    tables: storage.TableEngine,
+    docs: search.SearchStore,
+    vectors: vector.VecStorage,
+    snap: [8388608]u8,
+}
+
+struct Owner {
+    taken: bool,
+    dir: [1024]u8,
+    len: usize,
+    generation: i64,
+}
+
+var other: [1]Engine
+
+var registry: [2]Owner
+
+var registryLock: i64
+
+var epoch: i64
+
+var leases: [2]i64
+
+func (db: &Db) tables() -> &mut storage.TableEngine {
+    if db.slot == 0 {
+        return &mut storage.defaultTables
+    }
+    return &mut db.extra[0].tables
+}
+
+func (db: &Db) docs() -> &mut search.SearchStore {
+    if db.slot == 0 {
+        return &mut search.g_srch
+    }
+    return &mut db.extra[0].docs
+}
+
+func (db: &Db) vectors() -> &mut vector.VecStorage {
+    if db.slot == 0 {
+        return &mut vector.g_vec
+    }
+    return &mut db.extra[0].vectors
+}
+
+func (db: &Db) scratch() -> []mut u8 {
+    if db.slot == 0 {
+        return embSnap[..]
+    }
+    return db.extra[0].snap[..]
+}
+
+// Collapse redundant separators and "." when comparing directory names.
+// No filesystem operations occur under the registry lock.
+func dirKey(dir: []u8, mut out: []mut u8) -> usize {
+    if dir.len == 0 {
+        return 0
+    }
+    var n: usize
+    if dir[0] == 47 {
+        out[0] = 47
+        n = 1
+    }
+    var i: usize
+    while i < dir.len {
+        let start = i
+        while i < dir.len && dir[i] != 47 {
+            i += 1
+        }
+        let part = dir[start..i]
+        if text.Equal(part, b"..") {
+            return out.len + 1
+        }
+        if part.len > 0 && !text.Equal(part, b".") {
+            if n > 0 && out[n - 1] != 47 {
+                n = text.Byte(out, n, 47)
+            }
+            n = text.Put(out, n, part)
+        }
+        i += 1
+    }
+    if n == 0 {
+        return text.Byte(out, n, 46)
+    }
+    return n
+}
+
+func reserve(dir: []u8) -> Db ! EmbedErr {
+    var key: [1024]u8
+    if dir.len > 900 {
+        fail EmbedErr.BadPath
+    }
+    for b in dir {
+        if b == 0 {
+            fail EmbedErr.BadPath
+        }
+    }
+    let len = dirKey(dir, key[..])
+    if len > key.len {
+        fail EmbedErr.BadPath
+    }
+    while !atomic.cas_i64(&mut registryLock, 0, 1) {}
+    defer atomic.store_i64(&mut registryLock, 0)
+    var slot = MAX_DATABASES
+    for i in 0..MAX_DATABASES {
+        if !registry[i].taken {
+            if slot == MAX_DATABASES {
+                slot = i
+            }
+        } else if len > 0 && text.Equal(key[0..len], registry[i].dir[0..registry[i].len]) {
+            fail EmbedErr.Busy
+        }
+    }
+    if slot == MAX_DATABASES || epoch == 9223372036854775807 {
+        fail EmbedErr.Busy
+    }
+    epoch += 1
+    registry[slot].len = text.Put(registry[slot].dir[..], 0, key[0..len])
+    registry[slot].taken = true
+    registry[slot].generation = epoch
+    var db: Db
+    db.slot = slot
+    if slot == 1 {
+        db.extra = other[..]
+    }
+    db.log = changes[slot..slot + 1]
+    db.epoch = epoch
+    db.open = true
+    db.persistent = dir.len != 0
+    db.dirLen = embCopy(db.dirBuf[..], 0, dir)
+    // An opening slot cannot be read until all engines are initialized.
+    atomic.store_i64(&mut leases[slot], -db.epoch)
+    return db
+}
+
+// The positive generation is idle. Its negative is leased to a single
+// operation. Checking and borrowing in one CAS excludes stale handle copies
+// even if a close and reopen race with the operation.
+func (db: &Db) acquire() -> bool {
+    if !db.open || db.slot >= MAX_DATABASES || db.epoch <= 0 {
+        return false
+    }
+    while !atomic.cas_i64(&mut leases[db.slot], db.epoch, -db.epoch) {
+        let current = atomic.load_i64(&mut leases[db.slot])
+        if current != db.epoch && current != -db.epoch {
+            return false
+        }
+    }
+    return true
+}
+
+func (db: &Db) release() {
+    atomic.store_i64(&mut leases[db.slot], db.epoch)
+}
+
+func (db: &mut Db) retire() {
+    while !atomic.cas_i64(&mut registryLock, 0, 1) {}
+    defer atomic.store_i64(&mut registryLock, 0)
+    atomic.store_i64(&mut leases[db.slot], 0)
+    registry[db.slot].taken = false
+    db.open = false
+}
+
+func (db: &Db) IsOpen() -> bool {
+    if !db.acquire() {
+        return false
+    }
+    db.release()
+    return true
+}
+
+// Legacy handle-free calls may address only the sole default owner.
+// A caller opening two stores must choose an explicit handle.
+func soleOwner() -> Db {
+    var db: Db
+    while !atomic.cas_i64(&mut registryLock, 0, 1) {}
+    defer atomic.store_i64(&mut registryLock, 0)
+    if registry[0].taken && !registry[1].taken {
+        db.open = true
+        db.log = changes[0..1]
+        db.epoch = registry[0].generation
+    }
+    return db
+}

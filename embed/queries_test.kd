@@ -1,0 +1,142 @@
+pkg embed
+
+import (
+    std.text
+    deltadb.storage
+)
+
+test "committed key and index projections coalesce across unrelated writes, deletes and lag" uses /fs:rw {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    let tid = CreateTable(&mut db, b"orders")?
+    let status = AddCol(&mut db, tid, b"status", storage.COL_TEXT, false, false)?
+    let title = AddCol(&mut db, tid, b"title", storage.COL_TEXT, false, false)?
+    assert(db.WatchIndex(b"orders", status, b"open").err != 0)
+    let _ = CreateIndex(&mut db, b"by_status", tid, status)?
+    Checkpoint(&mut db)?
+    var handles: [3]QueryHandle
+    handles[0] = db.WatchKey(b"note")?
+    handles[1] = db.WatchRows(b"orders")?
+    handles[2] = db.WatchIndex(b"orders", status, b"open")?
+    var out: [3]QueryValue
+    db.ReadQueries(handles[..], out[..])?
+    assert(!out[0].present && out[1].data[0] == 48 && out[2].data[0] == 48)
+    let row = InsertRow(&mut db, tid, 17)?
+    SetCell(&mut db, row, status, b"open")?
+    Put(&mut db, b"note", b"first")?
+    assert(db.WatchKey(b"note").err != 0)
+    db.ReadQueries(handles[..], out[..])?
+    assert(!out[0].present && out[1].data[0] == 48 && out[2].data[0] == 48)
+    var large: [160]u8
+    for i in 0..80 {
+        Put(&mut db, b"else", large[..])?
+    }
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(text.Equal(out[0].data[0..out[0].len], b"first"))
+    assert(out[1].data[0] == 49 && out[2].data[0] == 49)
+    SetCell(&mut db, row, title, b"changed")?
+    assert(!db.log[0].queries[handles[2].index].dirty)
+    SetCell(&mut db, row, status, b"closed")?
+    assert(!db.log[0].queries[handles[1].index].dirty && db.log[0].queries[handles[2].index].dirty)
+    Put(&mut db, b"note", b"next")?
+    Put(&mut db, b"note", b"first")?
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(out[0].revision == 2 && out[1].revision == 2 && out[2].revision == 3 && out[2].data[0] == 48)
+    DeleteRow(&mut db, row as usize)
+    assert(Del(&mut db, b"note"))
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(!out[0].present && out[1].data[0] == 48 && out[2].revision == 3)
+}
+
+test "reject stale, cross-owner, over-capacity and partial subscription reads" {
+    var a = TryOpenMemory()?
+    var b = TryOpenMemory()?
+    defer Close(&mut b)
+    var h: [32]QueryHandle
+    var out: [32]QueryValue
+    for i in 0..QUERY_CAP {
+        h[i] = a.WatchKey(b"same")?
+    }
+    assert(a.WatchKey(b"extra").err != 0)
+    assert(a.ReadQueries(h[..], out[0..1]).err != 0)
+    assert(b.ReadQueries(h[..], out[..]).err != 0)
+    assert(!b.Unwatch(&h[0]) && a.Unwatch(&h[1]))
+    let next = a.WatchKey(b"other")?
+    assert(next.index == h[1].index && !a.Unwatch(&h[1]))
+    assert(a.ReadQueries(h[..], out[..]).err != 0 && out[0].revision == 0)
+    Close(&mut a)
+    var replacement = TryOpenMemory()?
+    defer Close(&mut replacement)
+    let _ = replacement.WatchKey(b"same")?
+    assert(replacement.ReadQueries(h[0..1], out[..]).err != 0)
+}
+
+test "checkpoint rejects writes racing a previously validated batch" uses /fs:rw {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    let sub = db.SubscribeCommitted()?
+    Put(&mut db, b"a", b"expected")?
+    var events: [2]Change
+    assert(db.ReadChanges(&sub, events[..])? == 1)
+    Put(&mut db, b"b", b"another")?
+    assert(db.CheckpointAt(&sub, events[0].seq).err != 0)
+    assert(db.ReadCommitted(&sub, events[..])? == 0)
+    assert(db.ReadChanges(&sub, events[..])? == 2)
+    db.CheckpointAt(&sub, events[1].seq)?
+    assert(db.ReadCommitted(&sub, events[..])? == 2)
+}
+
+test "checkpoint rejects non-kv mutations racing a validated batch" uses /fs:rw {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    let sub = db.SubscribeCommitted()?
+    var events: [2]Change
+    let tid = CreateTable(&mut db, b"docs")?
+    assert(db.ReadChanges(&sub, events[..])? == 0)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    db.CheckpointAt(&sub, sub.seq)?
+    let _cid = AddCol(&mut db, tid, b"body", storage.COL_TEXT, false, false)?
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    assert(IndexDoc(&mut db, 1, b"alpha beta") >= 0)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    assert(IndexDocChecked(&mut db, 2, b"gamma delta")? >= 0)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    assert(DeleteDoc(&mut db, 1))
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    var codes: [32]u8
+    PutVector(&mut db, 7, codes[..], 1.0f32, 1)
+    assert(db.CheckpointAt(&sub, sub.seq).err != 0)
+    Checkpoint(&mut db)?
+    db.CheckpointAt(&sub, sub.seq)?
+}
+
+test "oversized watched values bump revision conservatively across checkpoints" uses /fs:rw {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    let h = db.WatchKey(b"blob")?
+    var handles: [1]QueryHandle
+    handles[0] = h
+    var out: [1]QueryValue
+    var bigA: [160]u8
+    var bigB: [160]u8
+    for i in 0..160 {
+        bigA[i] = 65
+        bigB[i] = 66
+    }
+    Put(&mut db, b"blob", bigA[..])?
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(out[0].present && out[0].overflow && out[0].revision == 2)
+    Put(&mut db, b"blob", bigB[..])?
+    Checkpoint(&mut db)?
+    db.ReadQueries(handles[..], out[..])?
+    assert(out[0].present && out[0].overflow && out[0].revision == 3)
+}

@@ -34,178 +34,202 @@ struct HistView {
     data: [524288]u8,
 }
 
-var (
-    g_hist: HistRing
-    g_hview: HistView
-)
-
-func HistReset() {
-    g_hist.head = 0
-    g_hist.count = 0
-    g_hist.byte_pos = 0
+func HistResetIn(state: &mut TableEngine) {
+    state.history.head = 0
+    state.history.count = 0
+    state.history.byte_pos = 0
 }
 
-func HistCount() -> usize { return g_hist.count }
+func HistCountIn(state: &mut TableEngine) -> usize { return state.history.count }
 
-func HistRecordFromUndo(lsn: u64) {
-    if !undo.active || undo.count == 0 || undo.count > 256 { return }
-    for i in 0..undo.count {
-        let r = undo.rows[i] as usize
-        let slot = g_hist.head
-        g_hist.lsn[slot] = lsn
-        g_hist.row[slot] = r as u32
-        g_hist.was_live[slot] = undo.live[r]
-        if undo.live[r] {
-            g_hist.tid[slot] = undo.table[r]
-            g_hist.nulls[slot] = undo.nulls[r]
-            let sz = undo.sizes[r] as usize
-            g_hist.size[slot] = sz as u16
+func HistRecordFromUndoIn(state: &mut TableEngine, lsn: u64) {
+    if !state.undo.active || state.undo.count == 0 || state.undo.count > 256 { return }
+    for i in 0..state.undo.count {
+        let r = state.undo.rows[i] as usize
+        let slot = state.history.head
+        state.history.lsn[slot] = lsn
+        state.history.row[slot] = r as u32
+        state.history.was_live[slot] = state.undo.live[r]
+        if state.undo.live[r] {
+            state.history.tid[slot] = state.undo.table[r]
+            state.history.nulls[slot] = state.undo.nulls[r]
+            let sz = state.undo.sizes[r] as usize
+            state.history.size[slot] = sz as u16
             if sz > 0 && sz <= HIST_BYTES {
-                if g_hist.byte_pos + sz > HIST_BYTES { g_hist.byte_pos = 0 }
-                let at = undo.offsets[r] as usize
-                tbl_copy(g_hist.data, g_hist.byte_pos, undo.values[at..at + sz])
-                g_hist.off[slot] = g_hist.byte_pos as u32
-                g_hist.byte_pos += sz
+                if state.history.byte_pos + sz > HIST_BYTES { state.history.byte_pos = 0 }
+                let at = state.undo.offsets[r] as usize
+                tbl_copy(state.history.data, state.history.byte_pos, state.undo.values[at..at + sz])
+                state.history.off[slot] = state.history.byte_pos as u32
+                state.history.byte_pos += sz
             } else {
-                g_hist.off[slot] = 0
-                g_hist.size[slot] = 0
+                state.history.off[slot] = 0
+                state.history.size[slot] = 0
             }
         } else {
-            g_hist.tid[slot] = g_tbl.row_tbl[r]
-            g_hist.nulls[slot] = 0
-            g_hist.off[slot] = 0
-            g_hist.size[slot] = 0
+            state.history.tid[slot] = state.table.row_tbl[r]
+            state.history.nulls[slot] = 0
+            state.history.off[slot] = 0
+            state.history.size[slot] = 0
         }
-        g_hist.head = (g_hist.head + 1) & (HIST_CAP - 1)
-        if g_hist.count < HIST_CAP { g_hist.count += 1 }
+        state.history.head = (state.history.head + 1) & (HIST_CAP - 1)
+        if state.history.count < HIST_CAP { state.history.count += 1 }
     }
 }
 
-func histViewFind(r: u32) -> i32 {
-    for i in 0..g_hview.count {
-        if g_hview.row[i] == r { return i as i32 }
+func histViewFindIn(state: &mut TableEngine, r: u32) -> i32 {
+    for i in 0..state.view.count {
+        if state.view.row[i] == r { return i as i32 }
     }
     return -1
 }
 
 // Reconstruct all live rows of table `tid` as of `targetLsn`.
 // Returns number of live rows in g_hview, or -1 if capacity exceeded.
-func HistReconstruct(tid: i32, targetLsn: u64) -> i32 {
-    if !tbl_valid(tid) { return -1 }
-    g_hview.count = 0
-    g_hview.byte_used = 0
-    for r in 0..g_tbl.limit {
-        if tbl_live(r, tid) {
-            if g_hview.count >= HIST_VIEW_ROWS { return -1 }
-            let sz = pages.sizes[r] as usize
-            if g_hview.byte_used + sz > HIST_VIEW_BYTES { return -1 }
-            let i = g_hview.count
-            g_hview.row[i] = r as u32
-            g_hview.live[i] = true
-            g_hview.nulls[i] = g_tbl.nulls[r]
-            g_hview.size[i] = sz as u16
-            g_hview.off[i] = g_hview.byte_used as u32
+func HistReconstructIn(state: &mut TableEngine, tid: i32, targetLsn: u64) -> i32 {
+    if !tbl_validIn(state, tid) { return -1 }
+    state.view.count = 0
+    state.view.byte_used = 0
+    for r in 0..state.table.limit {
+        if tbl_liveIn(state, r, tid) {
+            if state.view.count >= HIST_VIEW_ROWS { return -1 }
+            let sz = state.pages.sizes[r] as usize
+            if state.view.byte_used + sz > HIST_VIEW_BYTES { return -1 }
+            let i = state.view.count
+            state.view.row[i] = r as u32
+            state.view.live[i] = true
+            state.view.nulls[i] = state.table.nulls[r]
+            state.view.size[i] = sz as u16
+            state.view.off[i] = state.view.byte_used as u32
             if sz > 0 {
-                let at = rowOffset(r)
-                tbl_copy(g_hview.data, g_hview.byte_used, pages.data[at..at + sz])
-                g_hview.byte_used += sz
+                let at = rowOffsetIn(state, r)
+                tbl_copy(state.view.data, state.view.byte_used, state.pages.data[at..at + sz])
+                state.view.byte_used += sz
             }
-            g_hview.count += 1
+            state.view.count += 1
         }
     }
     // Walk committed history newest -> oldest, reverting entries with lsn > targetLsn.
     var seen: usize = 0
-    var pos = g_hist.head
-    while seen < g_hist.count {
+    var pos = state.history.head
+    while seen < state.history.count {
         if pos == 0 { pos = HIST_CAP - 1 }
         else { pos -= 1 }
         seen += 1
-        if g_hist.lsn[pos] <= targetLsn { break }
-        if g_hist.tid[pos] != (tid as u8) { continue }
-        let r = g_hist.row[pos]
-        let vi = histViewFind(r)
-        if g_hist.was_live[pos] {
-            let sz = g_hist.size[pos] as usize
-            if g_hview.byte_used + sz > HIST_VIEW_BYTES { return -1 }
+        if state.history.lsn[pos] <= targetLsn { break }
+        if state.history.tid[pos] != (tid as u8) { continue }
+        let r = state.history.row[pos]
+        let vi = histViewFindIn(state, r)
+        if state.history.was_live[pos] {
+            let sz = state.history.size[pos] as usize
+            if state.view.byte_used + sz > HIST_VIEW_BYTES { return -1 }
             var idx = vi
             if idx < 0 {
-                if g_hview.count >= HIST_VIEW_ROWS { return -1 }
-                idx = g_hview.count as i32
-                g_hview.row[idx] = r
-                g_hview.count += 1
+                if state.view.count >= HIST_VIEW_ROWS { return -1 }
+                idx = state.view.count as i32
+                state.view.row[idx] = r
+                state.view.count += 1
             }
-            g_hview.live[idx] = true
-            g_hview.nulls[idx] = g_hist.nulls[pos]
-            g_hview.size[idx] = sz as u16
-            g_hview.off[idx] = g_hview.byte_used as u32
+            state.view.live[idx] = true
+            state.view.nulls[idx] = state.history.nulls[pos]
+            state.view.size[idx] = sz as u16
+            state.view.off[idx] = state.view.byte_used as u32
             if sz > 0 {
-                let src = g_hist.off[pos] as usize
-                tbl_copy(g_hview.data, g_hview.byte_used, g_hist.data[src..src + sz])
-                g_hview.byte_used += sz
+                let src = state.history.off[pos] as usize
+                tbl_copy(state.view.data, state.view.byte_used, state.history.data[src..src + sz])
+                state.view.byte_used += sz
             }
         } else {
-            if vi >= 0 { g_hview.live[vi] = false }
+            if vi >= 0 { state.view.live[vi] = false }
         }
     }
     // Compact live entries.
     var live: usize = 0
-    for i in 0..g_hview.count {
-        if g_hview.live[i] {
+    for i in 0..state.view.count {
+        if state.view.live[i] {
             if live != i {
-                g_hview.row[live] = g_hview.row[i]
-                g_hview.live[live] = true
-                g_hview.nulls[live] = g_hview.nulls[i]
-                g_hview.off[live] = g_hview.off[i]
-                g_hview.size[live] = g_hview.size[i]
+                state.view.row[live] = state.view.row[i]
+                state.view.live[live] = true
+                state.view.nulls[live] = state.view.nulls[i]
+                state.view.off[live] = state.view.off[i]
+                state.view.size[live] = state.view.size[i]
             }
             live += 1
         }
     }
-    g_hview.count = live
+    state.view.count = live
     return live as i32
 }
 
-func HistViewRowId(i: usize) -> i32 {
-    if i >= g_hview.count { return -1 }
-    return g_hview.row[i] as i32
+func HistViewRowIdIn(state: &mut TableEngine, i: usize) -> i32 {
+    if i >= state.view.count { return -1 }
+    return state.view.row[i] as i32
 }
 
-func HistViewIsNull(i: usize, cid: i32) -> bool {
-    if i >= g_hview.count || cid < 0 || cid >= 32 { return true }
-    return (g_hview.nulls[i] & (1u32 << (cid as u32))) != 0
+func HistViewIsNullIn(state: &mut TableEngine, i: usize, cid: i32) -> bool {
+    if i >= state.view.count || cid < 0 || cid >= 32 { return true }
+    return (state.view.nulls[i] & (1u32 << (cid as u32))) != 0
 }
 
 // Decode cell `cid` from packed row image stored in g_hview[i].
 // Matches storage/pages.kd tbl_cell() format: sequential cells from col 0,
 // tag 255 = 9-byte blob ref (tag, u32 off, u32 len), else (u8 len, len bytes).
-func HistViewCell(i: usize, cid: i32) -> []u8 {
-    if i >= g_hview.count || cid < 0 || cid >= 32 { return b"" }
-    if HistViewIsNull(i, cid) { return b"" }
-    let base = g_hview.off[i] as usize
-    let end = base + (g_hview.size[i] as usize)
+func HistViewCellIn(state: &mut TableEngine, i: usize, cid: i32) -> []u8 {
+    if i >= state.view.count || cid < 0 || cid >= 32 { return b"" }
+    if HistViewIsNullIn(state, i, cid) { return b"" }
+    let base = state.view.off[i] as usize
+    let end = base + (state.view.size[i] as usize)
     var p = base
     for _c in 0..cid {
         if p >= end { return b"" }
-        if g_hview.data[p] == 255 { p += 9 }
-        else { p += 1 + (g_hview.data[p] as usize) }
+        if state.view.data[p] == 255 { p += 9 }
+        else { p += 1 + (state.view.data[p] as usize) }
     }
     if p >= end { return b"" }
-    if g_hview.data[p] == 255 {
+    if state.view.data[p] == 255 {
         if p + 9 > end { return b"" }
-        let boff = (g_hview.data[p + 1] as usize) |
-            ((g_hview.data[p + 2] as usize) << 8) |
-            ((g_hview.data[p + 3] as usize) << 16) |
-            ((g_hview.data[p + 4] as usize) << 24)
-        let blen = (g_hview.data[p + 5] as usize) |
-            ((g_hview.data[p + 6] as usize) << 8) |
-            ((g_hview.data[p + 7] as usize) << 16) |
-            ((g_hview.data[p + 8] as usize) << 24)
-        if boff + blen <= blobs.data.len {
-            return blobs.data[boff..boff + blen]
+        let boff = (state.view.data[p + 1] as usize) |
+            ((state.view.data[p + 2] as usize) << 8) |
+            ((state.view.data[p + 3] as usize) << 16) |
+            ((state.view.data[p + 4] as usize) << 24)
+        let blen = (state.view.data[p + 5] as usize) |
+            ((state.view.data[p + 6] as usize) << 8) |
+            ((state.view.data[p + 7] as usize) << 16) |
+            ((state.view.data[p + 8] as usize) << 24)
+        if boff + blen <= state.blobs.data.len {
+            return state.blobs.data[boff..boff + blen]
         }
         return b""
     }
-    let flen = g_hview.data[p] as usize
+    let flen = state.view.data[p] as usize
     if p + 1 + flen > end { return b"" }
-    return g_hview.data[p + 1..p + 1 + flen]
+    return state.view.data[p + 1..p + 1 + flen]
+}
+
+// Standalone callers continue to use the default instance.
+func HistReset() {
+    HistResetIn(&mut defaultTables)
+}
+
+func HistCount() -> usize {
+    return HistCountIn(&mut defaultTables)
+}
+
+func HistRecordFromUndo(lsn: u64) {
+    HistRecordFromUndoIn(&mut defaultTables, lsn)
+}
+
+func HistReconstruct(tid: i32, targetLsn: u64) -> i32 {
+    return HistReconstructIn(&mut defaultTables, tid, targetLsn)
+}
+
+func HistViewRowId(i: usize) -> i32 {
+    return HistViewRowIdIn(&mut defaultTables, i)
+}
+
+func HistViewIsNull(i: usize, cid: i32) -> bool {
+    return HistViewIsNullIn(&mut defaultTables, i, cid)
+}
+
+func HistViewCell(i: usize, cid: i32) -> []u8 {
+    return HistViewCellIn(&mut defaultTables, i, cid)
 }

@@ -1,0 +1,148 @@
+pkg embed
+
+import (
+    std.text
+    deltadb.storage
+)
+
+func ownerWrites(db: &mut Db, value: []u8) -> bool {
+    var out: [32]u8
+    for i in 0..128 {
+        if Put(db, b"same", value).err != 0 {
+            return false
+        }
+        let n = Get(db, b"same", out[..])
+        if !text.Equal(value, out[0..n]) {
+            return false
+        }
+    }
+    return true
+}
+
+test "parallel writes stay with their owner and stale handles cannot close a replacement" {
+    var a = TryOpenMemory()?
+    var b = TryOpenMemory()?
+    defer Close(&mut b)
+    assert(TryOpenMemory().err != 0)
+    var okA = false
+    var okB = false
+    par {
+        okA = ownerWrites(&mut a, b"one")
+        okB = ownerWrites(&mut b, b"two")
+    }
+    assert(okA && okB)
+    var stale = a
+    let old = a.Subscribe()?
+    Close(&mut a)
+    var c = TryOpenMemory()?
+    defer Close(&mut c)
+    var out: [32]u8
+    assert(c.Read(b"same", out[..]).err != 0)
+    assert(Put(&mut stale, b"same", b"stale").err != 0)
+    Close(&mut stale)
+    assert(!stale.IsOpen() && c.IsOpen())
+    var events: [1]Change
+    assert(c.ReadChanges(&old, events[..]).err != 0)
+    assert(Get(&b, b"same", out[..]) == 3 && text.Equal(out[0..3], b"two"))
+}
+
+test "row pages, search and vector rankings are handle scoped" {
+    var a = TryOpenMemory()?
+    defer Close(&mut a)
+    var b = TryOpenMemory()?
+    defer Close(&mut b)
+    let start = b.Subscribe()?
+    let ta = CreateTable(&mut a, b"users")?
+    let tb = CreateTable(&mut b, b"users")?
+    assert(ta == tb)
+    let ca = AddCol(&mut a, ta, b"name", storage.COL_TEXT, false, false)?
+    let cb = AddCol(&mut b, tb, b"name", storage.COL_TEXT, false, false)?
+    let ra = InsertRow(&mut a, ta, 7)?
+    let rb = InsertRow(&mut b, tb, 7)?
+    SetCell(&mut a, ra, ca, b"alice")?
+    SetCell(&mut b, rb, cb, b"bob")?
+    var out: [32]u8
+    assert(a.GetCell(ta, ra, ca, out[..]) == 5 && text.Equal(out[0..5], b"alice"))
+    assert(b.GetCell(tb, rb, cb, out[..]) == 3 && text.Equal(out[0..3], b"bob"))
+    assert(GetCell(ta, ra, ca, out[..]) == 0)
+    var entries: [4]Change
+    assert(b.ReadChanges(&start, entries[..])? == 2)
+    assert(entries[1].kind == CHANGE_ROW && entries[1].column == cb)
+    assert(text.Equal(entries[1].source[0..entries[1].sourceLen], b"users"))
+    assert(IndexDocChecked(&mut a, 1, b"red stone")? >= 0)
+    assert(IndexDocChecked(&mut b, 1, b"blue sky")? >= 0)
+    var ids: [4]u64
+    var scores: [4]f32
+    assert(a.Search(b"red", 4, ids[..], scores[..]) == 1)
+    assert(b.Search(b"red", 4, ids[..], scores[..]) == 0)
+    assert(b.Search(b"blue", 4, ids[..], scores[..]) == 1)
+    assert(Search(b"blue", 4, ids[..], scores[..]) == 0)
+    var codes: [32]u8
+    var lut: [512]f32
+    var ranked: [4]u32
+    PutVector(&mut a, 1, codes[..], 1.0f32, 1)
+    PutVector(&mut b, 2, codes[..], 1.0f32, 1)
+    assert(a.SearchVector(lut[..], 0, ranked[..], scores[..]) == 1 && ranked[0] == 1)
+    assert(b.SearchVector(lut[..], 0, ranked[..], scores[..]) == 1 && ranked[0] == 2)
+}
+
+test "change batches are retryable, report lag and reject other owners" {
+    var a = TryOpenMemory()?
+    defer Close(&mut a)
+    var b = TryOpenMemory()?
+    defer Close(&mut b)
+    var cursor = a.Subscribe()?
+    var events: [3]Change
+    assert(!Del(&mut a, b"missing"))
+    Put(&mut a, b"empty", b"")?
+    var buf: [1]u8
+    assert(a.Read(b"empty", buf[..])? == 0)
+    Put(&mut a, b"k", b"new")?
+    assert(a.Read(b"k", buf[..]).err != 0)
+    assert(Del(&mut a, b"k"))
+    assert(b.ReadChanges(&cursor, events[..]).err != 0)
+    assert(a.ReadChanges(&cursor, events[..])? == 3)
+    assert(a.CheckpointSince(&cursor, events[0..2]).err != 0)
+    assert(a.CheckpointSince(&cursor, events[..])? == 3)
+    assert(events[0].seq == 1 && events[0].kind == CHANGE_SET)
+    assert(text.Equal(events[1].value[0..events[1].valueLen], b"new"))
+    assert(events[2].kind == CHANGE_DEL)
+    assert(a.ReadChanges(&cursor, events[..])? == 3)
+    cursor.seq = events[2].seq
+    assert(a.ReadChanges(&cursor, events[..])? == 0)
+    for i in 0..65 {
+        Put(&mut a, b"k", b"new")?
+    }
+    assert(a.ReadChanges(&cursor, events[..]).err != 0)
+}
+
+test "checkpoint fanout shares one visibility boundary and detects pending overwrites" {
+    var db = TryOpenMemory()?
+    defer Close(&mut db)
+    var first = db.SubscribeCommitted()?
+    Put(&mut db, b"name", b"one")?
+    var second = db.SubscribeCommitted()?
+    var events: [64]Change
+    assert(db.ReadCommitted(&first, events[..])? == 0)
+    Put(&mut db, b"name", b"two")?
+    Checkpoint(&mut db)?
+    assert(db.ReadCommitted(&first, events[0..1]).err != 0)
+    assert(db.ReadCommitted(&first, events[..])? == 2)
+    first.seq = events[1].seq
+    assert(db.ReadCommitted(&first, events[..])? == 0)
+    assert(db.ReadCommitted(&second, events[..])? == 2)
+    second.seq = events[1].seq
+    for i in 0..64 {
+        Put(&mut db, b"name", b"changed")?
+    }
+    assert(db.ReadCommitted(&first, events[..])? == 0)
+    Checkpoint(&mut db)?
+    assert(db.ReadCommitted(&first, events[..])? == 64)
+    first.seq = events[63].seq
+    Put(&mut db, b"name", b"pending")?
+    assert(db.ReadCommitted(&second, events[..]).err != 0)
+    assert(db.ReadCommitted(&first, events[..])? == 0)
+    Checkpoint(&mut db)?
+    assert(db.ReadCommitted(&first, events[..])? == 1)
+    assert(text.Equal(events[0].value[0..events[0].valueLen], b"pending"))
+}

@@ -160,6 +160,7 @@ check main.publishThrough lock
 args storage.RaftLearn known,matched,index
 args storage.RaftSaveCommit index
 args main.markCommitted index
+args main.notifyWal index,recipients
 0 let.index=min(known,matched) 6
 6 guard.storage.RaftLearn 1
 1 yes.index<=db.commit_lsn 7
@@ -169,7 +170,8 @@ args main.markCommitted index
 2 ok.storage.WalReadSeq 3
 3 ok.main.applyCertified 2
 2 call.main.markCommitted 4
-4 return 4
+4 call.main.notifyWal 5
+5 return 5
 
 check main.markCommitted
 0 set.db.commit_lsn=index 1
@@ -331,7 +333,8 @@ args storage.WalAppendDurable kind,db.term,payload
 0 ok.storage.WalAppendDurable 1
 1 let.seq=storage.WalAppendDurable(kind,db.term,payload)? 2
 2 yes.peerCount==0 3
-3 call.main.markCommitted(seq) 4
+3 call.main.markCommitted(seq) 6
+6 call.main.notifyWal(seq,walInterest(kind,payload)) 4
 2 not.peerCount==0 4
 4 ok.main.refreshLog 5
 5 return 5
@@ -533,9 +536,9 @@ args storage.WalFrameFits size,payload,remaining,disk.frame.len
 
 # The table header, null marker, cell length and final checksum all use
 # one writer. Check its arguments in each phase, including the payload offset.
-check storage.TblSnapshotEncode
-args storage.TblIsNull rasi32,casi32
-args storage.tbl_cell r,c
+check storage.TblSnapshotEncodeIn
+args storage.TblIsNullIn state,rasi32,casi32
+args storage.tbl_cellIn state,r,c
 args storage.tbl_copy dst,off+4,val
 0 call.wire.WirePutU32LE(dst,0,0x31534254) 1
 1 set.version=3 1
@@ -543,12 +546,12 @@ args storage.tbl_copy dst,off+4,val
 11 call.wire.WirePutU16LE(dst,off,rasu16) 2
 11 return 11
 1 call.wire.WirePutU16LE(dst,off,rasu16) 2
-2 call.wire.WirePutU64LE(dst,off+3,g_tbl.row_pk[r]asu64) 1
-1 call.storage.TblIsNull 3
+2 call.wire.WirePutU64LE(dst,off+3,state.table.row_pk[r]asu64) 1
+1 call.storage.TblIsNullIn 3
 3 set.version=3 4
 4 call.wire.WirePutU32LE(dst,off,0xffffffff) 1
-3 call.storage.tbl_cell 5
-5 let.val=tbl_cell(r,c) 6
+3 call.storage.tbl_cellIn 5
+5 let.val=tbl_cellIn(state,r,c) 6
 6 call.wire.WirePutU32LE(dst,off,val.lenasu32) 7
 7 call.storage.tbl_copy 1
 1 set.version=4 12
@@ -563,18 +566,18 @@ args storage.tbl_copy dst,off+4,val
 10 return 10
 
 # Preflight the entire snapshot before detaching a live table.
-check storage.TblSnapshotDecode
-0 guard.storage.tbl_restore 1
-1 call.storage.TblReset 2
-2 guard.storage.tbl_restore 3
-3 call.storage.tbl_free_list 4
+check storage.TblSnapshotDecodeIn
+0 guard.storage.tbl_restoreIn 1
+1 call.storage.TblResetIn 2
+2 guard.storage.tbl_restoreIn 3
+3 call.storage.tbl_free_listIn 4
 0 return 0
 2 return 2
 4 return 4
 
-check storage.tbl_restore
+check storage.tbl_restoreIn
 args storage.TableCellFrame ver,required[t*32+c],size,max_val,src.len-off
-args storage.TblSetCell rasi32,casi32,value
+args storage.TblSetCellIn state,rasi32,casi32,value
 0 set.off=end 0
 0 set.off=next 0
 0 set.off=off+11 0
@@ -586,7 +589,7 @@ args storage.TblSetCell rasi32,casi32,value
 1 yes.size==4294967295 0
 1 not.size==4294967295 2
 2 let.value=src[off..off+size] 3
-3 call.storage.TblSetCell 4
+3 call.storage.TblSetCellIn 4
 3 set.off=off+size 0
 4 set.off=off+size 0
 0 return 0
@@ -610,7 +613,7 @@ args main.field out,p,sqlCell[0..size]
 5 return 5
 
 # Resolve and validate the full filter before choosing a candidate set.
-check storage.TblSelectIntRange
+check storage.TblSelectIntRangeIn
 args storage.SqlRangeHit missing,v<low,v==low,v>high,v==high,openLow,openHigh
 0 call.storage.SqlRangeHit 1
 1 let.hit=SqlRangeHit(missing,v<low,v==low,v>high,v==high,openLow,openHigh) 2
@@ -740,69 +743,69 @@ args storage.TblSelectEq tid,cid,val,queryRows
 1 return 1
 2 return 2
 
-check storage.TblSetNull
-args storage.tbl_reindex rowasusize,cid,true
-args storage.rememberRow rowasusize
-0 call.storage.rememberRow 1
-1 call.storage.tbl_reindex 2
+check storage.TblSetNullIn
+args storage.tbl_reindexIn state,rowasusize,cid,true
+args storage.rememberRowIn state,rowasusize
+0 call.storage.rememberRowIn 1
+1 call.storage.tbl_reindexIn 2
 0 return 0
 2 return 2
 
-check storage.TblSetCell
-args storage.rememberRow rowasusize
-args storage.refreshNumber p,g_tbl.row_tbl[row]asi32,cid,key
-0 call.storage.rememberRow 1
-1 call.storage.tbl_reindex 2
-2 call.storage.refreshNumber 3
-3 call.storage.tbl_reindex 4
+check storage.TblSetCellIn
+args storage.rememberRowIn state,rowasusize
+args storage.refreshNumberIn state,p,state.table.row_tbl[row]asi32,cid,key
+0 call.storage.rememberRowIn 1
+1 call.storage.tbl_reindexIn 2
+2 call.storage.refreshNumberIn 3
+3 call.storage.tbl_reindexIn 4
 0 return 0
 4 return 4
 
 # Probes use the same canonical key in scans and indexes. A null on the
 # left of a join skips the equality probe, then uses the outer-row rule.
-check storage.TblSelectEq
-args storage.SqlEqualHit TblIsNull(rasi32,where_cid),false,TblEqual(tbl_cell(r,where_cidasusize),key)
-args storage.IdxLookup i,where_val,out_rows
-0 call.storage.IdxLookup 1
-0 let.key=cellKey(tid,where_cid,where_val,scratch) 2
+check storage.TblSelectEqIn
+args storage.SqlEqualHit TblIsNullIn(state,rasi32,where_cid),false,TblEqual(tbl_cellIn(state,r,where_cidasusize),key)
+args storage.IdxLookupIn state,i,where_val,out_rows
+0 call.storage.IdxLookupIn 1
+0 let.key=cellKeyIn(state,tid,where_cid,where_val,scratch) 2
 2 call.storage.SqlEqualHit 2
 0 return 0
 1 return 1
 2 return 2
 
 # Publish only a candidate whose non-null rows are all reachable once.
-check storage.TblCreateIndex
-args storage.indexComplete i
-0 guard.storage.indexComplete 1
-1 set.g_tbl.indexes=i+1 2
+check storage.TblCreateIndexIn
+args storage.indexCompleteIn state,i
+0 guard.storage.indexCompleteIn 1
+1 set.state.table.indexes=i+1 2
 0 return 0
 2 return 2
 
-check storage.indexComplete
+check storage.indexCompleteIn
 args storage.SqlProbeReachable firstasu32,startasu32,offsetasu32
 0 guard.storage.SqlProbeReachable 0
 0 return 0
 
-check storage.IdxLookup
-args storage.SqlIndexHit tbl_live(r,g_tbl.idx_tbl[iid]asi32),TblIsNull(rasi32,g_tbl.idx_col[iid]asi32),TblEqual(tbl_cell(r,g_tbl.idx_col[iid]asusize),key)
-0 let.key=cellKey(g_tbl.idx_tbl[iid]asi32,g_tbl.idx_col[iid]asi32,val,scratch) 1
+check storage.IdxLookupIn
+args storage.SqlIndexHit tbl_liveIn(state,r,state.table.idx_tbl[iid]asi32),TblIsNullIn(state,rasi32,state.table.idx_col[iid]asi32),TblEqual(tbl_cellIn(state,r,state.table.idx_col[iid]asusize),key)
+0 let.key=cellKeyIn(state,state.table.idx_tbl[iid]asi32,state.table.idx_col[iid]asi32,val,scratch) 1
 1 call.storage.SqlIndexHit 1
 0 return 0
 1 return 1
 
-check storage.TblSelectJoin
-args storage.TblIsNull rasi32,left_cid
-args storage.TblSelectEq right_tid,right_cid,tbl_cell(r,left_cidasusize),g_tbl.scratch_rows
+check storage.TblSelectJoinIn
+args storage.TblIsNullIn state,rasi32,left_cid
+args storage.TblSelectEqIn state,right_tid,right_cid,tbl_cellIn(state,r,left_cidasusize),state.table.scratch_rows
 args storage.SqlNullFill is_left_join,hits
-0 call.storage.TblIsNull 1
-1 call.storage.TblSelectEq 2
-2 set.hits=TblSelectEq(right_tid,right_cid,tbl_cell(r,left_cidasusize),g_tbl.scratch_rows) 3
+0 call.storage.TblIsNullIn 1
+1 call.storage.TblSelectEqIn 2
+2 set.hits=TblSelectEqIn(state,right_tid,right_cid,tbl_cellIn(state,r,left_cidasusize),state.table.scratch_rows) 3
 1 call.storage.SqlNullFill 0
 3 call.storage.SqlNullFill 0
 0 return 0
 
-check storage.TblSelectNull
-args storage.SqlNullHit TblIsNull(rasi32,cid),negated
+check storage.TblSelectNullIn
+args storage.SqlNullHit TblIsNullIn(state,rasi32,cid),negated
 0 call.storage.SqlNullHit 0
 0 return 0
 

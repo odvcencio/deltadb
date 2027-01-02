@@ -1,0 +1,230 @@
+// In-process WAL invalidations. All calls run under the existing database
+// lock. The commit path only enqueues LSNs. It never runs application code,
+// sends packets or exposes raw WAL payloads to subscribers.
+pkg main
+
+import (
+    std.text
+    deltadb.wire
+)
+
+const (
+    WAL_WATCHERS: usize = 16
+    WAL_WINDOW: usize = 32
+)
+
+enum WatchTopic {
+    Key,
+    Table,
+    Vector,
+}
+
+enum WatchErr {
+    Busy,
+    Invalid,
+    Stale,
+    Lagged,
+}
+
+struct WatchHandle {
+    slot: usize,
+    generation: u64,
+}
+
+struct Listener {
+    generation: u64,
+    topic: WatchTopic,
+    source: [64]u8,
+    len: usize,
+    queue: [32]u64,
+    start: usize,
+    count: usize,
+    lagged: bool,
+}
+
+@guarded
+var (
+    listeners: [16]Listener
+    listenerCount: usize
+    nextGeneration: u64
+)
+
+func watchWal(topic: WatchTopic, source: []u8) -> WatchHandle ! WatchErr {
+    if source.len > 64 || (topic == WatchTopic.Table && source.len == 0) || (topic == WatchTopic.Vector && source.len != 0) {
+        fail WatchErr.Invalid
+    }
+    if nextGeneration == 0xffffffffffffffffu64 {
+        fail WatchErr.Busy
+    }
+    for slot in 0..WAL_WATCHERS {
+        if listeners[slot].generation != 0 {
+            continue
+        }
+        var fresh: Listener
+        nextGeneration += 1
+        fresh.generation = nextGeneration
+        fresh.topic = topic
+        fresh.len = text.Put(fresh.source[..], 0, source)
+        listeners[slot] = fresh
+        listenerCount += 1
+        return WatchHandle.{ slot: slot, generation: nextGeneration }
+    }
+    fail WatchErr.Busy
+}
+
+func watchLive(h: WatchHandle) -> bool {
+    return h.slot < WAL_WATCHERS && h.generation != 0 && listeners[h.slot].generation == h.generation
+}
+
+func unwatchWal(h: WatchHandle) -> bool {
+    if !watchLive(h) {
+        return false
+    }
+    listeners[h.slot].generation = 0
+    listenerCount -= 1
+    return true
+}
+
+// A snapshot replaces state without replaying all the sources. Require
+// every reader to reload instead of reporting an empty change set.
+func invalidateWatchers() {
+    for i in 0..WAL_WATCHERS {
+        listeners[i].generation = 0
+    }
+    listenerCount = 0
+}
+
+func peekWal(h: WatchHandle) -> u64 ! WatchErr {
+    if halted || !watchLive(h) {
+        fail WatchErr.Stale
+    }
+    let q = &listeners[h.slot]
+    if q.lagged {
+        fail WatchErr.Lagged
+    }
+    if q.count == 0 {
+        return 0
+    }
+    return q.queue[q.start]
+}
+
+func acknowledgeWal(h: WatchHandle, lsn: u64) -> bool {
+    let next = peekWal(h)
+    if next.err != 0 || next.val == 0 || next.val != lsn {
+        return false
+    }
+    let q = &mut listeners[h.slot]
+    q.start = (q.start + 1) % WAL_WINDOW
+    q.count -= 1
+    return true
+}
+
+func interested(topic: WatchTopic, source: []u8, all: bool) -> u64 {
+    var mask: u64
+    for i in 0..WAL_WATCHERS {
+        let q = &listeners[i]
+        if q.generation == 0 || q.lagged || q.topic != topic {
+            continue
+        }
+        let name = q.source[0..q.len]
+        if all || text.Equal(name, source) || (topic == WatchTopic.Table && wire.PgwEq(name, source)) {
+            mask |= 1u64 << (i as u64)
+        }
+    }
+    return mask
+}
+
+// A local scanner leaves the shared SQL parser and its literal arena intact.
+// Unknown DDL and quoted identifiers invalidate all table subscriptions.
+func watchWord(sql: []u8, at: &mut usize) -> []u8 {
+    var p = *at
+    while p < sql.len && sql[p] <= 32 {
+        p += 1
+    }
+    let start = p
+    while p < sql.len && sql[p] > 32 && !punctuation(sql[p]) {
+        p += 1
+    }
+    * at = p
+    return sql[start..p]
+}
+
+func tableInterest(sql: []u8) -> u64 {
+    var p: usize
+    let verb = watchWord(sql, &mut p)
+    if wire.PgwEq(verb, b"insert") || wire.PgwEq(verb, b"delete") {
+        let _ = watchWord(sql, &mut p)
+    } else if !wire.PgwEq(verb, b"update") {
+        return interested(WatchTopic.Table, b"", true)
+    }
+    let table = watchWord(sql, &mut p)
+    return interested(WatchTopic.Table, table, table.len == 0 || table[0] == 34 || table[0] == 39)
+}
+
+func recordInterest(kind: u8, payload: []u8) -> u64 {
+    if kind == SQL_LEGACY || kind == SQL_VALUES || kind == SQL_PREDICATES {
+        return tableInterest(payload)
+    }
+    if kind == 8 {
+        return interested(WatchTopic.Vector, b"", true)
+    }
+    if kind != 5 && kind != 6 && kind != 10 && kind != 11 {
+        return 0
+    }
+    let start: usize = if kind == 10 || kind == 11 {
+        8
+    } else {
+        0
+    }
+    if payload.len <= start || !validKV(payload[start..payload.len]) {
+        return 0
+    }
+    let end = start + 1 + (payload[start] as usize)
+    return interested(WatchTopic.Key, payload[start + 1..end], false)
+}
+
+func walInterest(kind: u8, payload: []u8) -> u64 {
+    if listenerCount == 0 {
+        return 0
+    }
+    if kind != 9 {
+        return recordInterest(kind, payload)
+    }
+    // A group record contains length-prefixed members. Coalesce repeated
+    // touches to the same subscriber into a single notification.
+    var p: usize
+    var mask: u64
+    while p < payload.len {
+        if payload.len - p < 3 {
+            return mask
+        }
+        let end = p + 3 + (wire.WireGetU16LE(payload, p + 1) as usize)
+        if end > payload.len {
+            return mask
+        }
+        mask |= recordInterest(payload[p], payload[p + 3..end])
+        p = end
+    }
+    return mask
+}
+
+func notifyWal(lsn: u64, mask: u64) {
+    if mask == 0 || lsn == 0 || lsn != db.published_lsn {
+        return
+    }
+    for i in 0..WAL_WATCHERS {
+        if (mask & (1u64 << (i as u64))) == 0 {
+            continue
+        }
+        let q = &mut listeners[i]
+        if q.generation == 0 || q.lagged {
+            continue
+        }
+        if q.count >= WAL_WINDOW {
+            q.lagged = true
+            continue
+        }
+        q.queue[(q.start + q.count) % WAL_WINDOW] = lsn
+        q.count += 1
+    }
+}
